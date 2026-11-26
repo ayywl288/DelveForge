@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -59,7 +60,7 @@ class WorkbenchDockerTest {
         var proposed =
                 new Workbench.Call(
                         id(), run.id(), id(), tool, arguments, "PROPOSED", null, null, null);
-        var p = env.prepare(run, proposed, id());
+        var p = env.prepare(run, proposed);
         return new Workbench.Call(
                 proposed.id(),
                 run.id(),
@@ -246,7 +247,8 @@ class WorkbenchDockerTest {
                     grep -F 'Apache Maven' wrapper.log
                     test -d "$MAVEN_USER_HOME/wrapper/dists"
                     mvn -B -Dmaven.repo.local="$HOME/cold" org.apache.maven.plugins:maven-clean-plugin:3.4.1:help > cold.log 2>&1
-                    grep 'Downloaded from delveforge-public-central: http://maven-cache:8082/maven2/.*maven-clean-plugin.*jar' cold.log
+                    grep 'Downloaded from delveforge-public-central: https://repo.maven.apache.org/maven2/.*maven-clean-plugin.*jar' cold.log
+                    mvn -o -B -Dmaven.repo.local="$HOME/cold" org.apache.maven.plugins:maven-clean-plugin:3.4.1:help
                     """));
             assertEquals(0, result.exit(), result.out() + result.err() + " " + copy);
         }
@@ -285,8 +287,8 @@ class WorkbenchDockerTest {
             var breaking =
                     new ExecutionEnvironment() {
                         @Override
-                        public Prepared prepare(Workbench.Run r, Workbench.Call c, String token) {
-                            return actual.prepare(r, c, token);
+                        public Prepared prepare(Workbench.Run r, Workbench.Call c) {
+                            return actual.prepare(r, c);
                         }
 
                         @Override
@@ -424,7 +426,7 @@ class WorkbenchDockerTest {
     }
 
     @Test
-    void realGatewayRegistersOnlyCurrentProjectAndExpiresReusedHttpPort() throws Exception {
+    void previewIsProjectScopedAndFollowsThePortUntilExplicitRevocation() throws Exception {
         var store = store(temp.resolve("preview.db"));
         var files = new ProjectWorkcopies(root().resolve("projects"));
         String project = store.beginProject("预览夹具", null);
@@ -434,168 +436,99 @@ class WorkbenchDockerTest {
         String other = store.beginProject("另一项目", null);
         store.projectResult(other, files.prepare(other, null), null);
         String foreign = store.conversation(other, "独立对话");
-        Files.writeString(
-                path.resolve("fixture.py"),
-                """
-                from http.server import BaseHTTPRequestHandler, HTTPServer
+        Files.writeString(path.resolve("fixture.py"), """
+                from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
                 from pathlib import Path
-                import sys
+                import os, sys
                 class App(BaseHTTPRequestHandler):
-                    def do_HEAD(self):
-                        self.send_response(401)
-                        self.end_headers()
                     def do_GET(self):
-                        self.send_response(200)
+                        self.send_response(int(sys.argv[1]))
                         self.end_headers()
-                        self.wfile.write(b'project-specific')
-                import time
-                port = int(sys.argv[1])
-                while not Path('end-service').exists():
-                    with HTTPServer(('127.0.0.1', port), App) as http:
-                        http.timeout = 0.1
-                        port = http.server_port
-                        Path('port').write_text(str(port))
-                        while not Path('end-service').exists() and not Path('restart').exists():
-                            http.handle_request()
-                    while Path('restart').exists():
-                        time.sleep(0.1)
+                server = ThreadingHTTPServer(('0.0.0.0', 19517), App)
+                Path("pid").write_text(str(os.getpid()))
+                server.serve_forever()
                 """);
-        String service =
-                "setsid -f python3 fixture.py 0 </dev/null >service.log 2>&1; for i in {1..40}; do"
-                    + " test -s port && break; sleep 0.1; done; df-workbench preview $(cat port)";
-        var step = new AtomicInteger();
-        var command = new java.util.concurrent.atomic.AtomicReference<>(service);
-        AgentModelPort model =
-                (m, t) -> {
-                    if (step.getAndIncrement() % 2 == 1) {
-                        return WorkbenchIntegrationTest.finalText("已观察结果");
-                    }
-                    try {
-                        return new AgentProtocol.Reply(
-                                "",
-                                List.of(
-                                        new AgentProtocol.ToolCall(
-                                                id(),
-                                                "Bash",
-                                                JSON.writeValueAsString(
-                                                        Map.of("command", command.get())))),
-                                1L,
-                                null,
-                                "r");
-                    } catch (Exception e) {
-                        throw new AssertionError(e);
-                    }
-                };
-        try (var env = new DockerDevelopmentEnvironment(root(), JSON, 20);
-                var relay = new GatewayConnection(root(), env, store, JSON);
+        var calls = new java.util.concurrent.atomic.AtomicReference<List<AgentProtocol.ToolCall>>();
+        AgentModelPort model = (messages, tools) -> "tool".equals(messages.getLast().role())
+                ? WorkbenchIntegrationTest.finalText("已记录")
+                : new AgentProtocol.Reply("", calls.get(), 1L);
+        try (var env = new DockerDevelopmentEnvironment(root(), JSON, 40, 2, 3072, 768, store);
                 var agent = agent(store, env, model)) {
-            relay.start();
-            var first = agent.receive(conversation, id(), "登记预览");
-            awaitRuntime(
-                    () -> store.run(first.runId()).state() == RunState.COMPLETED);
-            var result = lastTool(store, conversation);
-            assertEquals(0, result.path("exit").asInt(-1), result.toString());
-            var url =
-                    java.net.URI.create(
-                            JSON.readTree(result.path("stdout").asText()).path("url").asText());
-            assertEquals("200", previewStatus(url));
-            String port = Files.readString(path.resolve("port"));
-            command.set("df-workbench preview " + port);
-            var denied = agent.receive(foreign, id(), "登记其他项目的端口");
-            awaitRuntime(
-                    () -> store.run(denied.runId()).state() == RunState.COMPLETED);
-            var refused = lastTool(store, foreign);
-            assertEquals(1, refused.path("exit").asInt(-1), refused.toString());
-            assertTrue(refused.path("stderr").asText().contains("409"));
-            Files.writeString(path.resolve("restart"), "pause");
-            awaitRuntime(() -> env.previewListener(project, Integer.parseInt(port)).isEmpty());
-            assertEquals("503", previewStatus(url));
-            Files.delete(path.resolve("restart"));
-            for (int attempt = 0; attempt < 30 && !"200".equals(previewStatus(url)); attempt++) {
-                Thread.sleep(250);
-            }
-            assertEquals("200", previewStatus(url));
-            Files.writeString(path.resolve("end-service"), "stop");
-            awaitRuntime(
-                    () -> env.previewListener(project, Integer.parseInt(port)).isEmpty());
-            Files.delete(path.resolve("end-service"));
-            Files.delete(path.resolve("port"));
-            command.set(service.replace("fixture.py 0", "fixture.py " + port));
-            var replacement = agent.receive(conversation, id(), "用新服务登记");
-            awaitRuntime(
-                    () -> store.run(replacement.runId()).state() == RunState.COMPLETED);
-            var replacementReceipt = lastTool(store, conversation);
-            assertEquals(
-                    0, replacementReceipt.path("exit").asInt(-1), replacementReceipt.toString());
-            var newUrl =
-                    java.net.URI.create(
-                            JSON.readTree(replacementReceipt.path("stdout").asText())
-                                    .path("url")
-                                    .asText());
-            assertEquals("410", previewStatus(url));
-            assertEquals("200", previewStatus(newUrl));
-        } finally {
-            Files.writeString(path.resolve("end-service"), "stop");
+            String start = "setsid -f python3 fixture.py 401 </dev/null >service.log 2>&1; "
+                    + "for i in {1..100}; do test -s pid && exit 0; sleep .1; done; exit 1";
+            calls.set(List.of(new AgentProtocol.ToolCall(id(), "Bash", JSON.writeValueAsString(Map.of("command", start))),
+                    new AgentProtocol.ToolCall(id(), "Preview", "{\"port\":19517}")));
+            var first = agent.receive(conversation, id(), "启动并登记");
+            awaitRuntime(() -> store.run(first.runId()).state() == RunState.COMPLETED);
+            var receipt = lastTool(store, conversation);
+            assertEquals("SUCCEEDED", receipt.path("operationStatus").asText(), receipt.toString());
+            var value = receipt.path("value");
+            var original = java.net.URI.create(value.path("url").asText());
+            assertEquals("401", previewStatus(original));
+
+            calls.set(List.of(new AgentProtocol.ToolCall(id(), "Preview", "{\"port\":19517}")));
+            var denied = agent.receive(foreign, id(), "登记另一项目的端口");
+            awaitRuntime(() -> store.run(denied.runId()).state() == RunState.COMPLETED);
+            assertEquals("FAILED", lastTool(store, foreign).path("operationStatus").asText());
+
+            var stopped = execute(env, store.run(first.runId()), "Bash", Map.of("command", "kill $(cat pid); rm pid"));
+            assertEquals(0, stopped.exit(), stopped.err());
+            assertTrue(List.of("502", "503").contains(previewStatus(original)));
+            var replaced = execute(env, store.run(first.runId()), "Bash", Map.of("command", start.replace("401", "302")));
+            assertEquals(0, replaced.exit(), replaced.err());
+            assertEquals("302", previewStatus(original));
+
+            var fresh = agent.receive(conversation, id(), "为复用端口登记新地址");
+            awaitRuntime(() -> store.run(fresh.runId()).state() == RunState.COMPLETED);
+            var freshUrl = java.net.URI.create(lastTool(store, conversation).path("value").path("url").asText());
+            assertNotEquals(original.getHost(), freshUrl.getHost());
+            calls.set(List.of(new AgentProtocol.ToolCall(id(), "Preview",
+                    JSON.writeValueAsString(Map.of("revoke", value.path("routeId").asText())))));
+            var revoked = agent.receive(conversation, id(), "撤销原地址");
+            awaitRuntime(() -> store.run(revoked.runId()).state() == RunState.COMPLETED);
+            assertEquals("404", previewStatus(original));
+            assertEquals("302", previewStatus(freshUrl));
         }
     }
 
     @Test
-    void viteReloadsConfigurationOnTheOriginalUrlButANewGenerationGetsANewOrigin() throws Exception {
-        var store = store(temp.resolve("vite.db"));
-        String project = store.beginProject("Vite 预览", null);
-        var copy = Path.of(new ProjectWorkcopies(root().resolve("projects")).prepare(project, null));
+    void restartPreservesTheOriginAndReplacementOrRollbackGetsANewGeneration() throws Exception {
+        var store = store(temp.resolve("preview-lifecycle.db"));
+        String project = store.beginProject("预览生命周期", null);
+        Path copy = Path.of(new ProjectWorkcopies(root().resolve("projects")).prepare(project, null));
         store.projectResult(project, copy.toString(), null);
-        String conversation = store.conversation(project, "配置热重启");
-        var config = copy.resolve("vite.config.mjs");
-        Files.writeString(copy.resolve("index.html"), "<title>preview fixture</title>");
-        Files.writeString(config, "export default {}");
-        String command = """
-                set -eu
-                test -x node_modules/.bin/vite || npm install --no-audit --no-fund --no-save vite@8.3.8 >install.log 2>&1
-                setsid -f node_modules/.bin/vite --host 0.0.0.0 --port 5173 --strictPort </dev/null >vite.log 2>&1
-                for i in {1..100}; do curl -sf http://127.0.0.1:5173 >/dev/null && break; sleep .1; done
-                df-workbench preview 5173
-                """;
-        String arguments = JSON.writeValueAsString(Map.of("command", command));
-        AgentModelPort model = (messages, tools) -> messages.getLast().role().equals("tool")
-                ? WorkbenchIntegrationTest.finalText("已取得真实回执")
-                : new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall(id(), "Bash", arguments)), 1L, null, "r");
-        try (var env = new DockerDevelopmentEnvironment(root(), JSON, 120);
-                var relay = new GatewayConnection(root(), env, store, JSON);
+        String conversation = store.conversation(project, "维护");
+        String start = "setsid -f python3 -m http.server 25173 --bind 0.0.0.0 </dev/null >service.log 2>&1; "
+                + "for i in {1..100}; do curl --noproxy '*' -fsS http://127.0.0.1:25173/ >/dev/null && exit 0; "
+                + "sleep .1; done; exit 1";
+        var bash = JSON.writeValueAsString(Map.of("command", start));
+        AgentModelPort model = (messages, tools) -> "tool".equals(messages.getLast().role())
+                ? WorkbenchIntegrationTest.finalText("已取得回执")
+                : new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall(id(), "Bash", bash),
+                        new AgentProtocol.ToolCall(id(), "Preview", "{\"port\":25173}")), 1L);
+        try (var env = new DockerDevelopmentEnvironment(root(), JSON, 100, 2, 3072, 768, store);
                 var agent = agent(store, env, model)) {
-            relay.start();
-            var first = agent.receive(conversation, id(), "启动预览");
+            var first = agent.receive(conversation, id(), "启动服务");
             awaitRuntime(() -> store.run(first.runId()).state() == RunState.COMPLETED);
-            var oldUrl = previewReceipt(store, conversation);
-            assertEquals("200", previewStatus(oldUrl));
-            String inode = env.previewListener(project, 5173);
-            assertFalse(inode.isEmpty());
-            // Docker Desktop 的 Windows 挂载不保证宿主写入产生 inotify 事件。
-            var change = execute(env, store.run(first.runId()), "Bash",
-                    Map.of("command", "echo 'export default { clearScreen: false }' > vite.config.mjs"));
-            assertEquals(0, change.exit(), change.err());
-            awaitRuntime(() -> {
-                String rebound = env.previewListener(project, 5173);
-                return !rebound.isEmpty() && !inode.equals(rebound);
-            });
-            assertEquals("200", previewStatus(oldUrl));
-            String firstGeneration = env.registered(project).containerId();
-            env.maintain(project, "Rebuild");
-            assertFalse(firstGeneration.equals(env.registered(project).containerId()));
-            var next = agent.receive(conversation, id(), "在新代次启动预览");
-            awaitRuntime(() -> store.run(next.runId()).state() == RunState.COMPLETED);
-            var newUrl = previewReceipt(store, conversation);
-            assertFalse(oldUrl.getHost().equals(newUrl.getHost()));
-            assertEquals("200", previewStatus(newUrl));
-            var oldHostAtNewGateway = new java.net.URI("http", null, oldUrl.getHost(), newUrl.getPort(), "/", null, null);
-            assertEquals("404", previewStatus(oldHostAtNewGateway));
+            var url = java.net.URI.create(lastTool(store, conversation).path("value").path("url").asText());
+            assertEquals("200", previewStatus(url));
+            var initial = env.previewTarget(project);
+            agent.maintain(project, "Restart");
+            assertEquals(initial, env.previewTarget(project));
+            assertEquals(0, execute(env, store.run(first.runId()), "Bash", Map.of("command", start)).exit());
+            assertEquals("200", previewStatus(url));
+            agent.maintain(project, "Rebuild");
+            var rebuilt = env.previewTarget(project);
+            assertNotEquals(initial.generation(), rebuilt.generation());
+            assertEquals("404", previewStatus(new java.net.URI("http", null, url.getHost(), rebuilt.hostPort(),
+                    "/", null, null)));
+            agent.maintain(project, "Rollback");
+            var rolledBack = env.previewTarget(project);
+            assertNotEquals(rebuilt.generation(), rolledBack.generation());
+            assertNotEquals(initial.generation(), rolledBack.generation());
+            assertEquals("404", previewStatus(new java.net.URI("http", null, url.getHost(), rolledBack.hostPort(),
+                    "/", null, null)));
         }
-    }
-
-    private static java.net.URI previewReceipt(Workbench store, String conversation) throws Exception {
-        var receipt = lastTool(store, conversation);
-        assertEquals(0, receipt.path("exit").asInt(-1), receipt.toString());
-        return java.net.URI.create(JSON.readTree(receipt.path("stdout").asText()).path("url").asText());
     }
 
     private static com.fasterxml.jackson.databind.JsonNode lastTool(

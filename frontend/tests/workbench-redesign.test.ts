@@ -1,6 +1,6 @@
 import { createApp, h, nextTick, ref } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
-import { previewLinks, recordedChanges, timeline, toolStatus, type ToolActivity } from '../src/workbench/activity'
+import { previewPresentation, recordedChanges, timeline, toolStatus, type ToolActivity } from '../src/workbench/activity'
 import WorkbenchNavigation from '../src/workbench/WorkbenchNavigation.vue'
 import WorkbenchDetails from '../src/workbench/WorkbenchDetails.vue'
 import { type Feed, type Foreground, type Message } from '../src/workbench/api'
@@ -30,7 +30,7 @@ it('相同提供方标识跨轮、跨 Run 仍配到正确的参数、回执和�
 it('同一网关端口的预览按最近出现排序，保留各自的主机和链接', () => {
     const url = (letter: string) => 'http://p-' + letter.repeat(24) + '.localhost:51300'
     const messages = [url('a'), url('b'), url('a')].map((text, i) => ({ ...message(i, 'a', 'assistant'), text }))
-    const links = previewLinks(messages)
+    const links = previewPresentation(messages).links
     expect(links).toEqual([url('a'),url('b')])
     const root = document.createElement('div')
     const app = createApp(WorkbenchDetails, { mode: 'workspace', pending: false, changes: [], previews: links,

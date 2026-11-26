@@ -6,17 +6,15 @@ import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.domain.workbench.RunState;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -92,6 +90,22 @@ public final class ConversationAgent implements AutoCloseable {
         return allowance;
     }
 
+    /** 快捷入口按已登记代次和回环端口筛选。维护或登记不明时只展示历史记录。 */
+    public Optional<List<String>> activePreviewRouteIds(String conversation) {
+        List<Workbench.ConversationPreview> previews = store.conversationPreviews(conversation);
+        if (previews.isEmpty()) {
+            return Optional.of(List.of());
+        }
+        String project = previews.getFirst().project();
+        if (!store.maintenance(project).isEmpty()) {
+            return Optional.empty();
+        }
+        return environment.registeredPreviewTarget(project).map(target -> previews.stream()
+                .filter(preview -> target.equals(preview.target()))
+                .map(Workbench.ConversationPreview::routeId)
+                .toList());
+    }
+
     private static int requestLimit(int limit) {
         if (limit < 1 || limit > 10000) {
             throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "任务请求总上限须在 1 到 10000 之间");
@@ -141,7 +155,7 @@ public final class ConversationAgent implements AutoCloseable {
         workers.execute(
                 () -> {
                     for (var call : store.pending(id)) {
-                        if (call.state().equals("ADMITTED")) {
+                        if (call.state().equals("ADMITTED") && !hostTool(call)) {
                             try {
                                 environment.reconcile(call, true);
                             } catch (RuntimeException failure) {
@@ -154,10 +168,9 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public void recover(String id) {
-        if (!store.run(id).state().ownsForeground()) {
+        if (!store.beginRecovery(id)) {
             return;
         }
-        store.state(id, RunState.RECONCILING, "正在核对原前台执行");
         schedule(id, true);
     }
 
@@ -193,6 +206,7 @@ public final class ConversationAgent implements AutoCloseable {
             if (!List.of("Restart", "Rebuild", "Rollback").contains(action)) {
                 throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "请选择重启或重建项目环境");
             }
+            environment.checkMaintenanceRegistration(project);
             store.lockEnvironment(project, action);
             try {
                 environment.maintain(project, action);
@@ -229,14 +243,14 @@ public final class ConversationAgent implements AutoCloseable {
                                 loop(id);
                             }
                         } catch (RuntimeException e) {
-                            boolean admitted =
-                                    store.pending(id).stream()
-                                            .anyMatch(c -> c.state().equals("ADMITTED"));
-                            if (admitted) {
+                            var pending = store.pending(id);
+                            // 未确认的容器执行和已准入的 Preview 都要保留现场；只读 Lookup 可以直接配对中断回执。
+                            if (pending.stream().anyMatch(c -> c.state().equals("ADMITTED")
+                                    && !c.name().equals("Lookup"))) {
                                 store.state(id, RunState.BLOCKED, "前台执行待核对：" + safe(e));
                             } else {
-                                for (var c : store.pending(id)) {
-                                    skip(c, "控制端中断，未执行");
+                                for (var call : pending) {
+                                    interrupted(call);
                                 }
                                 store.state(
                                         id,
@@ -346,7 +360,14 @@ public final class ConversationAgent implements AutoCloseable {
         }
         try {
             var a = json.readTree(call.arguments());
-            if (!a.isObject()
+            if (a != null && a.isObject() && call.name().equals("Lookup")) {
+                lookup(call, a);
+                return true;
+            }
+            if (a != null && a.isObject() && call.name().equals("Preview")) {
+                return preview(call, a);
+            }
+            if (a == null || !a.isObject()
                     || !List.of("Read", "Edit", "Write", "Bash").contains(call.name())
                     || call.name().equals("Bash") && !a.path("command").isTextual()) {
                 skip(call, "工具或参数无效，未执行");
@@ -357,13 +378,12 @@ public final class ConversationAgent implements AutoCloseable {
             return true;
         }
 
-        String token = UUID.randomUUID().toString() + UUID.randomUUID();
         if (!store.currentDecision(run.id())) {
             skip(call, "新输入或停止请求先到，此调用未开始");
             return true;
         }
-        var prepared = environment.prepare(run, call, token);
-        if (!store.prepare(call, prepared, hash(token)) || !store.admit(call)) {
+        var prepared = environment.prepare(run, call);
+        if (!store.prepare(call, prepared) || !store.admit(call)) {
             skip(call, "新输入或停止请求先到，此调用未开始");
             return true;
         }
@@ -380,6 +400,116 @@ public final class ConversationAgent implements AutoCloseable {
             gap = true;
         }
         return finish(active, gap, timeout);
+    }
+
+    private void lookup(Workbench.Call call, JsonNode arguments) {
+        String kind = arguments.path("kind").asText("");
+        String ref = arguments.path("ref").asText("");
+        if (!Set.of("history", "output").contains(kind)
+                || arguments.has("ref") && !arguments.get("ref").isTextual()
+                || ref.length() > 200 || kind.equals("output") && ref.isBlank()
+                || !optionalRange(arguments.get("offset"), 0, 1 << 30)
+                || !optionalRange(arguments.get("limit"), 1, 8192)
+                || !Set.of("kind", "ref", "offset", "limit").containsAll(arguments.properties().stream()
+                        .map(Map.Entry::getKey).toList())) {
+            skip(call, "查询参数无效，未执行");
+            return;
+        }
+        if (!store.admitHost(call)) {
+            skip(call, "新输入或停止请求先到，此调用未开始");
+            return;
+        }
+
+        Map<String, Object> value;
+        try {
+            value = store.lookup(call, kind, ref, arguments.path("offset").asInt(0),
+                    arguments.path("limit").asInt(4096));
+        } catch (WorkbenchRejection rejected) {
+            hostFailure(call, rejected.kind() == WorkbenchRejection.Kind.MISSING
+                    ? "当前对话中没有对应资料" : "查询未获准");
+            return;
+        } catch (RuntimeException failure) {
+            hostFailure(call, "读取对话资料失败");
+            return;
+        }
+        store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED", "value", value)),
+                null, false);
+    }
+
+    private static boolean optionalRange(JsonNode value, int minimum, int maximum) {
+        return value == null || value.isIntegralNumber() && value.canConvertToInt()
+                && value.intValue() >= minimum && value.intValue() <= maximum;
+    }
+
+    private static boolean hostTool(Workbench.Call call) {
+        return call.name().equals("Lookup") || call.name().equals("Preview");
+    }
+
+    private boolean preview(Workbench.Call call, JsonNode arguments) {
+        JsonNode port = arguments.get("port");
+        String revoke = arguments.path("revoke").asText("");
+        if (arguments.size() != 1 || (port != null
+                ? !optionalRange(port, 1, 65535)
+                : !revoke.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))) {
+            skip(call, "提供一个 HTTP 服务端口，或用 revoke 指定要撤销的 routeId");
+            return true;
+        }
+        if (!store.admitHost(call)) {
+            skip(call, "新输入或停止请求先到达，此调用未开始");
+            return true;
+        }
+        String project = store.run(call.runId()).projectId();
+        ExecutionEnvironment.PreviewTarget target;
+        try {
+            target = environment.previewTarget(project);
+            if (port != null) {
+                environment.probePreview(project, target, port.intValue());
+            }
+        } catch (WorkbenchRejection rejected) {
+            hostFailure(call, rejected.getMessage());
+            return true;
+        } catch (RuntimeException unavailable) {
+            hostFailure(call, "无法验证预览环境或服务。检查原回环端口是否可用，以及 HTTP 服务是否监听 0.0.0.0");
+            return true;
+        }
+        Workbench.PreviewChange change;
+        try {
+            // 先提交意图，网关接受快照后才发送带 URL 的配对回执。
+            change = store.stagePreview(call, target, port == null ? null : port.intValue(),
+                    port == null ? revoke : null);
+        } catch (WorkbenchRejection rejected) {
+            hostFailure(call, rejected.getMessage());
+            return true;
+        }
+        return projectPreview(call, change);
+    }
+
+    private boolean projectPreview(Workbench.Call call, Workbench.PreviewChange change) {
+        try {
+            Map<String, Integer> routes = store.previewRoutes(change.project(), change.target().generation());
+            environment.applyPreview(change.project(), change.target(), routes);
+        } catch (RuntimeException unavailable) {
+            // 响应可能在网关应用后丢失。保留调用和原地址，核对时仅重新投影相同意图。
+            store.state(call.runId(), RunState.BLOCKED,
+                    "预览网关未确认原地址。恢复回环端口 " + change.target().hostPort()
+                            + " 后重新核对，或在项目环境中显式重建并重新登记");
+            return false;
+        }
+        Map<String, Object> value = new LinkedHashMap<>();
+        value.put("action", change.revoke() ? "revoke" : "register");
+        value.put("routeId", change.routeId());
+        value.put("port", change.port());
+        if (!change.revoke()) {
+            value.put("url", "http://" + change.hostname() + ":" + change.target().hostPort());
+        }
+        store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED", "value", value)),
+                null, false);
+        return true;
+    }
+
+    private void hostFailure(Workbench.Call call, String detail) {
+        store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "FAILED", "detail", detail)),
+                null, false);
     }
 
     private boolean finish(Workbench.Call call, boolean gap, boolean timeout) {
@@ -424,12 +554,19 @@ public final class ConversationAgent implements AutoCloseable {
     private void reconcileRun(String id) {
         store.state(id, RunState.RECONCILING, "正在核对原前台执行");
         for (var c : store.pending(id)) {
-            if (c.state().equals("ADMITTED")) {
+            if (c.state().equals("ADMITTED") && c.name().equals("Preview")) {
+                Optional<Workbench.PreviewChange> change = store.previewChange(c);
+                if (change.isEmpty()) {
+                    hostFailure(c, "预览在持久登记之前中断");
+                } else if (!recoverPreview(c, change.get())) {
+                    return;
+                }
+            } else if (c.state().equals("ADMITTED") && !hostTool(c)) {
                 if (!finish(c, true, false)) {
                     return;
                 }
             } else {
-                skip(c, "控制端中断或用户停止，调用未开始");
+                interrupted(c);
             }
         }
         boolean stopped = store.run(id).stop();
@@ -437,6 +574,40 @@ public final class ConversationAgent implements AutoCloseable {
                 id,
                 stopped ? RunState.STOPPED : RunState.PAUSED,
                 stopped ? "前台已结束，已完成的修改保留" : "已核对前台执行，继续时将使用实际工作副本和留存记录");
+    }
+
+    private boolean recoverPreview(Workbench.Call call, Workbench.PreviewChange change) {
+        ExecutionEnvironment.PreviewTarget active;
+        try {
+            active = environment.previewTarget(change.project());
+        } catch (RuntimeException unavailable) {
+            store.state(call.runId(), RunState.BLOCKED,
+                    "无法核对原预览环境。恢复回环端口 " + change.target().hostPort()
+                            + " 后重新核对，或在项目环境中显式重建并重新登记");
+            return false;
+        }
+        if (!active.equals(change.target())) {
+            if (active.generation().equals(change.target().generation())
+                    || !environment.previewRetired(change.project(), change.target())) {
+                store.state(call.runId(), RunState.BLOCKED,
+                        "原预览网关尚未确认退役。请核对环境维护，或显式重建项目后重新核对");
+                return false;
+            }
+            String receipt = serialize(Map.of("invocation", call.id(), "operationStatus", "FAILED",
+                    "detail", "原预览网关及路由已退役，请在当前环境重新登记"));
+            store.finishRetiredPreview(call, receipt);
+            return true;
+        }
+        return projectPreview(call, change);
+    }
+
+    private void interrupted(Workbench.Call call) {
+        if (call.state().equals("ADMITTED") && call.name().equals("Lookup")) {
+            // 宿主退出后读取不可能仍在运行；未保存的页面不重新查询，也不推断查询结果。
+            hostFailure(call, "宿主查询中断，结果未保存");
+        } else {
+            skip(call, "控制端中断或用户停止，调用未开始");
+        }
     }
 
     private void skip(Workbench.Call call, String detail) {
@@ -454,17 +625,6 @@ public final class ConversationAgent implements AutoCloseable {
             return json.writeValueAsString(value);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("工具收据编码失败", e);
-        }
-    }
-
-    public static String hash(String value) {
-        try {
-            return HexFormat.of()
-                    .formatHex(
-                            MessageDigest.getInstance("SHA-256")
-                                    .digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
         }
     }
 

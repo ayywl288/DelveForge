@@ -10,7 +10,7 @@ A user authorizes a Run by sending a request in a Project Conversation. Read the
 
 ## Module boundaries
 
-Keep the Java 21 Maven modules. Domain has no dependency on Spring, persistence, providers or local operations. Application owns use cases and ports, and depends on Domain. Infrastructure implements external capabilities through these ports. App wires Application and Infrastructure and maps REST. Keep controllers thin, avoid cycles, and prefer feature-oriented packages. Frontend code calls the local Workbench API. Keep provider clients and secrets on the host.
+Keep the three Java 21 Maven modules. Application owns domain rules, use cases and ports. Keep domain types independent of Spring, persistence, providers and local operations. Infrastructure depends on Application and implements its ports. App wires Application and Infrastructure and maps REST. Keep controllers thin, avoid cycles, and prefer feature-oriented packages. Frontend code calls the local Workbench API. Keep provider clients and secrets on the host.
 
 ## Implementation and verification
 

@@ -20,13 +20,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
@@ -73,12 +78,13 @@ class WorkbenchIntegrationTest {
     static class Guest implements ExecutionEnvironment {
         final AtomicInteger executions = new AtomicInteger();
         final AtomicInteger preparations = new AtomicInteger();
+        final AtomicInteger reconciliations = new AtomicInteger();
         Runnable during = () -> {};
         boolean canProve = true;
         Integer exit = 0;
 
         @Override
-        public Prepared prepare(Workbench.Run r, Workbench.Call c, String token) {
+        public Prepared prepare(Workbench.Run r, Workbench.Call c) {
             preparations.incrementAndGet();
             return new Prepared("container", "generation", "exec-" + c.id());
         }
@@ -92,6 +98,7 @@ class WorkbenchIntegrationTest {
 
         @Override
         public End reconcile(Workbench.Call c, boolean stop) {
+            reconciliations.incrementAndGet();
             return new End(canProve, exit, "test proof");
         }
     }
@@ -101,6 +108,69 @@ class WorkbenchIntegrationTest {
                 new ConversationContext(
                         store, model, (h, t) -> 10, new AgentContextBudget(1000, 50, .9));
         agent = new ConversationAgent(store, files, guest, model, context, json, allowance);
+    }
+
+    static class PreviewGuest extends Guest {
+        PreviewTarget target = new PreviewTarget("active", 22197);
+        final AtomicInteger probes = new AtomicInteger();
+        final AtomicInteger submissions = new AtomicInteger();
+        Map<String, Integer> routes = Map.of();
+        boolean loseAcknowledgement;
+
+        @Override
+        public PreviewTarget previewTarget(String project) {
+            return target;
+        }
+
+        @Override
+        public void probePreview(String project, PreviewTarget expected, int port) {
+            assertEquals(target, expected);
+            probes.incrementAndGet();
+        }
+
+        @Override
+        public void applyPreview(String project, PreviewTarget expected, Map<String, Integer> snapshot) {
+            assertEquals(target, expected);
+            routes = Map.copyOf(snapshot);
+            submissions.incrementAndGet();
+            if (loseAcknowledgement) {
+                throw new IllegalStateException("ack lost");
+            }
+        }
+    }
+
+    @Test
+    void v9UpgradePreservesLegacyBashExecutionIdentityAndConversationEvidence() {
+        var source = new SQLiteDataSource();
+        source.setUrl("jdbc:sqlite:" + temp.resolve("legacy-v9.db"));
+        Flyway.configure().dataSource(source).locations("classpath:db/workbench").target("9").load().migrate();
+        var legacy = new SqliteWorkbench(source, json);
+        String owner = legacy.beginProject("legacy", null);
+        legacy.projectResult(owner, temp.resolve("workcopy").toString(), null);
+        String chat = legacy.conversation(owner, "四工具历史");
+        String run = legacy.receive(chat, "original", "原始请求", 4).runId();
+        legacy.next(run);
+        legacy.assistant(run, new AgentProtocol.Reply("", List.of(tool("original-bash")), 1L, null, ""));
+        var call = legacy.pending(run).getFirst();
+        assertTrue(legacy.prepare(call, new ExecutionEnvironment.Prepared("saved-container", "boot", "saved-exec")));
+        assertTrue(legacy.admit(call));
+        var jdbc = new JdbcTemplate(source);
+        jdbc.update("UPDATE invocation SET token_hash='legacy-hash' WHERE id=?", call.id());
+        legacy.capture(call.id(), "stdout", "existing bytes".getBytes(StandardCharsets.UTF_8));
+        var before = legacy.timeline(chat);
+
+        Flyway.configure().dataSource(source).locations("classpath:db/workbench").load().migrate();
+        var upgraded = new SqliteWorkbench(source, json);
+        var active = upgraded.pending(run).getFirst();
+        assertEquals(call.id(), active.id());
+        assertEquals("ADMITTED", active.state());
+        assertEquals("saved-container", active.container());
+        assertEquals("boot", active.generation());
+        assertEquals("saved-exec", active.execId());
+        assertEquals("existing bytes", upgraded.excerpt(active.id(), 100).stdout());
+        assertEquals(before, upgraded.timeline(chat));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM invocation WHERE token_hash IS NOT NULL", Integer.class));
+        assertTrue(upgraded.previewRoutes(owner, "boot").isEmpty());
     }
 
     static AgentProtocol.Reply finalText(String text) {
@@ -116,6 +186,526 @@ class WorkbenchIntegrationTest {
 
     static AgentProtocol.ToolCall tool(String id) {
         return new AgentProtocol.ToolCall(id, "Bash", "{\"command\": \"echo value\"}");
+    }
+
+    private static AgentProtocol.ToolCall lookup(String id, String arguments) {
+        return new AgentProtocol.ToolCall(id, "Lookup", arguments);
+    }
+
+    @Test
+    void resumesOldRunAndPairsGuestAndHostCallsInOrderWithoutReplayingOldTools() throws Exception {
+        String run = store.receive(conversation, "old", "历史要求", 6).runId();
+        store.next(run);
+        var read = new AgentProtocol.ToolCall("original-read", "Read", "{\"path\":\"README.md\"}");
+        store.assistant(run,
+                new AgentProtocol.Reply("", List.of(read, tool("original-bash")), 1L, null, "private-old"));
+        var old = store.pending(run);
+        assertFalse(store.prepare(old.getLast(), new ExecutionEnvironment.Prepared("container", "boot", "out-of-order")));
+        store.result(old.getFirst(), "{\"exit\":0}", 0, false);
+        String invocation = old.getLast().id();
+        store.capture(invocation, "stdout", "中文".getBytes(StandardCharsets.UTF_8));
+        store.capture(invocation, "stderr", "error".getBytes(StandardCharsets.UTF_8));
+        store.result(old.getLast(), "{\"exit\":null,\"outputGap\":true}", null, true);
+        store.state(run, RunState.PAUSED, "保留旧记录");
+        var original = store.timeline(conversation);
+        String seq = original.get(1).get("seq").toString();
+        var calls = List.of(
+                lookup("record", "{\"kind\":\"history\",\"ref\":\"" + seq + "\"}"),
+                tool("new-bash"),
+                lookup("output", "{\"kind\":\"output\",\"ref\":\"" + invocation + "\",\"offset\":3,\"limit\":5}"),
+                lookup("split", "{\"kind\":\"output\",\"ref\":\"" + invocation + "\",\"offset\":1,\"limit\":1}"),
+                lookup("index", "{\"kind\":\"history\",\"offset\":" + seq + ",\"limit\":1}"),
+                new AgentProtocol.ToolCall("new-preview", "Preview", "{\"port\":5173}"));
+        var guest = new PreviewGuest();
+        var turns = new AtomicInteger();
+        agent((messages, tools) -> turns.incrementAndGet() == 1
+                ? new AgentProtocol.Reply("", calls, 1L, null, "") : finalText("完成"), guest, 6);
+        assertEquals(run, agent.start(conversation));
+        await(() -> store.run(run).state() == RunState.COMPLETED);
+
+        var timeline = store.timeline(conversation);
+        assertEquals(original, timeline.subList(0, original.size()));
+        var results = timeline.stream().skip(original.size()).filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(calls.stream().map(AgentProtocol.ToolCall::id).toList(),
+                results.stream().map(row -> row.get("provider_id")).toList());
+        var record = json.readTree(results.get(0).get("text").toString());
+        assertEquals("SUCCEEDED", record.path("operationStatus").asText());
+        assertFalse(record.has("exit"));
+        assertTrue(record.at("/value/eof").asBoolean());
+        assertTrue(record.at("/value/text").asText().contains("original-read"));
+        assertFalse(record.toString().contains("private-old"));
+        var output = json.readTree(results.get(2).get("text").toString()).path("value");
+        assertEquals(11, output.path("bytes").asInt());
+        assertEquals(8, output.path("next").asInt());
+        assertTrue(output.path("gap").asBoolean());
+        assertEquals("stdout", output.at("/chunks/0/channel").asText());
+        assertEquals("文", output.at("/chunks/0/text").asText());
+        assertEquals("stderr", output.at("/chunks/1/channel").asText());
+        assertEquals("er", output.at("/chunks/1/text").asText());
+        var split = json.readTree(results.get(3).get("text").toString()).at("/value/chunks/0");
+        assertFalse(split.has("text"));
+        byte[] splitBytes = Base64.getDecoder().decode(split.get("base64").asText());
+        assertEquals("中".getBytes(StandardCharsets.UTF_8)[1], splitBytes[0]);
+        var index = json.readTree(results.get(4).get("text").toString()).path("value");
+        var entries = index.path("entries");
+        assertEquals(1, entries.size());
+        assertEquals(original.get(2).get("seq").toString(), entries.at("/0/seq").asText());
+        assertEquals(entries.at("/0/seq").asLong(), index.get("next").asLong());
+        assertTrue(index.get("through").asLong() > index.get("next").asLong());
+        assertFalse(index.get("eof").asBoolean());
+        var preview = json.readTree(results.get(5).get("text").toString());
+        assertEquals("SUCCEEDED", preview.path("operationStatus").asText());
+        assertEquals(preview.path("invocation").asText(), preview.at("/value/routeId").asText());
+        assertTrue(preview.at("/value/url").asText().matches("http://p-[0-9a-f]{24}\\.localhost:22197"));
+        assertFalse(preview.has("exit"));
+        assertEquals(1, guest.probes.get());
+        assertEquals(1, guest.routes.size());
+        assertEquals(1, guest.preparations.get());
+        assertEquals(1, guest.executions.get());
+        assertEquals(1, guest.reconciliations.get());
+    }
+
+    @Test
+    void lostPreviewAcknowledgementReappliesSameSnapshotOnceAndPairsOneReceipt() throws Exception {
+        var guest = new PreviewGuest();
+        guest.loseAcknowledgement = true;
+        var call = new AgentProtocol.ToolCall("register", "Preview", "{\"port\":65535}");
+        agent((messages, tools) -> new AgentProtocol.Reply("", List.of(call), 1L, null, ""), guest, 3);
+        String run = agent.receive(conversation, "start", "登记服务").runId();
+        await(() -> store.run(run).state() == RunState.BLOCKED);
+        var pending = store.pending(run).getFirst();
+        var original = store.previewChange(pending).orElseThrow();
+        assertEquals(pending.id(), original.routeId());
+        assertEquals(Map.of(original.hostname(), 65535), guest.routes);
+        assertEquals(0, guest.reconciliations.get());
+        assertTrue(store.timeline(conversation).stream().noneMatch(row -> "tool".equals(row.get("role"))));
+        agent.close();
+
+        var source = new SQLiteDataSource();
+        source.setUrl("jdbc:sqlite:" + temp.resolve("control.db"));
+        store = new SqliteWorkbench(source, json);
+        guest.loseAcknowledgement = false;
+        agent((messages, tools) -> { throw new AssertionError("恢复不应请求模型"); }, guest, 3);
+        agent.startup();
+        await(() -> store.run(run).state() == RunState.PAUSED);
+        var results = store.timeline(conversation).stream().filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(1, results.size());
+        var result = json.readTree(results.getFirst().get("text").toString());
+        assertEquals("SUCCEEDED", result.path("operationStatus").asText());
+        assertEquals(original.routeId(), result.at("/value/routeId").asText());
+        assertEquals("http://" + original.hostname() + ":22197", result.at("/value/url").asText());
+        assertEquals(1, guest.probes.get());
+        assertEquals(2, guest.submissions.get());
+        assertEquals(guest.routes, store.previewRoutes(project, "active"));
+        assertTrue(store.previewRoutes(project, "replacement").isEmpty());
+        assertTrue(store.previewRoutes("other-project", "active").isEmpty());
+    }
+
+    @Test
+    void explicitRebuildRecoversUnreclaimablePreviewPortWithoutAcceptingAnotherEffect() throws Exception {
+        var guest = new PreviewGuest() {
+            boolean replaced;
+            volatile boolean retirementProven;
+            final AtomicInteger failedRecoveries = new AtomicInteger();
+
+            @Override
+            public PreviewTarget previewTarget(String owner) {
+                if (submissions.get() > 0 && !replaced) {
+                    failedRecoveries.incrementAndGet();
+                    throw new IllegalStateException("original loopback port is occupied");
+                }
+                return target;
+            }
+
+            @Override
+            public void maintain(String owner, String action) {
+                assertEquals("Rebuild", action);
+                target = new PreviewTarget("replacement", 43001);
+                replaced = true;
+            }
+
+            @Override
+            public boolean previewRetired(String owner, PreviewTarget previous) {
+                return retirementProven;
+            }
+        };
+        guest.loseAcknowledgement = true;
+        var calls = List.of(new AgentProtocol.ToolCall("register", "Preview", "{\"port\":5173}"), tool("later"));
+        agent((messages, tools) -> new AgentProtocol.Reply("", calls, 1L, null, ""), guest, 5);
+        String run = agent.receive(conversation, "request", "登记预览").runId();
+        await(() -> store.run(run).state() == RunState.BLOCKED);
+        var pending = store.pending(run).getFirst();
+        var previous = store.previewChange(pending).orElseThrow();
+        agent.recover(run);
+        await(() -> guest.failedRecoveries.get() > 0 && store.run(run).state() == RunState.BLOCKED);
+        assertEquals(Map.of(previous.hostname(), 5173), store.previewRoutes(project, "active"));
+
+        assertTrue(store.blockedPreviewTarget(project).isEmpty());
+        store.lockEnvironment(project, "Rebuild");
+        assertEquals(previous.target(), store.blockedPreviewTarget(project).orElseThrow());
+        agent.recover(run);
+        assertEquals(RunState.BLOCKED, store.run(run).state());
+        assertThrows(WorkbenchRejection.class, () -> store.lockEnvironment(project, "Rebuild"));
+        store.unlockEnvironment(project);
+        agent.maintain(project, "Rebuild");
+        await(() -> store.run(run).state() == RunState.BLOCKED);
+        assertTrue(store.previewChange(pending).isPresent());
+        assertEquals(0, guest.executions.get());
+        guest.retirementProven = true;
+        agent.stop(run);
+        await(() -> store.run(run).state() == RunState.STOPPED);
+        assertTrue(store.previewRoutes(project, "active").isEmpty());
+        var receipts = store.timeline(conversation).stream().filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(2, receipts.size());
+        assertEquals("FAILED", json.readTree(receipts.getFirst().get("text").toString()).path("operationStatus").asText());
+        assertTrue(json.readTree(receipts.getLast().get("text").toString()).path("notStarted").asBoolean());
+        assertTrue(store.pending(run).isEmpty());
+        assertEquals(0, guest.reconciliations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PROPOSED", "PREPARED", "ADMITTED"})
+    void blockedGuestExecutionCannotAuthorizeReplacement(String state) {
+        String run = store.receive(conversation, "start", "执行 Bash", 3).runId();
+        store.next(run);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(tool("bash")), 1L, null, ""));
+        var call = store.pending(run).getFirst();
+        if (!state.equals("PROPOSED")) {
+            assertTrue(store.prepare(call, new ExecutionEnvironment.Prepared("container", "start", "exec")));
+        }
+        if (state.equals("ADMITTED")) {
+            assertTrue(store.admit(call));
+        }
+        store.state(run, RunState.BLOCKED, "原执行待核对");
+        assertThrows(WorkbenchRejection.class, () -> store.lockEnvironment(project, "Rebuild"));
+        assertThrows(WorkbenchRejection.class, () -> store.lockEnvironment(project, "Rollback"));
+        assertEquals(state, store.pending(run).getFirst().state());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"register", "revoke"})
+    void retiredIntentAndItsFailureReceiptCommitTogether(String action) {
+        String run = store.receive(conversation, "open", "预览", 4).runId();
+        store.next(run);
+        var target = new ExecutionEnvironment.PreviewTarget("retired", 20001);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(
+                new AgentProtocol.ToolCall("register", "Preview", "{\"port\":80}")), 1L, null, ""));
+        Workbench.Call registration = store.pending(run).getFirst();
+        assertTrue(store.admitHost(registration));
+        var route = store.stagePreview(registration, target, 80, null);
+        if (action.equals("revoke")) {
+            store.result(registration, "{\"operationStatus\":\"SUCCEEDED\"}", null, false);
+            var revoke = new AgentProtocol.ToolCall("revoke", "Preview", "{\"revoke\":\"" + registration.id() + "\"}");
+            store.assistant(run, new AgentProtocol.Reply("", List.of(revoke), 1L, null, ""));
+            var call = store.pending(run).getFirst();
+            assertTrue(store.admitHost(call));
+            store.stagePreview(call, target, null, registration.id());
+        }
+        var call = store.pending(run).getFirst();
+        var before = store.timeline(conversation);
+        var source = new SQLiteDataSource();
+        source.setUrl("jdbc:sqlite:" + temp.resolve("control.db"));
+        var jdbc = new JdbcTemplate(source);
+        jdbc.execute("""
+                CREATE TRIGGER fail_tool_receipt BEFORE INSERT ON record WHEN NEW.role='tool'
+                BEGIN SELECT RAISE(ABORT,'fixture interrupted receipt'); END
+                """);
+        String failed = "{\"operationStatus\":\"FAILED\"}";
+        assertThrows(DataAccessException.class, () -> store.finishRetiredPreview(call, failed));
+        assertEquals(before, store.timeline(conversation));
+        assertEquals(call.id(), store.pending(run).getFirst().id());
+        var routesAfterFailure = store.previewRoutes(project, target.generation());
+        assertEquals(action.equals("register"), routesAfterFailure.containsKey(route.hostname()));
+        jdbc.execute("DROP TRIGGER fail_tool_receipt");
+        store.finishRetiredPreview(call, failed);
+        store.finishRetiredPreview(call, failed);
+        assertTrue(store.previewRoutes(project, target.generation()).isEmpty());
+        assertTrue(store.pending(run).isEmpty());
+        assertEquals(before.size() + 1, store.timeline(conversation).size());
+        assertEquals(failed, store.timeline(conversation).getLast().get("text"));
+    }
+
+    @Test
+    void unsupportedRegistrationRejectsMaintenanceWithoutCreatingOrClearingItsLock() throws Exception {
+        Path control = Files.createDirectories(temp.resolve("environments").resolve(project));
+        Path registration = control.resolve("environment.json");
+        String oldRegistration = "{\"previewRuntime\":2}";
+        Files.writeString(registration, oldRegistration);
+        json.writeValue(temp.resolve("runtime-catalog.json").toFile(), Map.of("previewRuntime", 3));
+        try (var environment = new DockerDevelopmentEnvironment(temp, json, 1)) {
+            agent = WorkbenchDockerTest.agent(temp, store, environment, (messages, tools) -> {
+                throw new AssertionError("维护拒绝不应调用模型");
+            });
+            var refusal = assertThrows(WorkbenchRejection.class, () -> agent.maintain(project, "Rebuild"));
+            assertEquals(WorkbenchRejection.Kind.INVALID, refusal.kind());
+            assertEquals("", store.maintenance(project));
+            store.lockEnvironment(project, "Restart");
+            assertThrows(WorkbenchRejection.class, () -> agent.maintain(project, "Rebuild"));
+            assertEquals("Restart", store.maintenance(project));
+            assertEquals(oldRegistration, Files.readString(registration));
+        }
+    }
+
+    @Test
+    void previewShortcutsRespectConversationOriginRevocationAndRegisteredEnvironmentWithoutDocker() throws Exception {
+        var target = new ExecutionEnvironment.PreviewTarget(UUID.randomUUID().toString(), 22197);
+        String other = store.conversation(project, "同项目的另一段对话");
+        String a = savePreview(conversation, target, null);
+        String b = savePreview(other, target, null);
+        var history = store.timeline(conversation);
+
+        String installation = "df-wb-0123456789ab";
+        String namespace = installation + "-p" + project.replace("-", "");
+        String owner = namespace + "-g0123456789ab";
+        Path registry = Files.createDirectories(temp.resolve("environments").resolve(project)).resolve("environment.json");
+        var registration = json.createObjectNode()
+                .put("owner", owner).put("installation", installation).put("project", project)
+                .put("endpoint", "fixture").put("container", owner + "-dev").put("gatewayId", "a".repeat(64))
+                .put("previewRuntime", 3)
+                .put("parent", temp.resolve("projects").resolve(project).toRealPath().toString())
+                .put("stateVolume", namespace + "-state").put("previewGeneration", target.generation())
+                .put("previewPort", target.hostPort());
+        json.writeValue(temp.resolve("runtime-catalog.json").toFile(),
+                Map.of("owner", installation, "endpoint", "fixture", "previewRuntime", 3));
+        try (var environment = new DockerDevelopmentEnvironment(temp, json, 1)) {
+            agent = WorkbenchDockerTest.agent(temp, store, environment, (messages, tools) -> {
+                throw new AssertionError("查询快捷入口不应调用模型");
+            });
+            assertTrue(agent.activePreviewRouteIds(conversation).isEmpty());
+            assertFalse(Files.exists(registry));
+            json.writeValue(registry.toFile(), registration);
+            assertEquals(List.of(a), agent.activePreviewRouteIds(conversation).orElseThrow());
+            assertEquals(List.of(b), agent.activePreviewRouteIds(other).orElseThrow());
+            savePreview(other, target, a);
+            assertEquals(List.of(), agent.activePreviewRouteIds(conversation).orElseThrow());
+            assertEquals(List.of(b), agent.activePreviewRouteIds(other).orElseThrow());
+            json.writeValue(registry.toFile(), registration.put("previewGeneration", UUID.randomUUID().toString()));
+            assertEquals(List.of(), agent.activePreviewRouteIds(other).orElseThrow());
+            assertEquals(history, store.timeline(conversation));
+        }
+    }
+
+    private String savePreview(String chat, ExecutionEnvironment.PreviewTarget target, String revoke) throws Exception {
+        String run = store.receive(chat, UUID.randomUUID().toString(), "更新预览", 2).runId();
+        store.next(run);
+        String args = json.writeValueAsString(revoke == null ? Map.of("port", 5173) : Map.of("revoke", revoke));
+        var proposed = new AgentProtocol.ToolCall("preview", "Preview", args);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(proposed), 1L, null, ""));
+        var call = store.pending(run).getFirst();
+        assertTrue(store.admitHost(call));
+        var change = store.stagePreview(call, target, revoke == null ? 5173 : null, revoke);
+        store.result(call, json.writeValueAsString(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED",
+                "value", Map.of("routeId", change.routeId()))), null, false);
+        store.state(run, RunState.COMPLETED, "已完成");
+        return change.routeId();
+    }
+
+    @Test
+    void revokeNeedsCurrentProjectAndGenerationAndPreservesOtherRoutes() {
+        String run = store.receive(conversation, "preview", "管理预览", 4).runId();
+        store.next(run);
+        var target = new ExecutionEnvironment.PreviewTarget("active", 22197);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(
+                new AgentProtocol.ToolCall("first", "Preview", "{\"port\":80}"),
+                new AgentProtocol.ToolCall("second", "Preview", "{\"port\":80}")), 1L, null, ""));
+        var calls = store.pending(run);
+        assertFalse(store.admitHost(calls.getLast()));
+        assertFalse(store.prepare(calls.getFirst(), new ExecutionEnvironment.Prepared("container", "boot", "preview")));
+        assertTrue(store.admitHost(calls.getFirst()));
+        var first = store.stagePreview(calls.getFirst(), target, 80, null);
+        assertEquals(first, store.stagePreview(calls.getFirst(), target, 80, null));
+        store.result(calls.getFirst(), "ok", null, false);
+        assertTrue(store.admitHost(calls.getLast()));
+        var second = store.stagePreview(calls.getLast(), target, 80, null);
+        assertNotEquals(first.hostname(), second.hostname());
+        store.result(calls.getLast(), "ok", null, false);
+        String other = store.beginProject("B", null);
+        store.projectResult(other, files.prepare(other, null), null);
+        String otherConversation = store.conversation(other, "B");
+        String foreign = store.receive(otherConversation, "revoke", "撤销", 3).runId();
+        store.next(foreign);
+        var revoke = new AgentProtocol.ToolCall("revoke", "Preview", "{\"revoke\":\"" + first.routeId() + "\"}");
+        store.assistant(foreign, new AgentProtocol.Reply("", List.of(revoke), 1L, null, ""));
+        var unauthorized = store.pending(foreign).getFirst();
+        assertTrue(store.admitHost(unauthorized));
+        assertThrows(WorkbenchRejection.class, () -> store.stagePreview(unauthorized, target, null, first.routeId()));
+        store.assistant(run, new AgentProtocol.Reply("", List.of(revoke), 1L, null, ""));
+        var authorized = store.pending(run).getFirst();
+        assertTrue(store.admitHost(authorized));
+        var replacement = new ExecutionEnvironment.PreviewTarget("replacement", 22197);
+        assertThrows(WorkbenchRejection.class, () -> store.stagePreview(authorized, replacement, null, first.routeId()));
+        assertTrue(store.stagePreview(authorized, target, null, first.routeId()).revoke());
+        assertEquals(Map.of(second.hostname(), 80), store.previewRoutes(project, target.generation()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"admission", "changed-generation", "changed-port"})
+    void interruptedOrReplacedPreviewNeverPublishesOldRoutesIntoAnotherEnvironment(String point) throws Exception {
+        String run = store.receive(conversation, "start", "预览", 4).runId();
+        store.next(run);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(
+                new AgentProtocol.ToolCall("preview", "Preview", "{\"port\":5173}"), tool("later")), 1L, null, ""));
+        var original = store.pending(run).getFirst();
+        assertTrue(store.admitHost(original));
+        var guest = new PreviewGuest() {
+            @Override
+            public boolean previewRetired(String owner, PreviewTarget previous) {
+                return !target.generation().equals(previous.generation());
+            }
+        };
+        if (!point.equals("admission")) {
+            store.stagePreview(original, guest.target, 5173, null);
+            guest.target = point.equals("changed-generation")
+                    ? new ExecutionEnvironment.PreviewTarget("replacement", 22197)
+                    : new ExecutionEnvironment.PreviewTarget("active", 31894);
+        }
+        store.stop(run);
+        agent((messages, tools) -> { throw new AssertionError("恢复不应请求模型"); }, guest, 4);
+        agent.startup();
+        if (point.equals("changed-port")) {
+            await(() -> store.run(run).state() == RunState.BLOCKED);
+            assertTrue(store.previewChange(original).isPresent());
+            guest.target = new ExecutionEnvironment.PreviewTarget("replacement", 31894);
+            agent.recover(run);
+        }
+        await(() -> store.run(run).state() == RunState.STOPPED);
+        var receipts = store.timeline(conversation).stream().filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(2, receipts.size());
+        assertEquals("FAILED", json.readTree(receipts.getFirst().get("text").toString()).path("operationStatus").asText());
+        assertTrue(json.readTree(receipts.getLast().get("text").toString()).path("notStarted").asBoolean());
+        assertEquals(0, guest.probes.get());
+        assertEquals(0, guest.submissions.get());
+        assertEquals(0, guest.executions.get());
+        assertEquals(0, guest.reconciliations.get());
+    }
+
+    @Test
+    void rejectedPreviewArgumentsAndNewInputDuringProbeCannotPersistARoute() throws Exception {
+        var calls = List.of(
+                new AgentProtocol.ToolCall("arbitrary", "Preview", "{\"port\":80,\"host\":\"other\"}"),
+                new AgentProtocol.ToolCall("large", "Preview", "{\"port\":65536}"),
+                new AgentProtocol.ToolCall("zero", "Preview", "{\"port\":0}"),
+                new AgentProtocol.ToolCall("fraction", "Preview", "{\"port\":1.5}"),
+                new AgentProtocol.ToolCall("id", "Preview", "{\"revoke\":\"not-an-id\"}"),
+                new AgentProtocol.ToolCall("corrected", "Preview", "{\"port\":1}"));
+        var guest = new PreviewGuest() {
+            @Override
+            public void probePreview(String owner, PreviewTarget expected, int port) {
+                super.probePreview(owner, expected, port);
+                store.receive(conversation, "correction", "不用预览了", 4);
+            }
+        };
+        var turns = new AtomicInteger();
+        agent((messages, tools) -> turns.incrementAndGet() == 1
+                ? new AgentProtocol.Reply("", calls, 1L, null, "") : finalText("已停止预览"), guest, 4);
+        String run = agent.receive(conversation, "start", "启动预览").runId();
+        await(() -> store.run(run).state() == RunState.COMPLETED);
+        var results = store.timeline(conversation).stream().filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(calls.size(), results.size());
+        for (var row : results.subList(0, calls.size() - 1)) {
+            assertTrue(json.readTree(row.get("text").toString()).path("notStarted").asBoolean());
+        }
+        assertEquals("FAILED", json.readTree(results.getLast().get("text").toString()).path("operationStatus").asText());
+        assertEquals(1, guest.probes.get());
+        assertEquals(0, guest.submissions.get());
+        assertTrue(store.previewRoutes(project, guest.target.generation()).isEmpty());
+    }
+
+    @Test
+    void manySmallOutputFramesRemainBoundedAndPageFromTheFirstUnreturnedByte() {
+        String run = store.receive(conversation, "capture", "读取输出", 4).runId();
+        store.next(run);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(tool("capture")), 1L, null, ""));
+        var command = store.pending(run).getFirst();
+        for (int i = 0; i < 70; i++) {
+            store.capture(command.id(), i % 2 == 0 ? "stdout" : "stderr", new byte[] {(byte) (65 + i % 26)});
+        }
+        store.result(command, "{\"exit\":0}", 0, false);
+        store.assistant(run, new AgentProtocol.Reply("", List.of(lookup("read", "{\"kind\":\"output\",\"ref\":\""
+                + command.id() + "\"}")), 1L, null, ""));
+        var call = store.pending(run).getFirst();
+        assertTrue(store.admitHost(call));
+        var page = store.lookup(call, "output", command.id(), 0, 8192);
+        assertEquals(64, ((List<?>) page.get("chunks")).size());
+        assertEquals(64L, page.get("next"));
+        assertEquals(70L, page.get("bytes"));
+        var rest = json.valueToTree(store.lookup(call, "output", command.id(), 64, 8192));
+        assertEquals("M", rest.at("/chunks/0/text").textValue());
+        assertEquals(6, rest.get("chunks").size());
+        assertEquals(70L, rest.get("next").asLong());
+        assertEquals(70, ((List<?>) store.output(conversation, command.id(), 0, 8192).get("chunks")).size());
+    }
+
+    @Test
+    void hostLookupCannotReadAnotherConversationOrAcceptScopeOrUnboundedPages() throws Exception {
+        String other = store.conversation(project, "同项目的另一对话");
+        String prior = store.receive(other, "other", "另一对话私有", 4).runId();
+        long seq = store.next(prior).context().records().getFirst().seq();
+        store.assistant(prior, new AgentProtocol.Reply("", List.of(tool("other-tool")), 1L, null, ""));
+        var foreign = store.pending(prior).getFirst();
+        store.capture(foreign.id(), "stdout", "不可见".getBytes(StandardCharsets.UTF_8));
+        store.result(foreign, "{}", 0, false);
+        store.assistant(prior, finalText("完成"));
+        var calls = List.of(
+                lookup("other-record", "{\"kind\":\"history\",\"ref\":\"" + seq + "\"}"),
+                lookup("other-output", "{\"kind\":\"output\",\"ref\":\"" + foreign.id() + "\"}"),
+                lookup("other-kind", "{\"kind\":\"preview\"}"),
+                lookup("escape", "{\"kind\":\"history\",\"conversation\":\"" + other + "\"}"),
+                lookup("oversize", "{\"kind\":\"history\",\"limit\":8193}"),
+                lookup("negative", "{\"kind\":\"history\",\"offset\":-1}"),
+                lookup("overflow", "{\"kind\":\"history\",\"limit\":4294967297}"),
+                lookup("missing-ref", "{\"kind\":\"output\"}"));
+        var turns = new AtomicInteger();
+        var guest = new Guest();
+        agent((messages, tools) -> turns.incrementAndGet() == 1
+                ? new AgentProtocol.Reply("", calls, 1L, null, "") : finalText("完成"), guest, 4);
+        String run = agent.receive(conversation, "lookup", "查询").runId();
+        await(() -> store.run(run).state() == RunState.COMPLETED);
+        var receipts = store.timeline(conversation).stream().filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(calls.size(), receipts.size());
+        for (int i = 0; i < receipts.size(); i++) {
+            var receipt = json.readTree(receipts.get(i).get("text").toString());
+            assertFalse(receipt.has("exit") || receipt.has("value"));
+            if (i < 2) {
+                assertEquals("FAILED", receipt.get("operationStatus").asText());
+            } else {
+                assertTrue(receipt.path("notStarted").asBoolean());
+            }
+        }
+        assertEquals(0, guest.preparations.get());
+        assertEquals(0, guest.executions.get());
+        assertEquals(0, guest.reconciliations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void startupResolvesInterruptedHostReadAndPreservesItsPositionWithoutDocker(boolean stop) throws Exception {
+        String run = store.receive(conversation, "lookup", "查询", 4).runId();
+        store.next(run);
+        var calls = List.of(lookup("first", "{\"kind\":\"history\"}"), lookup("second", "{\"kind\":\"history\"}"));
+        store.assistant(run, new AgentProtocol.Reply("", calls, 1L, null, ""));
+        var pending = store.pending(run);
+        assertFalse(store.admitHost(pending.getLast()));
+        assertTrue(store.admitHost(pending.getFirst()));
+        assertFalse(store.lookup(pending.getFirst(), "history", "", 0, 1).isEmpty());
+        var guest = new Guest();
+        agent((messages, tools) -> {
+            throw new AssertionError("恢复期间不应重新调用模型");
+        }, guest, 4);
+        if (stop) {
+            agent.stop(run);
+        }
+        agent.startup();
+        await(() -> store.run(run).state() == (stop ? RunState.STOPPED : RunState.PAUSED));
+        var receipts = store.timeline(conversation).stream().filter(row -> "tool".equals(row.get("role"))).toList();
+        assertEquals(List.of("first", "second"), receipts.stream().map(row -> row.get("provider_id")).toList());
+        var interrupted = json.readTree(receipts.getFirst().get("text").toString());
+        assertEquals("FAILED", interrupted.get("operationStatus").asText());
+        assertFalse(interrupted.has("exit") || interrupted.has("notStarted") || interrupted.has("value"));
+        assertTrue(json.readTree(receipts.getLast().get("text").toString()).path("notStarted").asBoolean());
+        assertTrue(store.pending(run).isEmpty());
+        assertThrows(WorkbenchRejection.class, () -> store.lookup(pending.getFirst(), "history", "", 0, 1));
+        assertEquals(0, guest.reconciliations.get());
     }
 
     static void await(BooleanSupplier condition) throws Exception {
@@ -186,7 +776,8 @@ class WorkbenchIntegrationTest {
                     if (turns.getAndIncrement() == 0) {
                         return new AgentProtocol.Reply(
                                 "",
-                                List.of(tool("provider-A"), tool("provider-B")),
+                                List.of(tool("provider-A"), tool("provider-B"),
+                                        lookup("provider-C", "{\"kind\":\"history\"}")),
                                 1L,
                                 null,
                                 "original reasoning");
@@ -200,9 +791,10 @@ class WorkbenchIntegrationTest {
                     assertEquals("{\"command\": \"echo value\"}", a.calls().getFirst().arguments());
                     var results = history.stream().filter(m -> m.role().equals("tool")).toList();
                     assertEquals(
-                            List.of("provider-A", "provider-B"),
+                            List.of("provider-A", "provider-B", "provider-C"),
                             results.stream().map(AgentProtocol.Message::callId).toList());
                     assertTrue(results.get(1).text().contains("\"notStarted\":true"));
+                    assertTrue(results.get(2).text().contains("\"notStarted\":true"));
                     assertEquals("现在只需要解释", history.getLast().text());
                     return finalText("已解释");
                 },
@@ -225,7 +817,7 @@ class WorkbenchIntegrationTest {
         var guest = new Guest();
         guest.canProve = false;
         guest.exit = null;
-        store.prepare(call, guest.prepare(snap.run(), call, "scope"), "hash");
+        store.prepare(call, guest.prepare(snap.run(), call));
         store.admit(call);
         store.capture(call.id(), "stderr", "abcdefgh".getBytes(StandardCharsets.UTF_8));
         var active = store.activeTools(conversation).getFirst();
@@ -597,7 +1189,7 @@ class WorkbenchIntegrationTest {
         var guest = new Guest();
         guest.exit = null;
         if (!point.equals("PROPOSED")) {
-            assertTrue(store.prepare(call, guest.prepare(snapshot.run(), call, "scope"), "hash"));
+            assertTrue(store.prepare(call, guest.prepare(snapshot.run(), call)));
         }
         if (List.of("ADMITTED", "CAPTURED", "RESULT").contains(point)) {
             assertTrue(store.admit(call));

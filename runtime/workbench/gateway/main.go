@@ -1,298 +1,245 @@
 package main
 
 import (
-	"bufio"
-	"context"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"log"
-	"net"
-	"net/http"
-	"net/http/httputil"
-	"net/url"
-	"os"
-	"strconv"
-	"strings"
-	"sync"
-	"time"
+    "context"
+    "crypto/sha256"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "io"
+    "log"
+    "net"
+    "net/http"
+    "net/http/httputil"
+    "net/netip"
+    "net/url"
+    "os"
+    "regexp"
+    "strconv"
+    "strings"
+    "sync"
+    "time"
 )
 
-type listener struct{ Address, Inode string }
+const configPath = "/routes/routes.json"
+const controlSocket = "/run/preview/control.sock"
 
-func find(port int) (listener, bool) {
-	var found listener
-	for _, table := range []struct{ path, addr string }{{"/proc/net/tcp", "127.0.0.1"}, {"/proc/net/tcp6", "::1"}} {
-		f, err := os.Open(table.path)
-		if err != nil {
-			continue
-		}
-		scan := bufio.NewScanner(f)
-		for scan.Scan() {
-			fields := strings.Fields(scan.Text())
-			if len(fields) < 10 || fields[3] != "0A" {
-				continue
-			}
-			parts := strings.Split(fields[1], ":")
-			if len(parts) != 2 {
-				continue
-			}
-			n, _ := strconv.ParseInt(parts[1], 16, 32)
-			if int(n) != port {
-				continue
-			}
-			switch parts[0] {
-			case "00000000", "0100007F", "00000000000000000000000000000000", "00000000000000000000000001000000":
-				if found.Inode != "" {
-					f.Close()
-					return listener{}, false
-				}
-				found = listener{net.JoinHostPort(table.addr, strconv.Itoa(port)), fields[9]}
-			}
-		}
-		f.Close()
-	}
-	return found, found.Inode != ""
-}
+var previewHost = regexp.MustCompile(`^p-[a-f0-9]{24}\.localhost$`)
 
 type route struct {
-	Host, Project, Owner string
-	refresh              sync.Mutex
-	nextCheck            time.Time
-	lastStatus           int
-	Port                 int
-	Bind                 listener
-	Proxy                *httputil.ReverseProxy
-	Transport            *http.Transport
-	stale                bool
-}
-type registry struct {
-	sync.RWMutex
-	hosts map[string]*route
-	relay *relay
+    target string
+    live context.Context
+    revoke context.CancelFunc
+    proxy *httputil.ReverseProxy
+    transport *http.Transport
 }
 
-func (r *registry) expire(p *route) {
-	r.Lock()
-	fresh := !p.stale
-	p.stale = true
-	r.Unlock()
-	if fresh {
-		p.Transport.CloseIdleConnections()
-	}
-}
-func (r *registry) live(p *route) bool {
-	r.RLock()
-	stale := p.stale
-	r.RUnlock()
-	if stale {
-		return false
-	}
-	got, ok := find(p.Port)
-	if !ok || got != p.Bind {
-		r.expire(p)
-		return false
-	}
-	return true
-}
-func (r *registry) register(w http.ResponseWriter, req *http.Request) {
-	if req.Method != "POST" || req.URL.Path != "/routes" {
-		http.NotFound(w, req)
-		return
-	}
-	var cmd struct {
-		Project           string
-		Inode, Owner      string
-		Port, WindowsPort int
-	}
-	if json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&cmd) != nil || cmd.Project == "" || cmd.Port < 1 || cmd.Port > 65535 || cmd.Port >= 8400 && cmd.Port <= 8402 || cmd.WindowsPort < 1 || cmd.WindowsPort > 65535 {
-		http.Error(w, "invalid route", 400)
-		return
-	}
-	id, ok := find(cmd.Port)
-	if !ok || id.Inode != cmd.Inode {
-		http.Error(w, "listener unavailable", 409)
-		return
-	}
-	var bits [12]byte
-	if _, err := rand.Read(bits[:]); err != nil {
-		http.Error(w, "unavailable", 503)
-		return
-	}
-	p := r.newRoute("p-"+hex.EncodeToString(bits[:])+".localhost", cmd.Project, cmd.Port, cmd.Owner, id)
-	if err := probe(req.Context(), p); err != nil {
-		http.Error(w, "HTTP preview unavailable", 409)
-		return
-	}
-	r.Lock()
-	for _, other := range r.hosts {
-		if !other.stale && other.Port == p.Port && other.Bind == id && other.Project != p.Project {
-			r.Unlock()
-			http.Error(w, "listener already registered", 409)
-			return
-		}
-	}
-	r.hosts[p.Host] = p
-	r.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"url": fmt.Sprintf("http://%s:%d", p.Host, cmd.WindowsPort)})
-}
-func (r *registry) newRoute(host, project string, port int, owner string, id listener) *route {
-	p := &route{Host: host, Project: project, Port: port, Bind: id, Owner: owner}
-	dst := &url.URL{Scheme: "http", Host: id.Address}
-	p.Transport = &http.Transport{Proxy: nil, IdleConnTimeout: 45 * time.Second, ResponseHeaderTimeout: 15 * time.Second}
-	p.Transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if !r.live(p) {
-			return nil, errors.New("listener ended")
-		}
-		c, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
-		if err == nil && !r.live(p) {
-			c.Close()
-			return nil, errors.New("listener changed")
-		}
-		return c, err
-	}
-	p.Proxy = &httputil.ReverseProxy{Transport: p.Transport, Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(dst)
-		pr.Out.Host = pr.In.Host
-		pr.SetXForwarded()
-	}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-		if !r.live(p) {
-			http.Error(w, "preview unavailable", 503)
-		} else {
-			http.Error(w, "preview unavailable", 502)
-		}
-	}}
-	return p
+type gateway struct {
+    mu sync.RWMutex
+    routes map[string]*route
+    dev developmentEndpoint
 }
 
-func probe(ctx context.Context, p *route) error {
-	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	check, err := http.NewRequestWithContext(checkCtx, http.MethodHead, "http://"+p.Bind.Address, nil)
-	if err != nil {
-		return err
-	}
-	check.Host = p.Host
-	first, err := p.Transport.RoundTrip(check)
-	if err != nil {
-		p.Transport.CloseIdleConnections()
-		return err
-	}
-	first.Body.Close()
-	return nil
+type developmentEndpoint struct {
+    ip netip.Addr
+    local *net.TCPAddr
 }
 
-// 仅在用户访问已变更的监听时，请同一代控制端重新验证其唯一持有进程。
-func (r *registry) recover(ctx context.Context, p *route) (*route, int) {
-	if p.Owner == "" {
-		return nil, http.StatusGone
-	}
-	if !p.refresh.TryLock() {
-		return nil, http.StatusServiceUnavailable
-	}
-	defer p.refresh.Unlock()
-	r.RLock()
-	current := r.hosts[p.Host]
-	r.RUnlock()
-	if current != p {
-		return current, http.StatusOK
-	}
-	if time.Now().Before(p.nextCheck) {
-		return nil, p.lastStatus
-	}
-	status := http.StatusServiceUnavailable
-	defer func() {
-		p.lastStatus = status
-		p.nextCheck = time.Now().Add(time.Second)
-	}()
-	id, ok := find(p.Port)
-	if !ok {
-		return nil, status
-	}
-	answer := r.relay.ask(ctx, &query{Kind: "revalidate", Ref: strconv.Itoa(p.Port), done: make(chan reply, 1)})
-	var proof struct{ Inode, Owner string }
-	if answer.Status != 200 || json.Unmarshal(answer.Body, &proof) != nil || proof.Inode != id.Inode {
-		return nil, status
-	}
-	if proof.Owner != p.Owner {
-		status = http.StatusGone
-		return nil, status
-	}
-	next := r.newRoute(p.Host, p.Project, p.Port, p.Owner, id)
-	if probe(ctx, next) != nil {
-		return nil, status
-	}
-	r.Lock()
-	r.hosts[p.Host] = next
-	r.Unlock()
-	return next, http.StatusOK
+func configuredDevelopment() (developmentEndpoint, error) {
+    ip, err := netip.ParseAddr(os.Getenv("DF_PREVIEW_DEV_IP"))
+    if err != nil || !ip.Is4() || !ip.IsPrivate() {
+        return developmentEndpoint{}, errors.New("invalid development endpoint")
+    }
+    addresses, err := net.InterfaceAddrs()
+    if err != nil {
+        return developmentEndpoint{}, err
+    }
+    remote := net.IP(ip.AsSlice())
+    for _, address := range addresses {
+        subnet, ok := address.(*net.IPNet)
+        if ok && subnet.Contains(remote) && !subnet.IP.Equal(remote) {
+            return developmentEndpoint{ip, &net.TCPAddr{IP: subnet.IP}}, nil
+        }
+    }
+    return developmentEndpoint{}, errors.New("development endpoint is not directly connected")
 }
 
-func (r *registry) preview(w http.ResponseWriter, req *http.Request) {
-	host, _, err := net.SplitHostPort(req.Host)
-	if err != nil {
-		host = req.Host
-	}
-	r.RLock()
-	p := r.hosts[strings.ToLower(host)]
-	r.RUnlock()
-	if p == nil {
-		http.NotFound(w, req)
-		return
-	}
-	if !r.live(p) {
-		var status int
-		p, status = r.recover(req.Context(), p)
-		if p == nil {
-			http.Error(w, http.StatusText(status), status)
-			return
-		}
-	}
-	p.Proxy.ServeHTTP(w, req)
+func (dev developmentEndpoint) target(port int) string {
+    return netip.AddrPortFrom(dev.ip, uint16(port)).String()
 }
+
+func (dev developmentEndpoint) transport() *http.Transport {
+    // 探测和代理均绑定项目内网的本地地址，使用宿主预留的数字目的地址。
+    dialer := &net.Dialer{LocalAddr: dev.local, Timeout: 5 * time.Second}
+    return &http.Transport{DialContext: dialer.DialContext}
+}
+
+func (dev developmentEndpoint) newRoute(target string) *route {
+    live, revoke := context.WithCancel(context.Background())
+    dst := &url.URL{Scheme: "http", Host: target}
+    transport := dev.transport()
+
+    proxy := &httputil.ReverseProxy{
+        Transport: transport,
+        ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+            http.Error(w, "preview service unavailable", http.StatusBadGateway)
+        },
+        Rewrite: func(request *httputil.ProxyRequest) {
+            request.SetURL(dst)
+            request.Out.Host = request.In.Host
+        },
+    }
+    return &route{target: target, live: live, revoke: revoke, proxy: proxy, transport: transport}
+}
+
+func (g *gateway) reload(path, expected string) (string, error) {
+    g.mu.Lock()
+    defer g.mu.Unlock()
+    raw, err := os.ReadFile(path)
+    if err != nil {
+        return "", err
+    }
+    digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+    if expected != "" && digest != expected {
+        return "", errors.New("route snapshot changed")
+    }
+    var ports map[string]int
+    if err := json.Unmarshal(raw, &ports); err != nil || ports == nil {
+        return "", errors.New("invalid route snapshot")
+    }
+    targets := make(map[string]string, len(ports))
+    for host, port := range ports {
+        if !previewHost.MatchString(host) || port < 1 || port > 65535 {
+            return "", errors.New("invalid preview route")
+        }
+        targets[host] = g.dev.target(port)
+    }
+
+    // 保留相同登记的活动请求；删除或改投上游须撤销旧路由上的流。
+    next := make(map[string]*route, len(targets))
+    for host, target := range targets {
+        if current := g.routes[host]; current != nil && current.target == target {
+            next[host] = current
+        } else {
+            next[host] = g.dev.newRoute(target)
+        }
+    }
+    for host, previous := range g.routes {
+        if previous != next[host] {
+            previous.revoke()
+            previous.transport.CloseIdleConnections()
+        }
+    }
+    g.routes = next
+    return digest, nil
+}
+
+func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+    host, _, err := net.SplitHostPort(r.Host)
+    if err != nil {
+        host = r.Host
+    }
+    g.mu.RLock()
+    entry := g.routes[strings.ToLower(host)]
+    g.mu.RUnlock()
+    if entry == nil {
+        http.NotFound(w, r)
+        return
+    }
+    ctx, cancel := context.WithCancel(r.Context())
+    stop := context.AfterFunc(entry.live, cancel)
+    defer cancel()
+    defer stop()
+    entry.proxy.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// CLI 由宿主按容器 ID 调用，Unix socket 只存在于网关私有 tmpfs。
+func (g *gateway) control(w http.ResponseWriter, r *http.Request) {
+    expected := r.URL.Query().Get("digest")
+    if r.Method != http.MethodPost || r.URL.Path != "/reload" || len(expected) != sha256.Size * 2 {
+        http.NotFound(w, r)
+        return
+    }
+    digest, err := g.reload(configPath, expected)
+    if err != nil {
+        http.Error(w, "route snapshot rejected", http.StatusConflict)
+        return
+    }
+    fmt.Fprintln(w, digest)
+}
+
+func command(args []string) error {
+    if len(args) != 2 {
+        return errors.New("expected reload <sha256> or probe <port>")
+    }
+    switch args[0] {
+    case "reload":
+        client := &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{
+            DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+                return (&net.Dialer{}).DialContext(ctx, "unix", controlSocket)
+            },
+        }}
+        defer client.CloseIdleConnections()
+        reply, err := client.Post("http://gateway/reload?digest="+url.QueryEscape(args[1]), "", nil)
+        if err != nil {
+            return errors.New("gateway control unavailable")
+        }
+        defer reply.Body.Close()
+        body, err := io.ReadAll(io.LimitReader(reply.Body, 128))
+        if err != nil || reply.StatusCode != 200 || strings.TrimSpace(string(body)) != args[1] {
+            return errors.New("gateway did not apply the requested snapshot")
+        }
+        fmt.Println(args[1])
+    case "probe":
+        port, err := strconv.Atoi(args[1])
+        if err != nil || port < 1 || port > 65535 {
+            return errors.New("invalid development port")
+        }
+        dev, err := configuredDevelopment()
+        if err != nil {
+            return err
+        }
+        // 任意有效 HTTP 响应均可确认监听；不跟随重定向，也不读取响应正文。
+        client := &http.Client{Timeout: 5 * time.Second, Transport: dev.transport(), CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+            return http.ErrUseLastResponse
+        }}
+        defer client.CloseIdleConnections()
+        reply, err := client.Get("http://" + dev.target(port) + "/")
+        if err != nil {
+            return errors.New("development service did not return HTTP")
+        }
+        reply.Body.Close()
+        fmt.Println(reply.StatusCode)
+    default:
+        return errors.New("unknown gateway command")
+    }
+    return nil
+}
+
 func main() {
-	cert, err := os.ReadFile("/cert/ca.crt")
-	if err != nil {
-		log.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(cert) {
-		log.Fatal("invalid control CA")
-	}
-	relay := newRelay()
-	r := &registry{hosts: make(map[string]*route), relay: relay}
-	go func() {
-		for range time.Tick(250 * time.Millisecond) {
-			r.RLock()
-			var registered []*route
-			for _, p := range r.hosts {
-				if !p.stale {
-					registered = append(registered, p)
-				}
-			}
-			r.RUnlock()
-			for _, p := range registered {
-				r.live(p)
-			}
-		}
-	}()
-	go func() {
-		log.Fatal((&http.Server{Addr: ":8400", Handler: http.HandlerFunc(r.preview), ReadHeaderTimeout: 5 * time.Second}).ListenAndServe())
-	}()
-	go func() {
-		log.Fatal((&http.Server{Addr: "127.0.0.1:8402", Handler: http.HandlerFunc(relay.guest), ReadHeaderTimeout: 5 * time.Second}).ListenAndServe())
-	}()
-	control := http.NewServeMux()
-	control.HandleFunc("/routes", r.register)
-	control.HandleFunc("/relay/", relay.control)
-	s := &http.Server{Addr: ":8401", Handler: control, ReadHeaderTimeout: 5 * time.Second,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots},
-		ErrorLog:  log.New(io.Discard, "", 0)}
-	log.Fatal(s.ListenAndServeTLS("/cert/server.crt", "/cert/server.key"))
+    if len(os.Args) > 1 {
+        if err := command(os.Args[1:]); err != nil {
+            log.Fatal(err)
+        }
+        return
+    }
+    dev, err := configuredDevelopment()
+    if err != nil {
+        log.Fatal(err)
+    }
+    g := &gateway{dev: dev}
+    if _, err := g.reload(configPath, ""); err != nil {
+        log.Fatal("invalid initial route snapshot")
+    }
+    // Docker 在普通重启时会重新挂载私有 tmpfs。
+    control, err := net.Listen("unix", controlSocket)
+    if err != nil {
+        log.Fatal("cannot open private gateway control")
+    }
+    go func() {
+        server := &http.Server{Handler: http.HandlerFunc(g.control), ReadHeaderTimeout: 5 * time.Second}
+        log.Fatal(server.Serve(control))
+    }()
+    server := &http.Server{Addr: "preview-ingress:8080", Handler: g, ReadHeaderTimeout: 5 * time.Second}
+    log.Fatal(server.ListenAndServe())
 }

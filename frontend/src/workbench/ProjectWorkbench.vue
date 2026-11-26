@@ -12,7 +12,7 @@ import Transcript from './Transcript.vue'
 import WorkbenchDetails from './WorkbenchDetails.vue'
 import WorkbenchDialog from './WorkbenchDialog.vue'
 import WorkbenchNavigation from './WorkbenchNavigation.vue'
-import { previewLinks, recordedChanges, timeline } from './activity'
+import { previewPresentation, recordedChanges, timeline } from './activity'
 import { request, stateText, type ModelCatalog, type ModelChoice } from './api'
 import { useWorkbench } from './useWorkbench'
 
@@ -36,9 +36,10 @@ async function chooseModel(choice: ModelChoice) {
         if (id === conversationId.value) feed.value = { ...feed.value, model: choice }
     })
 }
-const entries = computed(() => timeline(feed.value))
+const previews = computed(() => previewPresentation(feed.value.messages, feed.value.activePreviewRouteIds))
+const entries = computed(() => timeline(feed.value, previews.value))
 const changes = computed(() => recordedChanges(entries.value))
-const links = computed(() => previewLinks(feed.value.messages))
+const links = computed(() => previews.value.links)
 const queued = computed(() => run.value?.state === 'QUEUED')
 const starting = computed(() => !!conversation.value && !loading.value && !entries.value.length && !run.value)
 const media = window.matchMedia('(max-width: 860px)')

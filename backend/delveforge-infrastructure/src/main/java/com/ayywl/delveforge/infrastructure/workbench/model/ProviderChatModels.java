@@ -36,7 +36,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** 原生 ChatModel 只返回提议。四个工具的实际执行仍由 ConversationAgent 准入。 */
+/** 原生 ChatModel 只返回提议，所有工具的实际执行由 ConversationAgent 准入。 */
 final class ProviderChatModels {
     private final Duration timeout;
     private final JdkClientHttpRequestFactory deepSeekHttp;

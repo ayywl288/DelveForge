@@ -5,6 +5,7 @@ import com.ayywl.delveforge.domain.workbench.RunState;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** 控制端保存事实；展示模型与提供者专用历史分别读取。 */
 public interface Workbench {
@@ -36,6 +37,12 @@ public interface Workbench {
     }
 
     record Receipt(String invocation, String state, Integer exit, boolean gap) {}
+
+    /** 登记和撤销都引用最初的 routeId，重新投影同一调用沿用原有地址。 */
+    record PreviewChange(String routeId, String project, ExecutionEnvironment.PreviewTarget target,
+            String hostname, int port, boolean revoke) {}
+
+    record ConversationPreview(String routeId, String project, ExecutionEnvironment.PreviewTarget target) {}
 
     /** 来源配置与当前 Run 的比较只用于本次请求；回执归属于同一助手批次。 */
     record Entry(long seq, AgentProtocol.Message message, boolean sameConfig, Receipt receipt) {
@@ -95,6 +102,12 @@ public interface Workbench {
 
     void lockEnvironment(String project, String operation);
 
+    /** 显式重建持锁期间，返回该项目唯一待核对 Preview 的原代次和端口。 */
+    Optional<ExecutionEnvironment.PreviewTarget> blockedPreviewTarget(String project);
+
+    /** 核对与项目维护互斥。已有维护锁时，待维护结案后重新申请。 */
+    boolean beginRecovery(String run);
+
     void unlockEnvironment(String project);
 
     String maintenance(String project);
@@ -109,9 +122,27 @@ public interface Workbench {
 
     boolean currentDecision(String run);
 
-    boolean prepare(Call call, ExecutionEnvironment.Prepared prepared, String tokenHash);
+    boolean prepare(Call call, ExecutionEnvironment.Prepared prepared);
 
     boolean admit(Call call);
+
+    /** 在当前决定下准入排在首位的宿主 Lookup 或 Preview。 */
+    boolean admitHost(Call call);
+
+    Optional<PreviewChange> previewChange(Call call);
+
+    /** 原网关已确认退役后，原子失效原登记并写入这次调用的唯一失败回执。 */
+    void finishRetiredPreview(Call call, String failureReceipt);
+
+    PreviewChange stagePreview(Call call, ExecutionEnvironment.PreviewTarget target, Integer port, String revoke);
+
+    Map<String, Integer> previewRoutes(String project, String generation);
+
+    /** 只返回原登记回执已成功且仍未撤销的本对话路由。 */
+    List<ConversationPreview> conversationPreviews(String conversation);
+
+    /** 仅从已准入的 invocation 推导归属。查询公开记录与输出时不占用准入写锁。 */
+    Map<String, Object> lookup(Call call, String kind, String ref, int offset, int limit);
 
     void capture(String call, String channel, byte[] bytes);
 
@@ -144,10 +175,6 @@ public interface Workbench {
     void interruptImports();
 
     List<Map<String, Object>> runs(String conversation);
-
-    Map<String, Object> lookup(String tokenHash, String kind, String id, int offset, int limit);
-
-    Map<String, Object> lookup(String project, String tokenHash, String kind, String id, int offset, int limit);
 
     Map<String, Object> output(String conversation, String id, int offset, int limit);
 }

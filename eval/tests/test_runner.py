@@ -302,23 +302,34 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
     def test_receipt_accounting_is_exclusive_and_retains_uncertainty(self):
-        receipts = [{"exit": 0, "outputGap": True}, {"exit": 7}, {"exit": 0, "timedOut": True},
-                    {"exit": None, "timedOut": True, "stopRequested": True}, {"notStarted": True},
-                    {"exit": None, "outputGap": True, "capturedBytes": 3}, {}]
-        messages = [{"role": "assistant", "run_id": "r", "calls": json.dumps([{}] * 8)}]
+        process = [{"exit": 0, "outputGap": True}, {"exit": 7}, {"exit": 0, "timedOut": True},
+                   {"exit": None, "timedOut": True, "stopRequested": True}, {"notStarted": True},
+                   {"exit": None, "outputGap": True, "capturedBytes": 3}, {}]
+        host = [{"notStarted": True}, {"operationStatus": "SUCCEEDED", "value": {"text": "history"}},
+                {"operationStatus": "FAILED", "value": {}, "detail": "record unavailable"}]
+        previews = [{"operationStatus": "SUCCEEDED", "value": {"action": "register", "port": 5173}},
+                    {"operationStatus": "SUCCEEDED", "value": {"action": "revoke", "routeId": "test"}},
+                    {"operationStatus": "FAILED", "detail": "preview unavailable"}, {"notStarted": True}]
+        receipts = process + host + previews
+        messages = [{"role": "assistant", "run_id": "r", "calls": json.dumps([{}] * (len(receipts) + 1))}]
         import uuid
-        for receipt in receipts:
-            receipt["invocation"] = str(uuid.uuid4())
-            messages.append({"role": "tool", "run_id": "r", "calls": "[]", "text": json.dumps(receipt)})
+        for tool, batch in (("Bash", process), ("Lookup", host), ("Preview", previews)):
+            for receipt in batch:
+                receipt["invocation"] = str(uuid.uuid4())
+                messages.append({"role": "tool", "tool_name": tool, "run_id": "r",
+                                 "calls": "[]", "text": json.dumps(receipt)})
         messages.append(messages[-1])
         manifest = {"runId": "r", "conversationId": "c"}
         page = {"chunks": [], "next": 0, "bytes": 0, "gap": False}
-        with tempfile.TemporaryDirectory() as tmp, patch.object(workbench, "api", return_value=page):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(workbench, "api", return_value=page) as output:
             workbench.trace(Path(tmp), manifest, {"messages": messages})
             rows = benchmark.read(Path(tmp) / "trace.json")
             self.assertEqual([json.loads(row["text"]) for row in rows[1:]], receipts + receipts[-1:])
-        self.assertEqual(manifest["toolOutcomes"], dict(SUCCESS=1, NONZERO_EXIT=1, TIMEOUT=2, NOT_STARTED=1, UNKNOWN=2))
-        self.assertEqual((manifest["toolCalls"], manifest["toolExecuted"], manifest["toolFailures"]), (8, 5, 3))
+            for receipt in host + previews:
+                self.assertFalse(any(receipt["invocation"] in call.args[0] for call in output.call_args_list))
+        self.assertEqual(manifest["toolOutcomes"],
+                         dict(SUCCESS=4, NONZERO_EXIT=1, OPERATION_FAILED=2, TIMEOUT=2, NOT_STARTED=3, UNKNOWN=2))
+        self.assertEqual((manifest["toolCalls"], manifest["toolExecuted"], manifest["toolFailures"]), (15, 10, 5))
         self.assertEqual((manifest["toolOutputGaps"], manifest["toolStopRequests"]), (2, 1))
 
     def test_deadline_stop_attempted_even_when_observation_times_out(self):

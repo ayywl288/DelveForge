@@ -20,18 +20,8 @@
     <name>DelveForge</name>
     <description>Local project-based Coding Agent Workbench.</description>
 
-    <!--
-        Monorepo aggregator.
-
-        Backend 由四个 Maven Module 组成，用于约束 ARCHITECTURE.md 定义的
-        Architecture Layer Boundary：
-            delveforge-domain         不依赖其他 DelveForge Module
-            delveforge-application    依赖 domain
-            delveforge-infrastructure 依赖 application / domain
-            delveforge-app            组装 application / infrastructure
-    -->
+    <!-- Infrastructure 实现 Application 端口，App 组装两者。 -->
     <modules>
-        <module>backend/delveforge-domain</module>
         <module>backend/delveforge-application</module>
         <module>backend/delveforge-infrastructure</module>
         <module>backend/delveforge-app</module>

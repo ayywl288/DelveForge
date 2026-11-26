@@ -10,7 +10,6 @@ import com.ayywl.delveforge.infrastructure.workbench.model.SpringWorkbenchModels
 import com.ayywl.delveforge.infrastructure.agent.AgentInstanceLock;
 import com.ayywl.delveforge.infrastructure.workbench.DockerDevelopmentEnvironment;
 import com.ayywl.delveforge.infrastructure.workbench.DockerProjectTools;
-import com.ayywl.delveforge.infrastructure.workbench.GatewayConnection;
 import com.ayywl.delveforge.infrastructure.workbench.ProjectWorkcopies;
 import com.ayywl.delveforge.infrastructure.workbench.SqliteWorkbench;
 
@@ -80,11 +79,12 @@ public class WorkbenchConfiguration {
     DockerDevelopmentEnvironment developmentEnvironment(
             Path root,
             ObjectMapper json,
+            Workbench store,
             @Value("${delveforge.workbench.command-seconds:300}") int timeout,
             @Value("${delveforge.workbench.project-cpus:2}") int cpu,
             @Value("${delveforge.workbench.project-memory-mib:3072}") int memory,
             @Value("${delveforge.workbench.project-pids:768}") int pids) {
-        return new DockerDevelopmentEnvironment(root, json, timeout, cpu, memory, pids);
+        return new DockerDevelopmentEnvironment(root, json, timeout, cpu, memory, pids, store);
     }
 
     @Bean
@@ -131,16 +131,10 @@ public class WorkbenchConfiguration {
     }
 
     @Bean
-    GatewayConnection gateway(
-            Path root, DockerDevelopmentEnvironment env, Workbench store, ObjectMapper json) {
-        return new GatewayConnection(root, env, store, json);
-    }
-
-    @Bean
-    ApplicationRunner recoverWorkbench(ConversationAgent agent, GatewayConnection gateway) {
+    ApplicationRunner recoverWorkbench(ConversationAgent agent, DockerDevelopmentEnvironment environment) {
         return args -> {
+            environment.restoreRunningPreviews();
             agent.startup();
-            gateway.start();
         };
     }
 }

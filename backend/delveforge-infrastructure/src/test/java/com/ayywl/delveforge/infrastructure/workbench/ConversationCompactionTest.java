@@ -8,7 +8,6 @@ import com.ayywl.delveforge.application.agent.AgentProtocol.Message;
 import com.ayywl.delveforge.application.agent.AgentTokenCounter;
 import com.ayywl.delveforge.application.workbench.ConversationAgent;
 import com.ayywl.delveforge.application.workbench.ConversationContext;
-import com.ayywl.delveforge.application.workbench.ExecutionEnvironment.Prepared;
 import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.domain.workbench.RunState;
@@ -100,13 +99,17 @@ class ConversationCompactionTest {
         assertTrue(outstanding.isEmpty());
     }
 
-    private static String history(Workbench store, String hash, long seq) throws Exception {
+    private static String history(Workbench store, Workbench.Call call, long seq) throws Exception {
         var text = new ByteArrayOutputStream();
         int offset = 0;
         boolean eof;
         do {
-            var page = store.lookup(hash, "history", Long.toString(seq), offset, 4096);
-            text.write(Base64.getDecoder().decode((String) page.get("base64")));
+            var page = store.lookup(call, "history", Long.toString(seq), offset, 4096);
+            if (page.get("text") instanceof String content) {
+                text.write(content.getBytes(StandardCharsets.UTF_8));
+            } else {
+                text.write(Base64.getDecoder().decode((String) page.get("base64")));
+            }
             offset = ((Number) page.get("next")).intValue();
             eof = Boolean.TRUE.equals(page.get("eof"));
         } while (!eof);
@@ -544,10 +547,10 @@ class ConversationCompactionTest {
             previousSummary = next.context().summary();
         }
         // 已被摘要的超长原文可用真正的授权历史分页逐字取回。
-        store.assistant(run, new AgentProtocol.Reply("", List.of(tool("lookup")), 1L, null, "读取依据"));
+        var lookup = new AgentProtocol.ToolCall("lookup", "Lookup", "{\"kind\":\"history\"}");
+        store.assistant(run, new AgentProtocol.Reply("", List.of(lookup), 1L, null, "读取依据"));
         var call = store.pending(run).getFirst();
-        assertTrue(store.prepare(call, new Prepared("fixture", "generation", "exec"), "scope"));
-        assertTrue(store.admit(call));
-        assertEquals(large, history(store, "scope", first));
+        assertTrue(store.admitHost(call));
+        assertEquals(large, history(store, call, first));
     }
 }

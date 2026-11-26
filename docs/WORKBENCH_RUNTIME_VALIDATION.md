@@ -1,6 +1,16 @@
 # 项目隔离运行时的验证
 
-后续复验使用启用推理的 DeepSeek、OpenAI 和智谱国内普通 API，覆盖原生工具提议、推理重放和回执后的最终响应，以及凭据轮换、输入估算和工作台外观。[2026-11-17 稳定性验收报告](WORKBENCH_STABILIZATION.md)
+## 预览恢复与网络隔离的最终复验
+
+`PreviewBlockedDockerTest` 使用真实 Windows 监听占用原回环端口，并在候选登记替换时注入失败。它检查原代次回滚、维护可重试、单份失败回执、同一 Run 可继续。`test-preview-upstream.py` 通过服务返回的标记与 TCP 两端地址，检查两个项目各自的同名 Dev 端点、不可用 DNS、Dev 停止/删除、重启和重建。旧格式拒绝、当前镜像回退及私有卷保留由环境维护用例覆盖。
+
+## 三容器运行时与原生工具首轮验收（2026-11-25）
+
+本轮在三个独立临时安装目录开启全部工作台 Docker 用例，后端共 150 项，149 项通过，1 项需同时配置 OpenAI 和 DeepSeek 的真实交接用例跳过。前端 46 项与 Eval 单测 29 项全部通过，前端类型检查与生产构建通过。另用 OpenAI 完成一次六工具配置的真实 Run，成功调用 Lookup、Bash 和 Preview，并从返回的完整 URL 取到任务页面。
+
+Windows Docker Desktop 与 Chrome 158 实测覆盖了两个独立项目、三条预览路由、1 MiB 下载、Range、WebSocket、Vite 热更新、按路由断开连接和删除网关后恢复原 URL。`PreviewBrowserDockerTest` 经过 Java 工具准入、SQLite 回执和实际 Go 网关。还以单条合成的已完成登记在真实 JVM 间重启最终 JAR，退出首个 JVM 后删除网关、清空路由快照。第二个 JVM 在首个项目 API 请求之前即已恢复原地址。`WorkbenchIntegrationTest` 单独注入登记已生效但确认丢失的故障，并检查配对回执的唯一性。当时的升级夹具也验证过最后一个共享 NGINX 消费者迁出。该迁移路径现已退役，下文命令覆盖当前三容器运行时。[原生预览决定](decisions/0036-native-preview.md)
+
+此前复验使用启用推理的 DeepSeek、OpenAI 和智谱国内普通 API，覆盖原生工具提议、推理重放和回执后的最终响应，以及凭据轮换、输入估算和工作台外观。[2026-11-17 稳定性验收报告](WORKBENCH_STABILIZATION.md)
 
 ## 多提供方和旧流程退役验收（2026-11-17）
 
@@ -59,10 +69,27 @@ $testRoot = Join-Path (Get-Location) ("target/runtime-acceptance-" + [guid]::New
 $env:DF_WORKBENCH_TEST_FIXTURE = Join-Path $testRoot 'projects'
 $env:DF_WORKBENCH_TOOL_FIXTURE = Join-Path $testRoot 'tools'
 $env:DF_WORKBENCH_CACHE_FIXTURE = Join-Path $testRoot 'downloads'
+$env:DF_PREVIEW_BROWSER_TEST_ROOT = $env:DF_WORKBENCH_TEST_FIXTURE
 foreach ($dir in @($env:DF_WORKBENCH_TEST_FIXTURE, $env:DF_WORKBENCH_TOOL_FIXTURE, $env:DF_WORKBENCH_CACHE_FIXTURE)) {
     .\runtime\workbench\Initialize-Environment.ps1 -DataDirectory $dir
 }
 .\mvnw.cmd verify
 ```
 
-核对 Maven 模块的 Surefire 结果，确认四个工作台 Docker 测试类实际执行。清理测试环境时，用各自 `runtime-catalog.json` 中的 `owner` 核对 Docker 标签和登记的资源身份。[后端工作台用例](../backend/delveforge-infrastructure/src/test/java/com/ayywl/delveforge/infrastructure/workbench) · [前端交互用例](../frontend/tests/workbench-redesign.test.ts) · [迁移与回退](LOCAL_SETUP.md#从共享环境升级) · [ADR-0029](decisions/0029-project-isolated-runtime.md)
+新建的 `DF_WORKBENCH_CACHE_FIXTURE` 验证真实 Maven 下载、项目私有仓库、离线复用和自定义配置保留。`DF_PREVIEW_BROWSER_TEST_ROOT` 启用原生工具至 Windows 浏览器的端到端测试。开发卷模板的本地测试与 Maven 来源解析可单独执行。
+
+```powershell
+python -B runtime/workbench/validation/test-preview-upstream.py --evidence (Join-Path $testRoot "preview-upstream.json")
+python -B runtime/workbench/validation/test_file_versions.py -v
+python -B runtime/workbench/validation/test_prepare_maven.py -v
+python -B runtime/workbench/validation/test_maven_resolution.py -v
+.\runtime\workbench\validation\test-restart-recovery.ps1
+.\runtime\workbench\validation\test-image-upgrade.ps1
+.\runtime\workbench\validation\test-preview-lifecycle.ps1 -EvidenceDirectory $testRoot
+```
+
+`test-restart-recovery.ps1` 注入三个容器的停启与规则加载故障，检查原运行状态、维护日志和出口规则恢复。`test-image-upgrade.ps1` 检查安装准备、旧格式登记拒绝和数据保留。`test-preview-lifecycle.ps1` 在独立项目中验证端口占用、网关删除后原 URL 恢复、开发容器重启、切换失败时原服务继续响应，成功重建与回退后的旧域名失效，以及开发容器丢失后必须显式重建。测试清理自己创建的容器、网络和卷，保留宿主登记证据。
+
+早期选型对照保留了两种网关的同一套应用夹具。依次执行 `node runtime/workbench/validation/preview/compare.mjs --config`、`--direct` 和 `--docker` 三种模式，分别核对配置、直连应用和实际 Windows Docker Desktop 转发。最后一项覆盖的跨项目路由和连接生命周期需要真实网关。
+
+核对 Maven 模块的 Surefire 结果，确认对应的工作台 Docker 测试类实际执行。清理测试环境时，用各自 `runtime-catalog.json` 中的 `owner` 核对 Docker 标签和登记的资源身份。[后端工作台用例](../backend/delveforge-infrastructure/src/test/java/com/ayywl/delveforge/infrastructure/workbench) · [前端交互用例](../frontend/tests/workbench-redesign.test.ts) · [当前环境与旧数据](LOCAL_SETUP.md#旧环境与现有数据) · [ADR-0029](decisions/0029-project-isolated-runtime.md)

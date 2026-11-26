@@ -54,6 +54,8 @@ export function batchTitle(rows: ToolActivity[]) {
             case 'Read': return '读取 ' + rows.length + ' 次'
             case 'Edit': return '编辑 ' + rows.length + ' 次'
             case 'Write': return '写入 ' + rows.length + ' 次'
+            case 'Lookup': return '查询 ' + rows.length + ' 次'
+            case 'Preview': return '预览 ' + rows.length + ' 次'
         }
     }
     return rows.length + ' 次工具调用'
@@ -68,6 +70,10 @@ export function activitySummary(rows: ToolActivity[], projectId: string, runStat
         if (!result) {
             unresolved++
             if (!pending || row.live) pending = row
+            continue
+        }
+        if (result.operationStatus) {
+            if (result.operationStatus === 'FAILED') failures++
             continue
         }
         if (result.notStarted) skipped++

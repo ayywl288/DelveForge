@@ -2,7 +2,86 @@ import { createApp, nextTick } from 'vue'
 import { expect, it, vi } from 'vitest'
 import Transcript from '../src/workbench/Transcript.vue'
 import { previews, type Message } from '../src/workbench/api'
-import { timeline } from '../src/workbench/activity'
+import { previewPresentation, timeline } from '../src/workbench/activity'
+
+it('宿主回执显示操作状态和有界返回值，只有成功的 Preview 提供预览链接', async () => {
+    const url = 'http://p-00112233445566778899aabb.localhost:43456'
+    const other = 'http://p-aaaaaaaaaaaaaaaaaaaaaaaa.localhost:43456'
+    function operation(seq: number, tool: string, status: string, value?: Record<string, unknown>): Message {
+        return { seq, role: 'tool', tool_name: tool, calls: '[]', provider_id: 'op-' + seq, recorded_at: '',
+            text: JSON.stringify({ invocation: 'op-' + seq, operationStatus: status, value,
+                detail: status === 'FAILED' ? '记录不存在' : undefined }) }
+    }
+    const messages = [
+        operation(1, 'Lookup', 'SUCCEEDED', { ref: 42, url: other, text: 'x'.repeat(16384) + '结尾' }),
+        operation(2, 'Lookup', 'FAILED'),
+        operation(3, 'Preview', 'FAILED', { url: other }),
+        operation(4, 'Preview', 'SUCCEEDED', { action: 'register', routeId: 'allowed', url }),
+        operation(5, 'Preview', 'SUCCEEDED', { url: 'https://example.org/?next=' + other }),
+    ]
+    expect(previewPresentation(messages, ['allowed']).links).toEqual([url])
+    const root = document.createElement('div')
+    const app = createApp(Transcript, { projectId: 'p', conversation: 'c', entries: timeline({ messages, runs: [], activePreviewRouteIds: ['allowed'] }),
+        runs: [] })
+    app.mount(root)
+    try {
+        expect(root.querySelector<HTMLAnchorElement>('.activity-heading a')?.href).toBe(url + '/')
+        root.querySelector<HTMLButtonElement>('.tool-batch button')!.click()
+        await nextTick()
+        const rows = Array.from(root.querySelectorAll('.tool-event'))
+        expect(rows.map(row => row.getAttribute('data-tone'))).toEqual(['good', 'bad', 'bad', 'good', 'good'])
+        expect(rows[0]!.textContent).toContain('"ref": 42')
+        expect(rows[0]!.textContent).not.toContain('结尾')
+        expect(rows[1]!.textContent).toContain('记录不存在')
+        expect(root.querySelector('.activity-warning')?.textContent).toBe('2 次失败')
+        expect(root.textContent).not.toMatch(/stdout|stderr|退出状态未知|查看已捕获输出/)
+        expect(rows.flatMap(row => Array.from(row.querySelectorAll('a'), link => link.href))).toEqual([url + '/'])
+    } finally { app.unmount() }
+})
+
+it('按宿主回执移除已撤销的地址，保留同端口的新路由和原始活动结果', () => {
+    const first = 'http://p-' + 'a'.repeat(24) + '.localhost:42080'
+    const fresh = 'http://p-' + 'b'.repeat(24) + '.localhost:42080'
+    const preview = (seq: number, status: string, value: Record<string, unknown>): Message => ({
+        seq, role: 'tool', tool_name: 'Preview', calls: '[]', provider_id: 't' + seq, recorded_at: '',
+        text: JSON.stringify({ invocation: 'i' + seq, operationStatus: status, value }),
+    })
+    const messages = [
+        preview(1, 'SUCCEEDED', { action: 'register', routeId: 'original', port: 5173, url: first }),
+        preview(2, 'FAILED', { action: 'revoke', routeId: 'original' }),
+        preview(3, 'SUCCEEDED', { action: 'register', routeId: 'new', port: 5173, url: fresh }),
+    ]
+    expect(previewPresentation(messages, ['original', 'new']).links).toEqual([fresh, first])
+    messages.push(preview(4, 'SUCCEEDED', { action: 'revoke', routeId: 'original', port: 5173 }))
+    messages.push({ ...messages[0]!, seq: 5, role: 'assistant', tool_name: null, text: '原链接 ' + first })
+    expect(previewPresentation(messages, ['new']).links).toEqual([fresh])
+    const rows = timeline({ messages, runs: [], activePreviewRouteIds: ['new'] })
+    expect(rows[0]?.kind === 'tool' && rows[0].result?.operationStatus).toBe('SUCCEEDED')
+    expect(rows[0]?.kind === 'tool' && rows[0].previewState).toBe('revoked')
+    expect(rows[2]?.kind === 'tool' && rows[2].previewState).toBeUndefined()
+})
+
+it.each([
+    { active: [], label: '此预览已不在当前环境的登记中。' },
+    { active: null, label: '暂时无法确认此预览的登记状态。' },
+])('隐藏不再有效或未核实的原生快捷入口，历史仍可阅读（$label）', ({ active, label }) => {
+    const url = 'http://p-' + 'a'.repeat(24) + '.localhost:42080'
+    const tool: Message = { seq: 1, role: 'tool', tool_name: 'Preview', calls: '[]', provider_id: 't',
+        recorded_at: '', text: JSON.stringify({ invocation: 'r', operationStatus: 'SUCCEEDED',
+            value: { action: 'register', routeId: 'r', port: 5173, url } }) }
+    const messages = [tool, { ...tool, seq: 2, role: 'assistant', tool_name: null, text: '当时登记的 URL 为 ' + url }]
+    const feed = { messages, runs: [], activePreviewRouteIds: active }
+    expect(previewPresentation(messages, active).links).toEqual([])
+    const root = document.createElement('div')
+    const app = createApp(Transcript, { projectId: 'p', conversation: 'c', entries: timeline(feed), runs: [] })
+    app.mount(root)
+    try {
+        expect(root.querySelector('.preview-link')).toBeNull()
+        expect(root.textContent).toContain(url)
+        expect(root.textContent).toContain(label)
+        expect(root.textContent).not.toContain('已撤销')
+    } finally { app.unmount() }
+})
 
 it('显示模型原始调用，并在按字节翻页后还原跨页中文输出', async () => {
     const call = { id: 'original', name: 'Bash', arguments: '{"command": "pwd"}' }

@@ -36,7 +36,13 @@ function New-SizedNetwork([string]$name,[string[]]$netArgs) {
     for ($attempt = 0; $attempt -lt 64; $attempt++) {
         $slot = ($seed + $attempt) % 65536
         $subnet = '10.{0}.{1}.{2}/28' -f (240 + ($slot -shr 12)),(($slot -shr 4) -band 255),(($slot -band 15) * 16)
-        $createArgs = $netArgs + @('--subnet',$subnet,$name)
+        $createArgs = $netArgs + @('--subnet',$subnet)
+        if ($netArgs -contains '--internal') {
+            # 动态池只用 /28 的上半区，Dev 的固定地址在下半区。
+            $pool = '10.{0}.{1}.{2}/29' -f (240 + ($slot -shr 12)),(($slot -shr 4) -band 255),(($slot -band 15) * 16 + 8)
+            $createArgs += @('--ip-range',$pool)
+        }
+        $createArgs += $name
         $beforeError = $ErrorActionPreference
         try { $ErrorActionPreference = 'Continue'; $answer = & docker @createArgs 2>&1 }
         finally { $ErrorActionPreference = $beforeError }
@@ -45,7 +51,17 @@ function New-SizedNetwork([string]$name,[string[]]$netArgs) {
     }
     if (-not $allocated) { throw '没有可用的项目子网，请检查 Docker 网络配置。' }
 }
-. (Join-Path $PSScriptRoot 'DownloadCache.ps1')
+function Get-DevAddress([string]$network) {
+    $config = @(Invoke-Engine @('network','inspect','--format','{{json .IPAM.Config}}',$network) | ConvertFrom-Json)
+    if ($config.Count -ne 1 -or $config[0].Subnet -notmatch '^(10[.](?:24[0-9]|25[0-5])[.][0-9]+[.])([0-9]+)/28$') {
+        throw '项目私网子网登记无效'
+    }
+    $prefix = $Matches[1]
+    $base = [int]$Matches[2]
+    if ($base % 16 -ne 0 -or $config[0].IPRange -cne ($prefix + ($base+8) + '/29')) { throw '项目私网未预留开发容器地址' }
+    return $prefix + ($base+2)
+}
+$runtimeVersion = 3
 $rootOwner = 'df-wb-' + (Get-Digest $dataPath.ToLowerInvariant()).Substring(0,12)
 $catalogFile = Join-Path $dataPath 'runtime-catalog.json'
 $endpoints = (Invoke-Engine @('context','inspect','--format','{{json .Endpoints}}')) | ConvertFrom-Json
@@ -54,10 +70,10 @@ if ($endpoint -notlike 'npipe:*' -or (Invoke-Engine @('info','--format','{{.OSTy
     throw '请选择本机 Docker Desktop Linux 引擎。'
 }
 if (-not $ProjectId) {
-    if ($Action -ne 'Ensure') { throw '请在项目的工作副本面板选择要维护的环境。旧共享环境保存在原位。' }
+    if ($Action -ne 'Ensure') { throw '请在项目的工作副本面板选择要维护的环境。' }
     [IO.Directory]::CreateDirectory($dataPath) | Out-Null
     $images = @{}
-    foreach ($role in @('development','egress','gateway','edge')) {
+    foreach ($role in @('development','egress','gateway')) {
         $context = Join-Path $PSScriptRoot $role
         $hashes = Get-ChildItem -LiteralPath $context -File | Sort-Object Name | ForEach-Object {
             $_.Name + ':' + (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash
@@ -70,21 +86,17 @@ if (-not $ProjectId) {
         }
         $images[$role] = (Invoke-Engine @('image','inspect','--format','{{.Id}}',$tag)).Trim()
     }
-    $cacheContext = Join-Path $PSScriptRoot 'cache'
-    $cacheFiles = @(Get-ChildItem -LiteralPath $cacheContext -File | Sort-Object Name | ForEach-Object { $_.Name + (Get-FileHash -LiteralPath $_.FullName).Hash })
-    $cacheTag = 'df-workbench/central-cache:' + (Get-Digest (($cacheFiles + $images.egress) -join ',')).Substring(0,16)
-    if (@(Invoke-Engine @('image','ls','--format','{{.Repository}}:{{.Tag}}',$cacheTag)) -notcontains $cacheTag) {
-        $baseTag = 'df-workbench/cache-egress:' + $images.egress.Substring(7,16)
-        Invoke-Engine @('tag',$images.egress,$baseTag) | Out-Null
-        Invoke-Engine @('build','--build-arg',"EGRESS_BASE=$baseTag",'--label','dev.delveforge.workbench.image=true','-t',$cacheTag,$cacheContext) | Out-Host
+    if ([IO.File]::Exists($catalogFile)) {
+        $installed = Get-Content -Raw -LiteralPath $catalogFile | ConvertFrom-Json
+        if ($installed.owner -cne $rootOwner -or $installed.endpoint -cne $endpoint) { throw '原镜像目录归属待核对' }
     }
-    $images.cache = (Invoke-Engine @('image','inspect','--format','{{.Id}}',$cacheTag)).Trim()
-    Save-Registration $catalogFile ([ordered]@{owner=$rootOwner;endpoint=$endpoint;images=$images})
+    Save-Registration $catalogFile ([ordered]@{owner=$rootOwner;endpoint=$endpoint;images=$images;previewRuntime=$runtimeVersion})
     return
 }
 if ($ProjectId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { throw '项目 ID 无效' }
 $catalog = Get-Content -Raw -LiteralPath $catalogFile | ConvertFrom-Json
-if ($catalog.owner -ne $rootOwner -or $catalog.endpoint -ne $endpoint) { throw '镜像目录与本机引擎不符' }
+if ($catalog.owner -cne $rootOwner -or $catalog.endpoint -cne $endpoint) { throw '镜像目录与本机引擎不符' }
+if ($catalog.previewRuntime -ne $runtimeVersion) { throw '请先运行工作台安装脚本准备当前运行时镜像。' }
 $projectPath = Join-Path (Join-Path $dataPath 'projects') $ProjectId
 $projectMount = '/projects/' + $ProjectId
 foreach ($dir in @($dataPath,(Join-Path $dataPath 'projects'),$projectPath)) {
@@ -96,10 +108,35 @@ $stateVolume = "$namespace-state"
 $controlDir = Join-Path (Join-Path $dataPath 'environments') $ProjectId
 [IO.Directory]::CreateDirectory($controlDir) | Out-Null
 $guard = [IO.File]::Open((Join-Path $controlDir 'provision.lock'),'OpenOrCreate','ReadWrite','None')
+$maintenanceStarted = $false
+function Assert-Generation($record) {
+    if ($record.previewRuntime -ne $runtimeVersion -or $record.owner -cnotmatch ('^'+[regex]::Escape($namespace)+'-g[0-9a-f]{12}$') -or
+            $record.previewGeneration -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
+            [int]$record.previewPort -lt 1 -or [int]$record.previewPort -gt 65535) {
+        throw '该环境登记不属于当前三容器运行时，已保留原资源。请在新项目中准备环境。'
+    }
+    if (@($record.images.PSObject.Properties.Name).Count -ne 3) { throw '环境登记包含未知镜像角色' }
+    foreach ($role in @('development','egress','gateway')) {
+        if ($record.images.$role -cnotmatch '^sha256:[a-f0-9]{64}$') { throw '环境镜像登记无效，已保留原资源。' }
+    }
+}
+function Assert-Registration($record) {
+    Assert-Generation $record
+    if ($record.project -cne $ProjectId -or $record.parent -cne $projectPath -or $record.installation -cne $rootOwner -or
+            $record.endpoint -cne $endpoint -or $record.container -cne ($record.owner+'-dev') -or
+            $record.containerId -cnotmatch '^[a-f0-9]{64}$' -or $record.gatewayId -cnotmatch '^[a-f0-9]{64}$' -or
+            $record.stateVolume -cne $stateVolume) { throw '项目环境身份与原登记不匹配，已保留原资源。' }
+}
 try {
 $configFile = Join-Path $controlDir 'environment.json'
 $pendingFile = Join-Path $controlDir 'provisioning.json'
 $previous = if (Test-Path -LiteralPath $configFile) { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
+if ([IO.File]::Exists($configFile)) { Assert-Registration $previous }
+$pending = if ([IO.File]::Exists($pendingFile)) {
+    $record = Get-Content -Raw -LiteralPath $pendingFile | ConvertFrom-Json
+    Assert-Generation $record
+    $record
+}
 if ($Action -ne 'Ensure') {
     if ($MaintenanceTicket -notmatch '^[a-f0-9-]{36}$') { throw '请通过项目工作副本面板维护环境。' }
     $ticketFile = Join-Path $controlDir ('maintenance-' + $MaintenanceTicket)
@@ -109,10 +146,10 @@ if ($Action -ne 'Ensure') {
 $handover = Join-Path $controlDir 'handover.json'
 function Get-GenerationMembers($registration) {
     $groupOwner = [string]$registration.owner
-    if ($groupOwner -cnotmatch ('^'+[regex]::Escape($namespace)+'-g[0-9a-f]{12}$')) { throw '代次无效' }
+    Assert-Generation $registration
     $members = [ordered]@{}
     $groupNames = @(Invoke-Engine @('ps','-a','--format','{{.Names}}'))
-    foreach ($role in @('dev','egress','gateway','ingress')) {
+    foreach ($role in @('dev','egress','gateway')) {
         $name = "$groupOwner-$role"
         if ($groupNames -notcontains $name) { continue }
         $resource = @(Invoke-Engine @('container','inspect',$name) | Out-String | ConvertFrom-Json)[0]
@@ -122,47 +159,103 @@ function Get-GenerationMembers($registration) {
                 ($role -eq 'dev' -and $registration.containerId -and $resource.Id -cne $registration.containerId)) {
             throw '容器归属或原容器身份异常，已保留现场'
         }
-        $members[$role] = [ordered]@{id=$resource.Id;running=[bool]$resource.State.Running}
+        $members[$role] = [ordered]@{id=$resource.Id;running=[bool]$resource.State.Running;paused=[bool]$resource.State.Paused}
     }
     return $members
 }
-function Stop-Generation($members) {
-    foreach ($role in @('gateway','ingress','egress','dev')) {
-        if ($members[$role] -and $members[$role].running) { Invoke-Engine @('stop',$members[$role].id) | Out-Null }
+function Suspend-Generation($members) {
+    foreach ($role in @('gateway','dev','egress')) {
+        $member = $members[$role]
+        if ($member -and $member.running -and -not $member.paused) {
+            Invoke-Engine @('pause',$member.id) | Out-Null
+        }
     }
+}
+function Clear-RetiredPreview($registration) {
+    if ($registration.owner -cnotmatch ('^'+[regex]::Escape($namespace)+'-g[0-9a-f]{12}$')) { throw '旧环境代次无效' }
+    $snapshot = Join-Path $controlDir ('preview-' + $registration.owner + '/routes.json')
+    if ([IO.File]::Exists($snapshot) -and [IO.File]::ReadAllText($snapshot).Trim() -cne '{}') {
+        Save-Registration $snapshot @{}
+    }
+}
+function Stop-Generation($members) {
+    foreach ($role in @('gateway','egress','dev')) {
+        $member = $members[$role]
+        if ($member -and $member.running) {
+            if ($member.paused) { Invoke-Engine @('unpause',$member.id) | Out-Null }
+            Invoke-Engine @('stop',$member.id) | Out-Null
+        }
+    }
+}
+function Confirm-EgressRules([string]$proxyId) {
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        & docker exec $proxyId nft -f /host/addresses.nft 2>$null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Milliseconds 300
+    }
+    Invoke-Engine @('stop',$proxyId) | Out-Null
+    throw '无法在代理内加载宿主地址限制，已关闭该环境的下载代理。'
 }
 function Restore-Environment {
     $active = if ([IO.File]::Exists($configFile)) { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
     if (-not $active) { throw '没有可恢复的原环境登记' }
+    Assert-Registration $active
+    $journal = if ([IO.File]::Exists($handover)) {
+        $record = Get-Content -Raw -LiteralPath $handover | ConvertFrom-Json
+        if ($record.previewRuntime -ne $runtimeVersion -or $active.owner -notin @($record.original,$record.replacement)) {
+            throw '维护记录与当前运行时或活动代次不符，已保留现场'
+        }
+        $record
+    }
     if ([IO.File]::Exists($pendingFile)) {
         $candidate = Get-Content -Raw -LiteralPath $pendingFile | ConvertFrom-Json
+        Assert-Generation $candidate
         if ($candidate.owner -ne $active.owner) { Stop-Generation (Get-GenerationMembers $candidate) }
     }
-    if ([IO.File]::Exists($handover)) {
-        $journal = Get-Content -Raw -LiteralPath $handover | ConvertFrom-Json
+    if ($journal) {
         if ($active.owner -eq $journal.original) {
             $members = Get-GenerationMembers $active
-            foreach ($role in @('dev','egress','gateway','ingress')) {
+            if ($journal.restart) {
+                # 重启失败也可能在 Start-Owned 之后。按原状态停回本次新启动的成员。
+                $newlyRunning = @{}
+                foreach ($role in @('dev','egress','gateway')) {
+                    $saved = $journal.members.$role
+                    $member = $members[$role]
+                    if ($saved -and (-not $member -or $member.id -cne $saved.id)) {
+                        throw '无法确认重启前的容器身份，已保留维护记录'
+                    }
+                    if ($member -and $member.running -and -not $saved.running) { $newlyRunning[$role] = $member }
+                }
+                Stop-Generation $newlyRunning
+            }
+            foreach ($role in @('dev','egress','gateway')) {
                 $member = $members[$role]
                 $saved = $journal.members.$role
                 if ($saved -and $saved.running) {
                     if (-not $member -or $member.id -ne $saved.id) { throw '无法确认原环境身份，已保留切换记录' }
                     if (-not $member.running) { Invoke-Engine @('start',$member.id) | Out-Null }
+                    elseif ($member.paused -and -not $saved.paused) { Invoke-Engine @('unpause',$member.id) | Out-Null }
+                    if ($journal.restart -and $role -eq 'egress') { Confirm-EgressRules $member.id }
                 }
             }
-        } elseif ($active.owner -ne $journal.replacement) { throw '切换记录与当前登记不符' }
+        } elseif ($active.owner -eq $journal.replacement -and $active.previousOwner -eq $journal.original) {
+            $retired = Get-Content -Raw -LiteralPath (Join-Path $controlDir ('retired-' + $journal.original + '.json')) | ConvertFrom-Json
+            Assert-Registration $retired
+            Stop-Generation (Get-GenerationMembers $retired)
+            Clear-RetiredPreview $retired
+        } else { throw '切换记录与当前登记不符' }
     }
     [IO.File]::Delete($pendingFile)
     [IO.File]::Delete($handover)
 }
 if ($Action -eq 'Recover') { Restore-Environment; return }
 if ([IO.File]::Exists($handover)) { throw '上次维护中断，请在项目面板核对环境' }
+if ($previous -and $Action -eq 'Ensure' -and [IO.File]::Exists($pendingFile)) { Restore-Environment }
 $names = @(Invoke-Engine @('ps','-a','--format','{{.Names}}'))
-if ($names -contains "$rootOwner-dev" -and
-        (Invoke-Engine @('inspect','--format','{{.State.Running}}',"$rootOwner-dev")).Trim() -eq 'true') {
-    throw '旧共享开发容器仍在运行。请先在旧工作台核对前台执行、保存服务，再停用旧环境。'
+if (-not $previous -and -not $pending -and
+        @(Invoke-Engine @('volume','ls','--format','{{.Name}}')) -contains $stateVolume) {
+    throw '项目已有私有卷但缺少当前环境登记，已保留原资源。请使用新项目。'
 }
-if ($previous -and ($previous.project -ne $ProjectId -or $previous.parent -ne $projectPath -or $previous.installation -ne $rootOwner)) { throw '原项目环境登记不匹配' }
 $targetImages = $catalog.images
 $toolFile = Join-Path $dataPath 'tool-images.json'
 if ([IO.File]::Exists($toolFile)) {
@@ -175,30 +268,46 @@ if ([IO.File]::Exists($toolFile)) {
 if ($Action -eq 'Rollback') {
     if (-not $previous.previousOwner -or $previous.previousOwner -cnotmatch ('^'+[regex]::Escape($namespace)+'-g[0-9a-f]{12}$')) { throw '没有可回退的上一代环境' }
     $generation = Get-Content -Raw -LiteralPath (Join-Path $controlDir ('retired-' + $previous.previousOwner + '.json')) | ConvertFrom-Json
+    Assert-Registration $generation
+    if ($generation.owner -cne $previous.previousOwner) { throw '回退登记与原代次不匹配' }
     $members = Get-GenerationMembers $generation
     if (-not $members['dev'] -or $members['dev'].id -ne $generation.containerId) { throw '原代次的开发容器已缺失，已保留当前环境' }
-    Save-Registration $pendingFile $generation
+    if (@($members.Values | Where-Object { $_.running }).Count -gt 0) { throw '原代次仍有运行中容器，请核对维护状态' }
 } elseif ($previous -and $Action -ne 'Rebuild') {
     $generation = $previous
-} elseif (Test-Path -LiteralPath $pendingFile) {
-    $generation = Get-Content -Raw -LiteralPath $pendingFile | ConvertFrom-Json
+} elseif ($pending) {
+    $generation = $pending
 } else {
-    $generation = [ordered]@{owner=($namespace+'-g'+[Guid]::NewGuid().ToString('N').Substring(0,12));images=$targetImages}
+    $generation = [pscustomobject][ordered]@{owner=($namespace+'-g'+[Guid]::NewGuid().ToString('N').Substring(0,12));images=$targetImages;previewRuntime=$runtimeVersion}
+}
+if ($Action -eq 'Rollback' -or -not $generation.previewGeneration) {
+    $generation | Add-Member -Force -NotePropertyName previewGeneration -NotePropertyValue ([guid]::NewGuid().ToString())
+}
+if (-not $generation.previewPort) {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    try {
+        $listener.Start()
+        $selectedPort = $listener.LocalEndpoint.Port
+    } finally { $listener.Stop() }
+    $generation | Add-Member -Force -NotePropertyName previewPort -NotePropertyValue $selectedPort
+}
+Assert-Generation $generation
+if (-not $previous -or $generation.owner -ne $previous.owner) {
     Save-Registration $pendingFile $generation
+    $maintenanceStarted = $true
 }
 $owner = $generation.owner
-if ($owner -notmatch ('^'+[regex]::Escape($namespace)+'-g[0-9a-f]{12}$')) { throw '项目代次登记不匹配' }
 $label = "dev.delveforge.workbench=$owner"
 $extraLabels = @('--label',"dev.delveforge.project=$ProjectId",'--label',"dev.delveforge.installation=$rootOwner")
 $images = @{}
-foreach ($role in @('development','egress','gateway','edge')) { $images[$role] = $generation.images.$role }
+foreach ($role in @('development','egress','gateway')) { $images[$role] = $generation.images.$role }
 $inside = "$owner-inside"
 $outside = "$owner-edge"
 $dev = "$owner-dev"
 $proxy = "$owner-egress"
 $gate = "$owner-gateway"
-$edge = "$owner-ingress"
-$certPath = Join-Path $controlDir ('tls-' + $owner)
+$routeDir = Join-Path $controlDir ('preview-' + $owner)
+$routeFile = Join-Path $routeDir 'routes.json'
 function Assert-Owned([string]$type,[string]$name) {
     if ($type -eq 'container') { $format = '{{json .Config.Labels}}' }
     else { $format = '{{json .Labels}}' }
@@ -209,8 +318,7 @@ function Assert-Owned([string]$type,[string]$name) {
         throw "名称已被其他资源占用：$name"
     }
 }
-# 在停启任何组件前核对整组，避免最后一个镜像过期时留下半启动的环境。
-$roles = [ordered]@{development=$dev; egress=$proxy; gateway=$gate; edge=$edge}
+$roles = [ordered]@{development=$dev; egress=$proxy; gateway=$gate}
 $existing = @{}
 $outdated = @(foreach ($role in $roles.Keys) {
     $name = $roles[$role]
@@ -228,8 +336,11 @@ $outdated = @(foreach ($role in $roles.Keys) {
     }
 })
 if ($outdated.Count -gt 0) { throw '已登记镜像与容器不符，请检查环境后显式升级。' }
-foreach ($path in @($dataPath,$projectPath,$certPath)) {
+foreach ($path in @($dataPath,$projectPath,$routeDir)) {
     [IO.Directory]::CreateDirectory($path) | Out-Null
+}
+if ($Action -eq 'Rollback' -or -not [IO.File]::Exists($routeFile)) {
+    Save-Registration $routeFile @{}
 }
 $networks = @(Invoke-Engine @('network','ls','--format','{{.Name}}'))
 foreach ($name in @($inside,$outside)) {
@@ -241,44 +352,15 @@ foreach ($name in @($inside,$outside)) {
     }
 }
 if (@(Invoke-Engine @('volume','ls','--format','{{.Name}}')) -contains $stateVolume) { Assert-Owned 'volume' $stateVolume }
-else { Invoke-Engine (@('volume','create','--label',"dev.delveforge.workbench=$namespace") + $extraLabels + $stateVolume) | Out-Null }
-# 旧卷只交给一次性的离线复制器。只复制这个项目的目录，整个共享缓存保留在旧卷。
-$legacyFile = Join-Path $dataPath 'environment.json'
-$migrationFile = Join-Path $controlDir 'legacy-data.json'
-if (-not $previous -and [IO.File]::Exists($legacyFile) -and -not [IO.File]::Exists($migrationFile)) {
-    $legacy = Get-Content -Raw -LiteralPath $legacyFile | ConvertFrom-Json
-    if ($legacy.owner -ne $rootOwner -or $legacy.container -ne "$rootOwner-dev" -or
-            [IO.Path]::GetFullPath($legacy.parent) -ne (Join-Path $dataPath 'projects')) { throw '旧环境的归属待核对' }
-    $oldVolume = "$rootOwner-state"
-    $oldLabels = (Invoke-Engine @('volume','inspect','--format','{{json .Labels}}',$oldVolume)) | ConvertFrom-Json
-    if ($oldLabels.'dev.delveforge.workbench' -ne $rootOwner) { throw '旧数据卷的归属待核对' }
-    $copyLegacy = @'
-set -eu
-test ! -L /old/projects
-src=/old/projects/$PROJECT_ID
-dst=/new/projects/$PROJECT_ID
-test ! -L "$src"
-if ! test -d "$src"; then echo empty; exit 0; fi
-mkdir -p /new/projects
-test ! -L /new/projects
-if test -d "$dst"; then echo preserved; exit 0; fi
-tmp=$(mktemp -d /new/projects/.migration.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT
-cp -a "$src/." "$tmp/"
-mv -T "$tmp" "$dst"
-echo copied
-'@
-    $result = $copyLegacy -replace "`r","" | & docker run --rm -i --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER `
-        --mount "type=volume,src=$oldVolume,target=/old,readonly" --mount "type=volume,src=$stateVolume,target=/new" `
-        -e "PROJECT_ID=$ProjectId" --entrypoint /bin/sh $images.development -es
-    if ($LASTEXITCODE -ne 0 -or $result -notin @('empty','preserved','copied')) { throw '旧项目数据迁移未完成，原卷已保留' }
-    Save-Registration $migrationFile ([ordered]@{project=$ProjectId;source=$oldVolume;result=$result})
+else {
+    if ($previous) { throw '原项目私有卷已缺失，停止准备环境。' }
+    Invoke-Engine (@('volume','create','--label',"dev.delveforge.workbench=$namespace") + $extraLabels + $stateVolume) | Out-Null
 }
-if (-not (Test-Path -LiteralPath (Join-Path $certPath 'client/client.key'))) {
-    Invoke-Engine @('run','--rm','--network','none','--cap-drop','ALL','--user','0:0',
-        '--mount',"type=bind,src=$certPath,target=/keys",'--entrypoint','/bin/sh',$images.edge,'/certs.sh') | Out-Null
+if (-not $previous -and -not $existing.ContainsKey($dev)) {
+    Invoke-Engine @('run','--rm','--network','none','--read-only','--security-opt','no-new-privileges',
+        '--cap-drop','ALL','--cap-add','DAC_OVERRIDE','--mount',"type=volume,src=$stateVolume,target=/state",
+        '-e',"PROJECT_ID=$ProjectId",'--entrypoint','python3',$catalog.images.development,'-I','/opt/delveforge/prepare_maven.py') | Out-Null
 }
-$gatewayCert = Join-Path $certPath 'gateway'
 $hostRules = Join-Path $controlDir 'egress'
 [IO.Directory]::CreateDirectory($hostRules) | Out-Null
 $addresses = @(foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
@@ -299,14 +381,18 @@ if ([IO.File]::Exists($ruleFile)) {
     [IO.File]::Replace($ruleTemp,$ruleFile,$backup)
     [IO.File]::Delete($backup)
 } else { [IO.File]::Move($ruleTemp,$ruleFile) }
-# Docker Desktop 保留 Linux 所有者。只让网关的独立 UID 读取自己的证书，不挂载客户端私钥。
-Invoke-Engine @('run','--rm','--network','none','--cap-drop','ALL','--cap-add','CHOWN','--cap-add','DAC_OVERRIDE',
-    '--user','0:0','--mount',"type=bind,src=$gatewayCert,target=/cert",'--entrypoint','chown',$images.edge,
-    '65534:65534','/cert','/cert/server.key','/cert/server.crt','/cert/ca.crt') | Out-Null
 if ($Action -eq 'Restart') {
     Write-Host '重启会终止该环境后台服务，保留已安装的软件。'
-    foreach ($name in @($gate,$edge,$proxy,$dev)) {
-        if ($existing.ContainsKey($name)) { Invoke-Engine @('stop',$existing[$name]) | Out-Null }
+    if ($previous) {
+        # 配置升级需要停机；记录原运行成员使写入失败或宿主中断时可以恢复。
+        $members = Get-GenerationMembers $previous
+        Save-Registration $handover ([ordered]@{previewRuntime=$runtimeVersion;original=$owner;replacement=$owner;restart=$true;members=$members})
+        $maintenanceStarted = $true
+        Stop-Generation $members
+    } else {
+        foreach ($name in @($gate,$proxy,$dev)) {
+            if ($existing.ContainsKey($name)) { Invoke-Engine @('stop',$existing[$name]) | Out-Null }
+        }
     }
 }
 function Start-Owned([string]$name,[string]$image,[string[]]$argsForCreate,[bool]$external) {
@@ -318,39 +404,50 @@ function Start-Owned([string]$name,[string]$image,[string[]]$argsForCreate,[bool
     if ($external) {
         $attached = (Invoke-Engine @('inspect','--format','{{json .NetworkSettings.Networks}}',$id)) | ConvertFrom-Json
         if ($null -eq $attached.PSObject.Properties[$outside]) {
-            Invoke-Engine @('network','connect','--gw-priority','1',$outside,$id) | Out-Null
+            $connect = @('network','connect','--gw-priority','1')
+            if ($name -eq $gate) { $connect += @('--alias','preview-ingress') }
+            Invoke-Engine ($connect + @($outside,$id)) | Out-Null
         }
     }
     if ((Invoke-Engine @('inspect','--format','{{.State.Running}}',$id)).Trim() -ne 'true') {
         Invoke-Engine @('start',$id) | Out-Null
     }
+    return $id
 }
-$devArgs = @('--network',$inside,'--network-alias','dev','--user','0:0','--cap-drop','ALL',
+$devAddress = Get-DevAddress $inside
+$devArgs = @('--network',$inside,'--ip',$devAddress,'--network-alias','dev','--user','0:0','--cap-drop','ALL',
     '--cap-add','CHOWN','--cap-add','DAC_OVERRIDE','--cap-add','FOWNER','--cap-add','SETUID','--cap-add','SETGID',
     '--cap-add','SYS_CHROOT','--mount',"type=bind,src=$projectPath,target=$projectMount",
     '--mount',"type=volume,src=$stateVolume,target=/state",'--pids-limit',"$PidLimit",'--cpus',"$CpuLimit",'--memory',"${MemoryMiB}m")
 foreach ($key in @('http_proxy','https_proxy','HTTP_PROXY','HTTPS_PROXY')) { $devArgs += @('-e',"$key=http://egress:3128") }
 $devArgs += @('-e','NO_PROXY=localhost,127.0.0.1','-e','no_proxy=localhost,127.0.0.1','-e','npm_config_cache=/state/cache/npm','-e','PNPM_CONFIG_STORE_DIR=/state/cache/pnpm')
-$cacheId = Connect-DownloadCache $inside (($rules -join "`n") + "`n")
-Invoke-Engine @('run','--rm','--network','none','--read-only','--cap-drop','ALL','--cap-add','DAC_OVERRIDE',
-    '--mount',"type=volume,src=$stateVolume,target=/state",'-e',"PROJECT_ID=$ProjectId",'--entrypoint','/bin/sh',
-    $catalog.images.cache,'/cache-config/prepare-settings.sh') | Out-Null
-Start-Owned $dev $images.development $devArgs $false
-Start-Owned $proxy $images.egress @('--network',$inside,'--network-alias','egress','--cap-add','NET_ADMIN',
+$devId = Start-Owned $dev $images.development $devArgs $false
+$devNetworks = Invoke-Engine @('inspect','--format','{{json .NetworkSettings.Networks}}',$devId) | ConvertFrom-Json
+if (@($devNetworks.PSObject.Properties.Name).Count -ne 1 -or $devNetworks.$inside.IPAddress -cne $devAddress -or
+        $devNetworks.$inside.IPAMConfig.IPv4Address -cne $devAddress) { throw '开发容器与已预留的项目私网地址不匹配' }
+$proxyId = Start-Owned $proxy $images.egress @('--network',$inside,'--network-alias','egress','--cap-add','NET_ADMIN',
     '--sysctl','net.ipv4.ip_forward=0','--mount',"type=bind,src=$hostRules,target=/host,readonly") $true
-Start-Owned $gate $images.gateway @('--network',"container:$dev",'--read-only','--cap-drop','ALL',
-    '--mount',"type=bind,src=$gatewayCert,target=/cert,readonly") $false
-Start-Owned $edge $images.edge @('--network',$inside,'--read-only','--cap-drop','ALL','--sysctl','net.ipv4.ip_forward=0',
-    '-p','127.0.0.1::8140','-p','127.0.0.1::8141') $true
-function Get-Port([int]$port) {
-    $binding=(Invoke-Engine @('port',$edge,"$port/tcp")).Trim()
-    if ($binding -notmatch '^127\.0\.0\.1:(\d+)$') { throw '预览端口没有绑定 Windows 回环地址。' }
-    return [int]$Matches[1]
+if ($existing.ContainsKey($gate)) {
+    $gateEnv = Invoke-Engine @('inspect','--format','{{json .Config.Env}}',$existing[$gate]) | ConvertFrom-Json
+    $pins = @($gateEnv | Where-Object { $_ -clike 'DF_PREVIEW_DEV_IP=*' })
+    if ($pins.Count -ne 1 -or $pins[0] -cne "DF_PREVIEW_DEV_IP=$devAddress") {
+        throw '网关绑定的开发地址与当前代次不符，请显式重建该项目环境。'
+    }
 }
-$identity = (Invoke-Engine @('inspect','--format','{{.Id}} {{.Image}} {{.State.StartedAt}}',$dev)).Trim().Split(' ')
+try {
+    $gatewayId = Start-Owned $gate $images.gateway @('--network',$inside,'--env',"DF_PREVIEW_DEV_IP=$devAddress",'--read-only','--cap-drop','ALL','--sysctl','net.ipv4.ip_forward=0',
+        '--tmpfs','/run/preview:rw,noexec,nosuid,nodev,mode=0700,uid=65534,gid=65534',
+        '--mount',"type=bind,src=$routeDir,target=/routes,readonly",'-p',("127.0.0.1:" + $generation.previewPort + ":8080")) $true
+} catch {
+    throw "预览网关启动失败；原 URL 所需的 Windows 回环端口 $($generation.previewPort) 未恢复。请检查 provision.log 中的 Docker 错误，释放被占用的端口后重试，或显式重建环境以重新登记。$($_.Exception.Message)"
+}
+$binding = (Invoke-Engine @('port',$gate,'8080/tcp')).Trim()
+if ($binding -cne ("127.0.0.1:" + $generation.previewPort)) { throw '网关没有恢复登记的 Windows 回环端口' }
+$identity = (Invoke-Engine @('inspect','--format','{{.Id}} {{.Image}} {{.State.StartedAt}}',$devId)).Trim().Split(' ')
 $info = [ordered]@{owner=$owner; installation=$rootOwner; project=$ProjectId; endpoint=$endpoint;
     container=$dev; parent=$projectPath; containerId=$identity[0]; image=$identity[1]; startedAt=$identity[2];
-    stateVolume=$stateVolume; cacheContainer=$cacheId; images=$images; previewPort=(Get-Port 8140); controlPort=(Get-Port 8141)}
+    stateVolume=$stateVolume; images=$images; previewRuntime=$runtimeVersion; previewGeneration=$generation.previewGeneration;
+    gatewayId=$gatewayId; previewPort=[int]$generation.previewPort}
 if ($previous -and $previous.owner -ne $owner) { $info.previousOwner = $previous.owner }
 elseif ($previous.previousOwner) { $info.previousOwner = $previous.previousOwner }
 $ready = $false
@@ -359,28 +456,33 @@ for ($attempt = 0; $attempt -lt 12; $attempt++) {
     if ($LASTEXITCODE -eq 0 -and $probe -eq '404') { $ready = $true; break }
     Start-Sleep -Milliseconds 250
 }
-if (-not $ready) { throw 'Windows 回环入口未连通 Go 网关；请检查该环境的 gateway 与 ingress 容器。' }
-$guardReady = $false
-for ($attempt = 0; $attempt -lt 8; $attempt++) {
-    & docker exec $proxy nft -f /host/addresses.nft 2>$null
-    if ($LASTEXITCODE -eq 0) { $guardReady = $true; break }
-    Start-Sleep -Milliseconds 300
-}
-if (-not $guardReady) {
-    Invoke-Engine @('stop',$proxy) | Out-Null
-    throw '无法在代理内加载宿主地址限制，已关闭该环境的下载代理。'
-}
+if (-not $ready) { throw 'Windows 回环入口未连通 Go 网关；请检查该环境的 gateway 容器。' }
+Confirm-EgressRules $proxyId
 if ($previous -and $previous.owner -ne $owner) {
     $originalMembers = Get-GenerationMembers $previous
-    Save-Registration $handover ([ordered]@{original=$previous.owner;replacement=$owner;members=$originalMembers})
+    Save-Registration $handover ([ordered]@{previewRuntime=$runtimeVersion;original=$previous.owner;replacement=$owner;members=$originalMembers})
     Save-Registration (Join-Path $controlDir ('retired-' + $previous.owner + '.json')) $previous
-    Stop-Generation $originalMembers
+    # 登记提交前只冻结旧进程，写入失败时可原样恢复监听服务。
+    Suspend-Generation $originalMembers
 }
 Save-Registration $configFile $info
+if ($previous -and $previous.owner -ne $owner) {
+    Stop-Generation (Get-GenerationMembers $previous)
+    Clear-RetiredPreview $previous
+}
 [IO.File]::Delete($pendingFile)
 [IO.File]::Delete($handover)
+$maintenanceStarted = $false
 Write-Host "项目工作副本 $projectPath"
 } catch {
-    if ($Action -in @('Rebuild','Rollback') -and $previous) { Restore-Environment }
+    if ($maintenanceStarted -and $previous) {
+        $failure = $_
+        try { Restore-Environment }
+        catch {
+            throw [AggregateException]::new('环境维护失败，原运行状态尚未恢复，已保留维护记录',
+                [Exception[]]@($failure.Exception,$_.Exception))
+        }
+        throw $failure
+    }
     throw
 } finally { $guard.Dispose() }

@@ -32,6 +32,8 @@ python eval/runner.py report
 
 ## 本机免费验证结果
 
+2026-11-25 在采用原生 Lookup、Preview 的工作台上重新验证了 `google__gson-1014`。新建的隔离 Workbench 通过 REST 导入固定基线，导出补丁为 0 字节。官方镜像上的空补丁未解决任务，参考补丁通过。本次模型请求数为 0。另一新建项目使用评测专用 Squid ACL，GitHub CONNECT 返回 403，npm CONNECT 返回 200。29 项 Eval 测试全部通过，覆盖 Lookup、Preview 登记和撤销、Bash、未执行回执及重复回执的统计。[Gson 验收记录](../target/architecture-simplification-20261125/evidence/gson-production-fixture/checks/google__gson-1014/admission.json) · [评测出口记录](../target/architecture-simplification-20261125/evidence/gson-production-fixture/egress.json)
+
 以下均为对照组。八个基线均已从实际 Workbench API 导入，并经过对象集合检查和空补丁回放。另在宿主独立夹具应用八份参考修复，导出非空补丁后逐一比对重建的 Git tree ID。Gson 1014 的导出补丁还走了一次正式试验补丁的交付与评分路径，官方判为解决。该次记录位于 `checks/google__gson-1014/export-smoke/`。
 
 | 任务 | No-op | Oracle | 准入 |
@@ -68,7 +70,7 @@ python eval/runner.py trial google__gson-1014 --authorize-paid
 - 超时向 Run 发 stop；BLOCKED 最多主动核对一次。STOPPING、RECONCILING 或未确认前台结束时不能导出。PAUSED 和预算耗尽均保留原状态，无自动继续、重复试验或追加预算。前台结清后，Runner 以已验证归属的完整容器 ID 停止该试验的开发容器，终止脱离前台的服务。其他项目和原始工作副本保留。
 - 宿主在独立 Git 仓库中读取工作副本的索引和 Git 忽略规则。补丁包括已提交及未提交的实际修改、删除、改名、已索引文件和普通未跟踪新增文件。未跟踪且被 Git 忽略的路径记录于 `excludedPaths`。对交付内容保留凭据、链接、过滤转换与稳定性检查，发布前对照基线回放并验证整棵树。
 - `trials/<instance>/` 保存 manifest、状态、公开时间线、逐调用的分页输出、补丁和官方评分日志。输出按通道保存 Base64 和原始分段长度，记录数据缺口和脱敏标志。私有模型部件及凭据存储不在采集范围内。公开工具输出和源码本身可能含敏感内容，内置脱敏覆盖常见凭据格式；保留本机证据，分享前检查。
-- `toolCalls` 统计模型提议，`toolExecuted` 统计有执行证据的调用。回执按 SUCCESS、NONZERO_EXIT、TIMEOUT、NOT_STARTED、UNKNOWN 互斥计数，仅非零退出和工具超时计入 `toolFailures`。输出缺口与停止请求单独计数；原始回执继续保存在脱敏时间线中。
+- `toolCalls` 统计模型提议，`toolExecuted` 统计有执行证据的调用。宿主操作的明确结果计入 SUCCESS 或 OPERATION_FAILED，进程回执沿用 SUCCESS、NONZERO_EXIT、TIMEOUT、NOT_STARTED、UNKNOWN。宿主操作失败、非零退出和超时计入 `toolFailures`。输出缺口与停止请求单独计数。脱敏时间线保留原始回执，只有进程输出按页采集。
 
 ## 网络与结果解释
 

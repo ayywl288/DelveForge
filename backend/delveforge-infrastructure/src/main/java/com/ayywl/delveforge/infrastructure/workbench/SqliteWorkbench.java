@@ -16,15 +16,18 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -238,10 +241,14 @@ public final class SqliteWorkbench implements Workbench {
             if (count("SELECT count(*) FROM project WHERE id=? AND state='READY'", project) != 1) {
                 throw new WorkbenchRejection(Kind.MISSING, "项目未就绪");
             }
-            boolean restart = operation.equals("Restart");
-            if (count("SELECT count(*) FROM run WHERE project_id=? AND " + OWNS
-                            + (restart ? " AND state!='BLOCKED'" : ""), project) != 0) {
-                throw new WorkbenchRejection(Kind.BUSY, "请先停止或核对这个项目正在执行的任务");
+            List<Run> foreground = jdbc.query("SELECT * FROM run WHERE project_id=? AND " + OWNS,
+                    SqliteWorkbench::readRun, project);
+            for (Run run : foreground) {
+                boolean mayMaintain = run.state() == RunState.BLOCKED && (operation.equals("Restart")
+                        || operation.equals("Rebuild") && stagedPreviewOnly(run).isPresent());
+                if (!mayMaintain) {
+                    throw new WorkbenchRejection(Kind.BUSY, "请先停止或核对这个项目正在执行的任务");
+                }
             }
             int added = jdbc.update("INSERT INTO project_maintenance(project_id,operation,started_at)"
                     + " VALUES(?,?,?) ON CONFLICT(project_id) DO NOTHING", project, operation, now());
@@ -249,6 +256,32 @@ public final class SqliteWorkbench implements Workbench {
                 throw new WorkbenchRejection(Kind.BUSY, "该项目已有环境操作，请先核对上一次维护");
             }
             return null;
+        });
+    }
+
+    private Optional<PreviewChange> stagedPreviewOnly(Run run) {
+        List<Call> started = pending(run.id()).stream().filter(call -> !call.state().equals("PROPOSED")).toList();
+        return started.size() == 1 ? previewChange(started.getFirst()) : Optional.empty();
+    }
+
+    @Override
+    public Optional<ExecutionEnvironment.PreviewTarget> blockedPreviewTarget(String project) {
+        return tx(() -> jdbc.query("""
+                SELECT r.* FROM project_maintenance m JOIN run r ON r.project_id=m.project_id
+                WHERE m.project_id=? AND m.operation='Rebuild' AND r.state='BLOCKED'
+                """, SqliteWorkbench::readRun, project).stream().findFirst()
+                .flatMap(this::stagedPreviewOnly).map(PreviewChange::target));
+    }
+
+    @Override
+    public boolean beginRecovery(String id) {
+        return tx(() -> {
+            Run current = run(id);
+            if (!current.state().ownsForeground() || !maintenance(current.projectId()).isEmpty()) {
+                return false;
+            }
+            return jdbc.update("UPDATE run SET state='RECONCILING',detail='正在核对原前台执行',ended_at=NULL WHERE id=?",
+                    id) == 1;
         });
     }
 
@@ -653,7 +686,7 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     @Override
-    public boolean prepare(Call call, ExecutionEnvironment.Prepared p, String hash) {
+    public boolean prepare(Call call, ExecutionEnvironment.Prepared p) {
         return tx(
                 () -> {
                     Run run = run(call.runId());
@@ -661,14 +694,18 @@ public final class SqliteWorkbench implements Workbench {
                         return false;
                     }
                     return jdbc.update(
-                                    "UPDATE invocation SET"
-                                        + " state='PREPARED',container=?,generation=?,exec_id=?,token_hash=?"
-                                        + " WHERE id=? AND state='PROPOSED'",
+                                    """
+                                    UPDATE invocation SET state='PREPARED',container=?,generation=?,exec_id=?
+                                    WHERE id=? AND run_id=? AND state='PROPOSED' AND name IN ('Read','Edit','Write','Bash')
+                                      AND id=(SELECT id FROM invocation WHERE run_id=? AND state!='FINISHED'
+                                              ORDER BY assistant_seq,position LIMIT 1)
+                                    """,
                                     p.container(),
                                     p.generation(),
                                     p.execId(),
-                                    hash,
-                                    call.id())
+                                    call.id(),
+                                    run.id(),
+                                    run.id())
                             == 1;
                 });
     }
@@ -682,11 +719,107 @@ public final class SqliteWorkbench implements Workbench {
                         return false;
                     }
                     return jdbc.update(
-                                    "UPDATE invocation SET state='ADMITTED' WHERE id=? AND"
-                                            + " state='PREPARED'",
-                                    call.id())
+                                    "UPDATE invocation SET state='ADMITTED' WHERE id=? AND run_id=? AND state='PREPARED'",
+                                    call.id(), run.id())
                             == 1;
                 });
+    }
+
+    @Override
+    public boolean admitHost(Call call) {
+        return tx(() -> currentDecision(run(call.runId())) && jdbc.update("""
+                UPDATE invocation SET state='ADMITTED'
+                WHERE id=? AND run_id=? AND name IN ('Lookup','Preview') AND state='PROPOSED' AND id=(
+                    SELECT id FROM invocation WHERE run_id=? AND state!='FINISHED'
+                    ORDER BY assistant_seq,position LIMIT 1)
+                """, call.id(), call.runId(), call.runId()) == 1);
+    }
+
+    @Override
+    public Map<String, Object> lookup(Call call, String kind, String ref, int offset, int limit) {
+        var scopes = jdbc.queryForList("""
+                SELECT r.conversation_id FROM invocation i JOIN run r ON r.id=i.run_id
+                WHERE i.id=? AND i.run_id=? AND i.name='Lookup' AND i.state='ADMITTED'
+                """, String.class, call.id(), call.runId());
+        if (scopes.isEmpty()) {
+            throw new WorkbenchRejection(Kind.FORBIDDEN, "查询调用未准入");
+        }
+        return lookupPage(scopes.getFirst(), kind, ref, offset, limit);
+    }
+
+    @Override
+    public Optional<PreviewChange> previewChange(Call call) {
+        return jdbc.query("""
+                SELECT p.*,p.revoked_by=i.id AS revoking FROM invocation i
+                JOIN run r ON r.id=i.run_id JOIN preview_route p ON p.project_id=r.project_id
+                WHERE i.id=? AND i.run_id=? AND i.name='Preview' AND i.state='ADMITTED'
+                  AND (p.registration_id=i.id OR p.revoked_by=i.id)
+                """, (rs, row) -> new PreviewChange(rs.getString("registration_id"), rs.getString("project_id"),
+                        new ExecutionEnvironment.PreviewTarget(rs.getString("generation"), rs.getInt("host_port")),
+                        rs.getString("hostname"), rs.getInt("service_port"), rs.getBoolean("revoking")),
+                call.id(), call.runId()).stream().findFirst();
+    }
+
+    @Override
+    public PreviewChange stagePreview(Call call, ExecutionEnvironment.PreviewTarget target, Integer port,
+            String revoke) {
+        return tx(() -> {
+            Optional<PreviewChange> previous = previewChange(call);
+            if (previous.isPresent()) {
+                return previous.get();
+            }
+            Run run = run(call.runId());
+            if (!currentDecision(run) || count("""
+                    SELECT count(*) FROM invocation
+                    WHERE id=? AND run_id=? AND state='ADMITTED' AND name='Preview'
+                    """, call.id(), run.id()) != 1) {
+                throw new WorkbenchRejection(Kind.FORBIDDEN, "预览调用已停止或已收到新的输入");
+            }
+            if (revoke == null) {
+                if (port == null || port < 1 || port > 65535) {
+                    throw new WorkbenchRejection(Kind.INVALID, "预览端口无效");
+                }
+                String hostname = "p-" + id().replace("-", "").substring(0, 24) + ".localhost";
+                jdbc.update("""
+                        INSERT INTO preview_route(registration_id,project_id,generation,host_port,hostname,service_port)
+                        VALUES(?,?,?,?,?,?)
+                        """, call.id(), run.projectId(), target.generation(), target.hostPort(), hostname, port);
+            } else {
+                int changed = jdbc.update("""
+                        UPDATE preview_route SET revoked_by=?
+                        WHERE registration_id=? AND project_id=? AND generation=? AND revoked_by IS NULL
+                        """, call.id(), revoke, run.projectId(), target.generation());
+                if (changed != 1) {
+                    throw new WorkbenchRejection(Kind.MISSING, "当前项目预览环境没有这条有效路由");
+                }
+            }
+            return previewChange(call).orElseThrow();
+        });
+    }
+
+    @Override
+    public Map<String, Integer> previewRoutes(String project, String generation) {
+        Map<String, Integer> routes = new LinkedHashMap<>();
+        jdbc.query("""
+                SELECT hostname,service_port FROM preview_route
+                WHERE project_id=? AND generation=? AND revoked_by IS NULL ORDER BY hostname
+                """, rs -> {
+                    routes.put(rs.getString("hostname"), rs.getInt("service_port"));
+                }, project, generation);
+        return Map.copyOf(routes);
+    }
+
+    @Override
+    public List<ConversationPreview> conversationPreviews(String conversation) {
+        return jdbc.query("""
+                SELECT p.registration_id,p.project_id,p.generation,p.host_port FROM preview_route p
+                JOIN invocation i ON i.id=p.registration_id JOIN run r ON r.id=i.run_id AND r.project_id=p.project_id
+                WHERE r.conversation_id=? AND p.revoked_by IS NULL AND i.state='FINISHED'
+                  AND CASE WHEN json_valid(i.result) THEN json_extract(i.result,'$.operationStatus') END='SUCCEEDED'
+                ORDER BY p.registration_id
+                """, (rs, row) -> new ConversationPreview(rs.getString("registration_id"), rs.getString("project_id"),
+                        new ExecutionEnvironment.PreviewTarget(rs.getString("generation"), rs.getInt("host_port"))),
+                conversation);
     }
 
     @Override
@@ -724,29 +857,37 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public void result(Call call, String text, Integer exit, boolean gap) {
-        tx(
-                () -> {
-                    int changed =
-                            jdbc.update(
-                                    "UPDATE invocation SET"
-                                        + " state='FINISHED',result=?,exit_code=?,gap=?,token_hash=NULL"
-                                        + " WHERE id=? AND state!='FINISHED'",
-                                    text,
-                                    exit,
-                                    gap,
-                                    call.id());
-                    if (changed != 0) {
-                        record(
-                                run(call.runId()),
-                                "tool",
-                                text,
-                                "[]",
-                                call.providerId(),
-                                call.name(),
-                                null);
-                    }
-                    return changed;
-                });
+        tx(() -> writeResult(call, text, exit, gap));
+    }
+
+    @Override
+    public void finishRetiredPreview(Call call, String failureReceipt) {
+        tx(() -> {
+            Optional<PreviewChange> change = previewChange(call);
+            if (change.isEmpty()) {
+                return false;
+            }
+            // 登记在自己的执行中因退役而失效，仍保留原地址及调用身份。撤销意图已经关闭对应路由。
+            if (!change.get().revoke()) {
+                jdbc.update("""
+                        UPDATE preview_route SET revoked_by=registration_id
+                        WHERE registration_id=? AND revoked_by IS NULL
+                        """,
+                        call.id());
+            }
+            return writeResult(call, failureReceipt, null, false);
+        });
+    }
+
+    private boolean writeResult(Call call, String text, Integer exit, boolean gap) {
+        int changed = jdbc.update("""
+                UPDATE invocation SET state='FINISHED',result=?,exit_code=?,gap=?
+                WHERE id=? AND run_id=? AND state!='FINISHED'
+                """, text, exit, gap, call.id(), call.runId());
+        if (changed != 0) {
+            record(run(call.runId()), "tool", text, "[]", call.providerId(), call.name(), null);
+        }
+        return changed != 0;
     }
 
     @Override
@@ -886,29 +1027,9 @@ public final class SqliteWorkbench implements Workbench {
         return rows;
     }
 
-    @Override
-    public Map<String, Object> lookup(String hash, String kind, String ref, int offset, int limit) {
-        return lookup(null, hash, kind, ref, offset, limit);
-    }
-
-    @Override
-    public Map<String, Object> lookup(String project, String hash, String kind, String ref, int offset, int limit) {
-        var scopes = jdbc.queryForList(
-                "SELECT r.conversation_id,r.project_id FROM invocation i JOIN run r ON i.run_id=r.id "
-                        + "WHERE i.token_hash=? AND i.state='ADMITTED' AND r.state='RUNNING'", hash);
-        if (scopes.isEmpty()) {
-            throw new WorkbenchRejection(Kind.FORBIDDEN, "调用凭据已失效");
-        }
-        var scope = scopes.getFirst();
-        if (project != null && !Objects.equals(project, scope.get("project_id"))) {
-            throw new WorkbenchRejection(Kind.FORBIDDEN, "该调用不属于此项目环境");
-        }
-        String conversation = (String) scope.get("conversation_id");
-        if ("preview".equals(kind)) {
-            return Map.of("project", projectOf(conversation));
-        }
+    private Map<String, Object> lookupPage(String conversation, String kind, String ref, int offset, int limit) {
         if ("output".equals(kind)) {
-            return output(conversation, ref, offset, limit);
+            return output(conversation, ref, offset, limit, true);
         }
         if (!"history".equals(kind)) {
             throw new WorkbenchRejection(Kind.INVALID, "未知查询");
@@ -926,30 +1047,28 @@ public final class SqliteWorkbench implements Workbench {
             byte[] bytes = encode(records.getFirst()).getBytes(StandardCharsets.UTF_8);
             int start = Math.min(offset, bytes.length);
             int end = (int) Math.min((long) start + limit, bytes.length);
-            return Map.of(
-                    "base64",
-                    Base64.getEncoder()
-                            .encodeToString(java.util.Arrays.copyOfRange(bytes, start, end)),
-                    "next",
-                    end,
-                    "bytes",
-                    bytes.length,
-                    "eof",
-                    end == bytes.length);
+            var page = new LinkedHashMap<>(pageContent(bytes, start, end, true));
+            page.put("next", end);
+            page.put("bytes", bytes.length);
+            page.put("eof", end == bytes.length);
+            return page;
         }
-        return Map.of(
-                "entries",
-                jdbc.queryForList(
-                        "SELECT seq,role,substr(text,1,384) text,length(text)"
-                            + " chars,provider_id,tool_name FROM record WHERE conversation_id=? AND"
-                            + " seq>? ORDER BY seq LIMIT ?",
-                        conversation,
-                        offset,
-                        Math.min(limit, 24)));
+        long through = count("SELECT coalesce(max(seq),0) FROM record WHERE conversation_id=?", conversation);
+        var entries = jdbc.queryForList("""
+                SELECT seq,role,substr(text,1,384) AS text,length(text) AS chars,provider_id,tool_name
+                FROM record WHERE conversation_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?
+                """, conversation, offset, through, Math.min(limit, 24));
+        // 每次翻页本身都会新增历史。首页的 through 让模型能读到固定位置后停止。
+        long next = entries.isEmpty() ? offset : ((Number) entries.getLast().get("seq")).longValue();
+        return Map.of("entries", entries, "next", next, "through", through, "eof", next >= through);
     }
 
     @Override
     public Map<String, Object> output(String conversation, String id, int offset, int limit) {
+        return output(conversation, id, offset, limit, false);
+    }
+
+    private Map<String, Object> output(String conversation, String id, int offset, int limit, boolean preferText) {
         if (count(
                         "SELECT count(*) FROM invocation i JOIN run r ON r.id=i.run_id WHERE i.id=?"
                                 + " AND r.conversation_id=?",
@@ -959,35 +1078,57 @@ public final class SqliteWorkbench implements Workbench {
             throw new WorkbenchRejection(Kind.MISSING, "当前对话中没有该输出");
         }
         List<Map<String, Object>> chunks = new ArrayList<>();
-        long[] cursor = {0};
+        long[] total = {0};
+        int[] returned = {0};
         jdbc.query(
-                "SELECT channel,bytes FROM captured WHERE invocation_id=? ORDER BY seq",
+                """
+                WITH frames AS (
+                    SELECT seq,channel,length(bytes) AS size,
+                           sum(length(bytes)) OVER (ORDER BY seq) AS frame_end
+                    FROM captured WHERE invocation_id=?
+                ), bounds(page_start,page_end) AS (VALUES(?,?))
+                SELECT channel,frame_end,
+                    CASE WHEN frame_end>page_start AND frame_end-size<page_end THEN (
+                        SELECT substr(bytes,max(0,page_start-(frame_end-size))+1,
+                            min(frame_end,page_end)-max(frame_end-size,page_start)) FROM captured WHERE seq=frames.seq
+                    ) END AS page
+                FROM frames,bounds ORDER BY seq
+                """,
                 rs -> {
-                    byte[] bytes = rs.getBytes(2);
-                    long from = Math.max(0, offset - cursor[0]),
-                            to = Math.min(bytes.length, (long) offset + limit - cursor[0]);
-                    if (to > from) {
-                        chunks.add(
-                                Map.of(
-                                        "channel",
-                                        rs.getString(1),
-                                        "base64",
-                                        Base64.getEncoder()
-                                                .encodeToString(
-                                                        java.util.Arrays.copyOfRange(
-                                                                bytes, (int) from, (int) to))));
+                    total[0] = rs.getLong("frame_end");
+                    // 小帧的元数据也占模型窗口；达到本页帧数上限时从首个未返回字节续读。
+                    if (preferText && chunks.size() >= 64) {
+                        return;
                     }
-                    cursor[0] += bytes.length;
+                    byte[] page = rs.getBytes("page");
+                    if (page != null && page.length > 0) {
+                        var chunk = new LinkedHashMap<>(pageContent(page, 0, page.length, preferText));
+                        chunk.put("channel", rs.getString("channel"));
+                        chunks.add(chunk);
+                        returned[0] += page.length;
+                    }
                 },
-                id);
+                id, offset, (long) offset + limit);
         return Map.of(
                 "chunks",
                 chunks,
                 "next",
-                Math.min((long) offset + limit, cursor[0]),
+                Math.min((long) offset + returned[0], total[0]),
                 "bytes",
-                cursor[0],
+                total[0],
                 "gap",
                 count("SELECT gap FROM invocation WHERE id=?", id) != 0);
+    }
+
+    private static Map<String, Object> pageContent(byte[] bytes, int start, int end, boolean preferText) {
+        if (preferText) {
+            try {
+                var slice = ByteBuffer.wrap(bytes, start, end - start);
+                return Map.of("text", StandardCharsets.UTF_8.newDecoder().decode(slice).toString());
+            } catch (CharacterCodingException invalidUtf8) {
+                // 二进制内容及被页边界切开的多字节字符，均须保留准确的原始字节。
+            }
+        }
+        return Map.of("base64", Base64.getEncoder().encodeToString(Arrays.copyOfRange(bytes, start, end)));
     }
 }

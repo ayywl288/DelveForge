@@ -175,7 +175,8 @@ public final class WorkbenchController {
     public record Foreground(String projectId, String conversationId, String state) {}
 
     public record ConversationView(List<Map<String, Object>> messages, List<Map<String, Object>> runs,
-            List<Map<String, Object>> activeTools, List<Foreground> foregrounds, WorkbenchModels.Choice model, WorkbenchModels.View modelInfo) {}
+            List<Map<String, Object>> activeTools, List<Foreground> foregrounds, WorkbenchModels.Choice model,
+            WorkbenchModels.View modelInfo, List<String> activePreviewRouteIds) {}
 
     @GetMapping("/conversations/{id}")
     public ConversationView conversation(@PathVariable String id) {
@@ -194,7 +195,8 @@ public final class WorkbenchController {
                 // 已退役的选择仍可展示历史；用户可以选择其他可用模型。
             }
         }
-        return new ConversationView(store.timeline(id), store.runs(id), store.activeTools(id), foreground, choice, info);
+        return new ConversationView(store.timeline(id), store.runs(id), store.activeTools(id), foreground, choice, info,
+                agent.activePreviewRouteIds(id).orElse(null));
     }
 
     @PostMapping("/conversations/{id}/messages")

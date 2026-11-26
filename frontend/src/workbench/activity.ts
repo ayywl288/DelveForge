@@ -7,6 +7,8 @@ export interface ToolActivity {
     arguments: string
     values: Record<string, unknown>
     result?: Receipt
+    previewState?: PreviewState
+    previewLinks?: string[]
     live?: ActiveTool
     runId?: string | null
 }
@@ -15,6 +17,7 @@ export interface MessageEntry {
     key: string
     message: Message
     accompaniesTools: boolean
+    previewLinks?: string[]
 }
 export type Entry = ToolActivity | MessageEntry
 
@@ -26,20 +29,21 @@ function argumentsOf(raw: string): Record<string, unknown> {
 }
 
 // 回执匹配此前同一 Run 的提议。提供方可在后续轮次重复使用调用 ID。
-export function timeline(feed: Feed): Entry[] {
+export function timeline(feed: Feed, presentation = previewPresentation(feed.messages, feed.activePreviewRouteIds)): Entry[] {
     const entries: Entry[] = []
     const waiting = new Map<string, ToolActivity[]>()
     const live = new Map((feed.activeTools ?? []).map(tool =>
         [JSON.stringify([tool.run_id, tool.assistant_seq, tool.provider_id]), tool]))
     for (const m of feed.messages) {
         if (m.role === 'tool') {
+            const result = receipt(m)
             const queue = waiting.get(JSON.stringify([m.run_id, m.provider_id]))
             const activity = queue?.shift()
             if (activity) {
-                activity.result = receipt(m)
+                activity.result = result
             } else {
                 entries.push({ kind: 'tool', key: 'receipt-' + m.seq, name: m.tool_name || '工具',
-                    runId: m.run_id, values: {}, arguments: '', result: receipt(m) })
+                    runId: m.run_id, values: {}, arguments: '', result })
             }
             continue
         }
@@ -63,13 +67,25 @@ export function timeline(feed: Feed): Entry[] {
         entries.push({ kind: 'tool', key: tool.id, name: tool.name, runId: tool.run_id,
             arguments: '', values: {}, live: tool })
     }
+    for (const entry of entries) {
+        if (entry.kind === 'tool') {
+            const urls = toolPreviews(entry.name, entry.result)
+            entry.previewLinks = urls.filter(url => !presentation.hidden.has(url))
+            if (entry.name === 'Preview' && urls[0]) entry.previewState = presentation.hidden.get(urls[0])
+        } else if (entry.message.role === 'assistant') {
+            entry.previewLinks = previews(entry.message.text).filter(url => !presentation.hidden.has(url))
+        }
+    }
     return entries
 }
 
 export function toolStatus(row: ToolActivity, state?: string) {
     const r = row.result
-    if (r?.notStarted) return { label: '未开始', tone: 'muted' }
     if (r) {
+        if (r.operationStatus) {
+            return r.operationStatus === 'SUCCEEDED' ? { label: '已完成', tone: 'good' } : { label: '操作失败', tone: 'bad' }
+        }
+        if (r.notStarted) return { label: '未开始', tone: 'muted' }
         if (r.exit == null) return { label: '退出状态未知', tone: 'warn' }
         return r.exit === 0 ? { label: '已完成', tone: 'good' } : { label: '退出码 ' + r.exit, tone: 'bad' }
     }
@@ -88,6 +104,17 @@ export function projectRelativePath(path: string, projectId: string) {
 }
 
 export function toolTarget(row: ToolActivity, projectId: string) {
+    if (row.name === 'Lookup') {
+        return [row.values.kind, row.values.ref].filter(value => typeof value === 'string').join(' · ')
+    }
+    if (row.name === 'Preview') {
+        const value = row.result?.operationStatus === 'SUCCEEDED' ? row.result.value : undefined
+        const port = row.values.port ?? value?.port
+        if (typeof row.values.revoke === 'string' || value?.action === 'revoke') {
+            return typeof port === 'number' ? '撤销端口 ' + port : '撤销预览'
+        }
+        return typeof port === 'number' ? '登记端口 ' + port : ''
+    }
     if (row.name !== 'Bash') {
         return typeof row.values.path === 'string' ? projectRelativePath(row.values.path, projectId) : ''
     }
@@ -110,10 +137,46 @@ export function toolTarget(row: ToolActivity, projectId: string) {
 
 export function recordedChanges(entries: Entry[]) {
     return entries.filter((row): row is ToolActivity => row.kind === 'tool' && ['Edit','Write'].includes(row.name)
-        && row.result?.exit === 0 && !row.result.notStarted && typeof row.values.path === 'string')
+        && !row.result?.operationStatus && row.result?.exit === 0 && !row.result.notStarted
+        && typeof row.values.path === 'string')
 }
 
-export function previewLinks(messages: Message[]) {
-    const mentioned = messages.flatMap(m => m.role === 'tool' || m.role === 'assistant' ? previews(m.text) : [])
-    return [...new Set(mentioned.reverse())]
+function toolPreviews(name: string | null, result?: Receipt) {
+    if (!result?.operationStatus) return previews(result?.stdout ?? '')
+    const url = result.value?.url
+    if (name !== 'Preview' || result.operationStatus !== 'SUCCEEDED' || result.value?.action === 'revoke'
+        || typeof url !== 'string') return []
+    const origin = previews(url)[0]
+    if (!origin || (url !== origin && url !== origin + '/')) return []
+    const port = Number(origin.slice(origin.lastIndexOf(':') + 1))
+    return port > 0 && port <= 65535 ? [origin] : []
+}
+
+type PreviewState = 'revoked' | 'inactive' | 'unknown'
+
+// 原生预览的历史地址始终可查。只有同一对话的当前路由可以提升为快捷入口。
+export function previewPresentation(messages: Message[], activePreviewRouteIds?: string[] | null) {
+    const active = activePreviewRouteIds == null ? undefined : new Set(activePreviewRouteIds)
+    const registered = new Map<string, string>()
+    const hidden = new Map<string, PreviewState>()
+    const mentioned = messages.flatMap(m => {
+        if (m.role !== 'tool') return m.role === 'assistant' ? previews(m.text) : []
+        const result = receipt(m)
+        if (!result?.operationStatus) return previews(m.text)
+        const links = toolPreviews(m.tool_name, result)
+        if (m.tool_name !== 'Preview' || result.operationStatus !== 'SUCCEEDED') return links
+        const value = result.value
+        const id = value?.routeId
+        const url = links[0]
+        if (url) {
+            if (typeof id === 'string') registered.set(id, url)
+            if (!active || typeof id !== 'string') hidden.set(url, 'unknown')
+            else if (!active.has(id)) hidden.set(url, 'inactive')
+        } else if (value?.action === 'revoke' && typeof id === 'string') {
+            const original = registered.get(id)
+            if (original) hidden.set(original, 'revoked')
+        }
+        return links
+    })
+    return { hidden, links: [...new Set(mentioned.reverse())].filter(url => !hidden.has(url)) }
 }

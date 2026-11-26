@@ -12,21 +12,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** 真实 Docker、Maven、npm、pnpm 与 Central。通过缓存端的传输字节核对跨项目复用。 */
-@EnabledIfEnvironmentVariable(named = "DF_WORKBENCH_CACHE_FIXTURE", matches = ".+")
+/** 验证生产网络的下载、项目私有仓库和离线构建。 */
 class RemoteDownloadsDockerTest {
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final String JAR = "/maven2/org/json/json/20240303/json-20240303.jar";
-    private static final String RACE = "/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0-sources.jar";
     private static final String PROBE = """
             <project><modelVersion>4.0.0</modelVersion><groupId>sample</groupId><artifactId>probe</artifactId>
             <version>1</version><properties><maven.compiler.release>21</maven.compiler.release></properties>
@@ -67,8 +63,7 @@ class RemoteDownloadsDockerTest {
             local=/state/cache/maven/org/delveforge/fixture/from-private/1
             grep -Fq 'from-private-1.jar>project-private=' "$local/_remote.repositories"
             test "$(unzip -p "$local/from-private-1.jar" owner)" = "$(cat owner)"
-            code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' http://maven-cache:8082/maven2/org/delveforge/fixture/from-private/1/from-private-1.jar)
-            test "$code" = 404
+            mvn -o -B -ntp -f origin-consumer/pom.xml package >origin-offline.log 2>&1
             """;
 
     private record Project(Path copy, Workbench.Run run) {}
@@ -114,11 +109,8 @@ class RemoteDownloadsDockerTest {
         }
     }
 
-    private static List<String> transfers(String cache, String path) throws Exception {
-        return host(List.of("docker", "logs", cache)).lines().filter(line -> line.startsWith("GET " + path + " ")).toList();
-    }
-
     @Test
+    @EnabledIfEnvironmentVariable(named = "DF_WORKBENCH_CACHE_FIXTURE", matches = ".+")
     void customRepositoryIdentityAndBytesStayWithTheProject() throws Exception {
         Path root = Path.of(System.getenv("DF_WORKBENCH_CACHE_FIXTURE"));
         var a = project(root, "PrivateAlpha");
@@ -133,107 +125,44 @@ class RemoteDownloadsDockerTest {
     }
 
     @Test
-    void oneTrustedRemoteTransferServesIndependentPrivateBuildsAndSurvivesBadData() throws Exception {
+    @EnabledIfEnvironmentVariable(named = "DF_WORKBENCH_CACHE_FIXTURE", matches = ".+")
+    void coldProjectsUseCentralThroughEgressAndKeepTheirOwnOfflineBuilds() throws Exception {
         Path root = Path.of(System.getenv("DF_WORKBENCH_CACHE_FIXTURE"));
         var a = project(root, "Alpha");
         var b = project(root, "Bravo");
-        try (var env = new DockerDevelopmentEnvironment(root, JSON, 540);
-                var parallel = Executors.newVirtualThreadPerTaskExecutor()) {
-            var workA = parallel.submit(() -> bash(env, a, BUILD));
-            var workB = parallel.submit(() -> bash(env, b, BUILD));
-            workA.get(9, TimeUnit.MINUTES);
-            workB.get(9, TimeUnit.MINUTES);
-            assertNotEquals(Files.readString(a.copy.resolve("private.sha")), Files.readString(b.copy.resolve("private.sha")));
-            assertEquals("/state/cache/npm", Files.readString(a.copy.resolve("npm-cache")).strip());
-            assertTrue(Files.readString(b.copy.resolve("pnpm-store")).strip().startsWith("/state/"));
-            var identity = JSON.readTree(root.resolve("download-cache/cache.json").toFile());
-            String cache = identity.path("id").asText();
-            String buildPublic = "mvn -B -ntp -C -f public/pom.xml package >public.log 2>&1 && "
-                    + "sha256sum /state/cache/maven/org/json/json/20240303/json-20240303.jar | cut -d' ' -f1";
-            int initialRequests = transfers(cache, JAR).size();
-            String publicHash = bash(env, a, buildPublic);
-            var first = transfers(cache, JAR).stream().skip(initialRequests).toList();
-            assertTrue(first.stream().anyMatch(s -> s.matches(".* 200 MISS upstream=[1-9][0-9]*")), first.toString());
-            assertEquals(publicHash, bash(env, b, buildPublic));
-            var second = transfers(cache, JAR).stream().skip(initialRequests).toList();
-            assertTrue(second.stream().skip(first.size()).anyMatch(s -> s.endsWith(" 200 HIT upstream=-")), second.toString());
-            assertTrue(second.stream().skip(first.size()).noneMatch(s -> s.matches(".*upstream=[1-9][0-9]*")));
-            String concurrent = "curl --noproxy '*' -fsS http://maven-cache:8082" + RACE + " -o /tmp/public-race "
-                    + "&& sha256sum /tmp/public-race | cut -d' ' -f1";
-            int initialRace = transfers(cache, RACE).size();
-            var raceA = parallel.submit(() -> bash(env, a, concurrent));
-            var raceB = parallel.submit(() -> bash(env, b, concurrent));
-            assertEquals(raceA.get(), raceB.get());
-            var raced = transfers(cache, RACE).stream().skip(initialRace).toList();
-            assertEquals(1, raced.stream().filter(line -> line.contains(" MISS ")).count(), raced.toString());
-            assertEquals(1, raced.stream().filter(line -> line.contains(" HIT ")).count(), raced.toString());
-            String boundary = """
-                    set -eu
-                    u=http://maven-cache:8082/maven2
-                    probe() { curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "$@"; }
-                    test "$(probe -X PUT "$u/fixture/shared/1/shared-1.jar")" = 405
-                    test "$(probe -H 'Authorization: Test fixture' "$u/fixture/shared/1/shared-1.jar")" = 403
-                    for i in 1 2; do
-                        test "$(probe "$u/fixture/shared/1/shared-1.jar")" = 404
-                        curl --noproxy '*' -fsS -D metadata-headers "$u/org/json/json/maven-metadata.xml" -o metadata.xml
-                        grep -qi 'X-DelveForge-Cache: BYPASS' metadata-headers
-                        curl --noproxy '*' -s -D snapshot-headers "$u/fixture/shared/1-SNAPSHOT/shared-1-SNAPSHOT.jar" -o /dev/null
-                        grep -qi 'X-DelveForge-Cache: BYPASS' snapshot-headers
-                    done
-                    """;
-            bash(env, b, boundary);
-            assertTrue(transfers(cache, "/maven2/fixture/shared/1/shared-1.jar").stream().noneMatch(line -> line.contains(" HIT ")));
-            String damage = """
-                    set -eu
-                    key=$(printf %s "https://repo.maven.apache.org$1" | md5sum | cut -d' ' -f1)
-                    file=$(find /cache/central -type f -name "$key")
-                    test -f "$file"
-                    size=$(stat -c %s "$file")
-                    printf Q | dd of="$file" bs=1 seek=$((size-1)) conv=notrunc 2>/dev/null
-                    """;
-            host(List.of("docker", "exec", cache, "sh", "-c", damage, "fixture", JAR));
-            bash(env, b, """
-                    set -eu
-                    jar=/state/cache/maven/org/json/json/20240303/json-20240303.jar
-                    mv "$jar" known-good.jar
-                    if mvn -B -ntp -C -f public/pom.xml package >integrity.log 2>&1; then exit 1; fi
-                    test ! -e "$jar"
-                    grep -Ei 'checksum (validation )?failed|checksum failure' integrity.log
-                    """);
-            Path repo = Path.of("").toAbsolutePath();
-            while (repo != null && !Files.isRegularFile(repo.resolve("runtime/workbench/Reset-DownloadCache.ps1"))) {
-                repo = repo.getParent();
+        String cold = """
+                set -eu
+                folder=/state/cache/maven/org/json/json/20240303
+                test ! -e "$folder/json-20240303.jar"
+                mvn -B -f public/pom.xml package >public.log 2>&1
+                grep -Fq 'Downloaded from delveforge-public-central: https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar' public.log
+                grep -Fq 'json-20240303.jar>delveforge-public-central=' "$folder/_remote.repositories"
+                sha256sum "$folder/json-20240303.jar" | cut -d' ' -f1
+                """;
+        try (var env = new DockerDevelopmentEnvironment(root, JSON, 540)) {
+            String hash = bash(env, a, cold);
+            assertEquals(hash, bash(env, b, cold));
+            for (var project : List.of(a, b)) {
+                var registration = env.registered(project.run().projectId());
+                String members = host(List.of("docker", "network", "inspect", "--format",
+                        "{{range .Containers}}{{println .Name}}{{end}}", registration.owner() + "-inside"));
+                assertEquals(Set.of(registration.container(), registration.owner() + "-gateway",
+                                registration.owner() + "-egress"),
+                        Set.copyOf(members.lines().filter(name -> !name.isBlank()).toList()));
+                bash(env, project, BUILD);
+                bash(env, project, "mvn -o -B -ntp -f public/pom.xml package >offline.log 2>&1");
             }
-            assertNotNull(repo);
-            host(List.of("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                    repo.resolve("runtime/workbench/Reset-DownloadCache.ps1").toString(),
-                    "-DataDirectory", root.toString(), "-Action", "Clear"));
-            assertEquals("Alpha", Files.readString(a.copy.resolve("owner")));
-            assertEquals("Bravo", Files.readString(b.copy.resolve("owner")));
-            bash(env, a, "mvn -o -B -ntp -C -f public/pom.xml package >offline.log 2>&1");
-            bash(env, b, "mvn -o -B -ntp -C -f consumer/pom.xml package >offline.log 2>&1");
-            assertEquals(publicHash, bash(env, b, "mvn -B -ntp -C -U -f public/pom.xml package >repaired.log 2>&1 && "
-                    + "sha256sum /state/cache/maven/org/json/json/20240303/json-20240303.jar | cut -d' ' -f1"));
+            assertNotEquals(Files.readString(a.copy.resolve("private.sha")), Files.readString(b.copy.resolve("private.sha")));
             bash(env, a, """
+                    set -eu
                     printf '\\n<!-- private fixture setting -->\\n' >> "$HOME/.m2/settings.xml"
                     sha256sum "$HOME/.m2/settings.xml" > private-settings.sha
                     """);
-            env.maintain(a.run.projectId(), "Restart");
-            env.maintain(a.run.projectId(), "Rebuild");
-            bash(env, a, "sha256sum -c private-settings.sha && mvn -o -B -ntp -f consumer/pom.xml package >offline-private.log 2>&1 && "
-                    + "test \"$(java -cp consumer/target/classes:/state/cache/maven/fixture/shared/1/shared-1.jar Use)\" = Alpha");
-            var registration = env.registered(a.run.projectId());
-            host(List.of("docker", "network", "disconnect", registration.owner() + "-inside", cache));
-            bash(env, a, "curl --noproxy '*' -fsS http://maven-cache:8082/health");
-            System.out.println("CENTRAL cache=" + cache + " A=" + a.run.projectId() + " B=" + b.run.projectId()
-                    + " sha256=" + publicHash + " downloads=" + second + " simultaneous=" + raced);
-            Map<String, Object> evidence = Map.of(
-                    "cache", cache, "A", a.run.projectId(), "B", b.run.projectId(), "sha256", publicHash,
-                    "requests", second, "concurrent", raced,
-                    "npm", Files.readString(a.copy.resolve("npm-cache")).strip(),
-                    "pnpm", Files.readString(b.copy.resolve("pnpm-store")).strip());
-            Files.writeString(root.resolve("transfer-evidence.json"),
-                    JSON.writerWithDefaultPrettyPrinter().writeValueAsString(evidence));
+            env.maintain(a.run().projectId(), "Restart");
+            env.maintain(a.run().projectId(), "Rebuild");
+            env.maintain(a.run().projectId(), "Rollback");
+            bash(env, a, "sha256sum -c private-settings.sha && mvn -o -B -ntp -f public/pom.xml package >rollback.log 2>&1");
         }
     }
+
 }

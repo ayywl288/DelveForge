@@ -2,19 +2,34 @@
 import { computed, ref } from 'vue'
 import Icon from '../components/NavigationIcon.vue'
 import { toolStatus, toolTarget, type ToolActivity } from './activity'
-import { previews, request, type OutputPage } from './api'
+import { request, type OutputPage } from './api'
 
 const props = defineProps<{ row: ToolActivity; conversation: string; projectId: string; runState?: string }>()
 const target = computed(() => toolTarget(props.row, props.projectId))
 const separator = computed(() => props.row.name === 'Bash' ? -1 : target.value.lastIndexOf('/'))
 const status = computed(() => toolStatus(props.row, props.runState))
-const labels: Record<string, string> = { Read: '读取', Edit: '编辑', Write: '写入', Bash: '运行命令' }
-const icons = { Read: 'file', Edit: 'edit', Write: 'file', Bash: 'terminal' } as const
+const labels: Record<string, string> = {
+    Read: '读取', Edit: '编辑', Write: '写入', Bash: '运行命令', Lookup: '查询记录', Preview: '项目预览',
+}
+const icons = { Read: 'file', Edit: 'edit', Write: 'file', Bash: 'terminal', Lookup: 'layers', Preview: 'external' } as const
+const previewStates = {
+    revoked: '此预览已撤销。',
+    inactive: '此预览已不在当前环境的登记中。',
+    unknown: '暂时无法确认此预览的登记状态。',
+}
+const processReceipt = computed(() => props.row.result?.operationStatus ? undefined : props.row.result)
+const hostValue = computed(() => {
+    const result = props.row.result
+    if (!result?.operationStatus || result.value == null) return ''
+    const json = JSON.stringify(result.value, null, 2)
+    const limit = 4096
+    return json.length > limit ? json.slice(0, limit) + '\n…（仅显示部分返回值）' : json
+})
 const log = ref(''), next = ref(0), bytes = ref(0), loaded = ref(false), gap = ref(false)
 const busy = ref(false), error = ref('')
 const decoders = new Map<string, TextDecoder>()
 async function more() {
-    const id = props.row.result?.invocation
+    const id = processReceipt.value?.invocation
     if (!id || busy.value) return
     busy.value = true; error.value = ''
     try {
@@ -51,18 +66,26 @@ async function more() {
             <p v-if="row.arguments" class="log-label">{{ row.name }} · 原始调用参数</p><pre v-if="row.arguments">{{ row.arguments }}</pre>
             <template v-if="row.result">
                 <p v-if="row.result.detail">{{ row.result.detail }}</p>
-                <p v-if="row.result.exit != null" class="log-label">退出码 {{ row.result.exit }}</p>
-                <p v-if="row.result.stdout" class="log-label">stdout</p><pre v-if="row.result.stdout" aria-label="标准输出">{{ row.result.stdout }}</pre>
-                <p v-if="row.result.stderr" class="log-label">stderr</p><pre v-if="row.result.stderr" class="stderr" aria-label="标准错误">{{ row.result.stderr }}</pre>
-                <p v-if="row.result.displayTruncated">这里只显示部分已捕获输出。</p>
-                <button v-if="row.result.capturedBytes && (!loaded || next < bytes)" :disabled="busy" @click="more">{{ loaded ? '加载下一页' : '查看已捕获输出' }}</button>
-                <pre v-if="loaded">{{ log }}</pre>
+                <template v-if="processReceipt">
+                    <p v-if="processReceipt.exit != null" class="log-label">退出码 {{ processReceipt.exit }}</p>
+                    <p v-if="processReceipt.stdout" class="log-label">stdout</p><pre v-if="processReceipt.stdout" aria-label="标准输出">{{ processReceipt.stdout }}</pre>
+                    <p v-if="processReceipt.stderr" class="log-label">stderr</p><pre v-if="processReceipt.stderr" class="stderr" aria-label="标准错误">{{ processReceipt.stderr }}</pre>
+                    <p v-if="processReceipt.displayTruncated">这里只显示部分已捕获输出。</p>
+                    <button v-if="processReceipt.capturedBytes && (!loaded || next < bytes)" :disabled="busy" @click="more">{{ loaded ? '加载下一页' : '查看已捕获输出' }}</button>
+                    <pre v-if="loaded">{{ log }}</pre>
+                </template>
+                <template v-else-if="hostValue">
+                    <p class="log-label">返回值</p>
+                    <pre aria-label="工具返回值">{{ hostValue }}</pre>
+                </template>
             </template>
             <pre v-else-if="row.live?.frames.length">{{ row.live.frames.map(f => '[' + f.channel + '] ' + f.text).join('') }}</pre>
-            <p v-else>{{ row.live ? '等待已捕获输出。' : '尚未收到执行回执。' }}</p>
+            <p v-else-if="row.live && row.name !== 'Lookup' && row.name !== 'Preview'">等待已捕获输出。</p>
+            <p v-else>尚未收到执行回执。</p>
             <small v-if="error" role="alert">{{ error }}</small>
         </div></details>
-        <small v-if="row.result?.outputGap || gap" class="capture-gap">部分输出未捕获</small>
-        <a v-for="url in previews(row.result?.stdout || '')" :key="url" class="preview-link" :href="url" target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
+        <small v-if="processReceipt?.outputGap || gap" class="capture-gap">部分输出未捕获</small>
+        <small v-if="row.previewState">{{ previewStates[row.previewState] }}</small>
+        <a v-for="url in row.previewLinks" :key="url" class="preview-link" :href="url" target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
     </li>
 </template>

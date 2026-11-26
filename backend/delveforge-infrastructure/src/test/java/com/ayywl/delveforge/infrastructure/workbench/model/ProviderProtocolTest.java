@@ -223,7 +223,7 @@ class ProviderProtocolTest {
         var executions = new AtomicInteger();
         var guest = new ExecutionEnvironment() {
             @Override
-            public Prepared prepare(Workbench.Run run, Workbench.Call call, String capability) {
+            public Prepared prepare(Workbench.Run run, Workbench.Call call) {
                 return new Prepared("test-container", "generation", "test-exec");
             }
 
@@ -577,7 +577,7 @@ class ProviderProtocolTest {
         assertEquals("user", messages.get(1).path("role").asText());
         String evidence = messages.get(1).path("content").asText();
         for (String fact : List.of("[#21]", "[#22]", "README.md", "call_1 Read", "inv-1", "退出码 未知",
-                "输出缺口 true", "timedOut", "displayTruncated", "last observed chunk", "df-workbench output inv-1")) {
+                "输出缺口 true", "timedOut", "displayTruncated", "last observed chunk", "Lookup kind=output ref=inv-1")) {
             assertTrue(evidence.contains(fact), fact);
         }
         assertFalse(messages.toString().contains("private-") || messages.toString().contains("reasoning_content")
@@ -587,6 +587,20 @@ class ProviderProtocolTest {
         } else {
             assertEquals("off".equals(effort) ? "disabled" : "enabled", sent.at("/thinking/type").asText());
         }
+    }
+
+    @Test
+    void hostLookupEvidencePreservesItsResultWithoutAProcessExitOrOutputReference() {
+        var call = new AgentProtocol.ToolCall("lookup-id", "Lookup", "{\"kind\":\"history\"}");
+        var assistant = new AgentProtocol.Message("assistant", "", List.of(call), null, null);
+        var receipt = new AgentProtocol.Message("tool", "{\"operationStatus\":\"FAILED\",\"detail\":\"查询失败\"}",
+                List.of(), "lookup-id", "Lookup");
+        var rows = List.of(new Workbench.Entry(7, assistant),
+                new Workbench.Entry(8, receipt, false, new Workbench.Receipt("inv-2", "FINISHED", null, false)));
+        var history = adapter(ProviderFamily.DEEPSEEK).projectHistory(List.of(), rows);
+        String evidence = history.getFirst().text();
+        assertTrue(evidence.contains("FAILED") && evidence.contains("Lookup kind=history ref=8"));
+        assertFalse(evidence.contains("退出码") || evidence.contains("Lookup kind=output") || evidence.contains("输出缺口"));
     }
 
     @ParameterizedTest
@@ -610,6 +624,38 @@ class ProviderProtocolTest {
         for (var view : List.of(changedPrefix, changedConfig)) {
             assertFalse(view.stream().anyMatch(m -> m.stored() != null && m.stored().partsJson().contains(marker)));
         }
+    }
+
+    @Test
+    void sixToolsPreserveOldOpenAiCallsAndReceiptsOnContinuation() {
+        var model = adapter(ProviderFamily.OPENAI);
+        var originalTools = ConversationContext.TOOLS.stream()
+                .filter(tool -> List.of("Read", "Edit", "Write", "Bash").contains(tool.name()))
+                .toList();
+        assertEquals(4, originalTools.size());
+        responses.add(reply(ProviderFamily.OPENAI, true));
+        responses.add(reply(ProviderFamily.OPENAI, false));
+        var prefix = List.of(AgentProtocol.Message.text("user", "read README"));
+        var oldAssistant = model.call(prefix, originalTools);
+        var originalCall = oldAssistant.calls().getFirst();
+        var oldReceipt = new AgentProtocol.Message(
+                "tool", "previous read succeeded", List.of(), originalCall.id(), originalCall.name());
+        var history = List.of(
+                new Workbench.Entry(1, oldAssistant.assistantMessage(oldAssistant.text()), true, null),
+                new Workbench.Entry(2, oldReceipt),
+                new Workbench.Entry(3, AgentProtocol.Message.text("user", "continue")));
+
+        var projected = model.projectHistory(prefix, history);
+        assertEquals("OK", model.call(projected, ConversationContext.TOOLS).text());
+        var wire = requests.getLast();
+        assertTrue(wire.path("tools").toString().contains("\"Lookup\""));
+        assertTrue(wire.path("tools").toString().contains("\"Preview\""));
+        assertEquals(6, wire.path("tools").size());
+        var inputs = wire.path("input").toString();
+        assertFalse(inputs.contains("private-encrypted"));
+        assertTrue(inputs.contains("\"function_call\"") && inputs.contains("\"function_call_output\""));
+        assertTrue(inputs.contains("previous read succeeded") && inputs.contains("continue"));
+        assertEquals(2, inputs.split(originalCall.id(), -1).length - 1);
     }
 
     @Test

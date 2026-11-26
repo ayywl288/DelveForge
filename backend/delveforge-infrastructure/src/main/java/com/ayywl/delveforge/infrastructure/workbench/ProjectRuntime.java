@@ -1,5 +1,8 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.ExecutionEnvironment.PreviewTarget;
+import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -55,9 +58,31 @@ final class ProjectRuntime {
         if (Files.notExists(file)) {
             return null;
         }
+        return readRegistration(project, file);
+    }
+
+    /** 退役记录是切换时冻结的原登记；必须与文件名、项目及被核对的原预览目标全部匹配。 */
+    DockerDevelopmentEnvironment.Settings retired(String project, PreviewTarget target) throws IOException {
+        try (var records = Files.newDirectoryStream(directory(project), "retired-*.json")) {
+            for (Path record : records) {
+                var archived = readRegistration(project, record);
+                if (target.generation().equals(archived.previewGeneration()) && target.hostPort() == archived.previewPort()
+                        && record.getFileName().toString().equals("retired-" + archived.owner() + ".json")) {
+                    return archived;
+                }
+            }
+        }
+        return null;
+    }
+
+    private DockerDevelopmentEnvironment.Settings readRegistration(String project, Path file) {
         try {
             var settings = json.readValue(file.toFile(), DockerDevelopmentEnvironment.Settings.class);
             var catalog = catalog();
+            if (settings.previewRuntime() != 3 || catalog.path("previewRuntime").asInt() != 3) {
+                throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID,
+                        "此环境登记不受当前版本支持。可将原工作副本导入为新项目");
+            }
             Path copy = root.resolve("projects").resolve(project);
             String owner = catalog.path("owner").asText();
             String namespace = owner + "-p" + project.replace("-", "");
@@ -65,6 +90,10 @@ final class ProjectRuntime {
                     || !catalog.path("endpoint").asText().equals(settings.endpoint())
                     || !project.equals(settings.project()) || !settings.owner().matches(namespace + "-g[0-9a-f]{12}")
                     || !settings.container().equals(settings.owner() + "-dev")
+                    || settings.gatewayId() == null || !settings.gatewayId().matches("[a-f0-9]{64}")
+                    || settings.previewGeneration() == null
+                    || !UUID.fromString(settings.previewGeneration()).toString().equals(settings.previewGeneration())
+                    || settings.previewPort() < 1 || settings.previewPort() > 65535
                     || !settings.stateVolume().equals(namespace + "-state")
                     || !copy.toRealPath().equals(copy) || !copy.equals(Path.of(settings.parent()).toRealPath())) {
                 throw new IllegalStateException("项目环境身份或工作副本位置已变更");

@@ -26,7 +26,8 @@ final class ConversationCheckpoint {
             ## 待办与未知
             保留未完成事项、未知退出状态和输出缺口。给出可继续工作的下一步，避免重复副作用。
             用 [#N] 标注关键依据，只用提供的 record.seq，至少引用一条本次冻结记录；延续仍有关的旧依据。
-            原文可用 df-workbench history N 查询。不要逐行抄录历史或私有推理。
+            保留可供后续 Lookup 查询原文的编号。不要逐行抄录历史或私有推理。
+            保留 Preview 登记或撤销的回执、有效 URL 和 routeId，区分已确认与待核对的状态。
             """);
 
     private ConversationCheckpoint() {}

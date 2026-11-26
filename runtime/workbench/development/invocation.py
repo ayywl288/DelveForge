@@ -81,14 +81,6 @@ def run(ticket, tool, args):
         save(directory / "leader", [pid, stat(pid)[2]])
     home = Path(os.environ["HOME"])
     home.mkdir(parents=True, exist_ok=True)
-    maven = home / ".m2"
-    maven.mkdir(exist_ok=True)
-    if not (maven / "settings.xml").exists():
-        try:
-            with (maven / "settings.xml").open("x") as settings:
-                settings.write(Path("/opt/delveforge/maven-settings.xml").read_text())
-        except FileExistsError:
-            pass
     if tool != "Bash":
         return file_result(tool, args)
     # JVM 在 Linux 上默认从 passwd 读取 /root；与 shell 共用项目 HOME 才能读取持久化的工具配置。

@@ -187,12 +187,14 @@ final class HistoryProjection {
             }
             if (entry.receipt() != null) {
                 var receipt = entry.receipt();
-                text.append("\n执行 ").append(receipt.invocation()).append(" 状态 ").append(receipt.state())
-                        .append(" 退出码 ").append(receipt.exit() == null ? "未知" : receipt.exit())
-                        .append(" 输出缺口 ").append(receipt.gap())
-                        .append("\n查询输出：df-workbench output ").append(receipt.invocation()).append(" --offset 0");
+                text.append("\n调用 ").append(receipt.invocation()).append(" 状态 ").append(receipt.state());
+                if (!"Lookup".equals(message.toolName()) && !"Preview".equals(message.toolName())) {
+                    text.append(" 退出码 ").append(receipt.exit() == null ? "未知" : receipt.exit())
+                            .append(" 输出缺口 ").append(receipt.gap())
+                            .append("\n查询输出：Lookup kind=output ref=").append(receipt.invocation());
+                }
             }
-            text.append("\n查询原文：df-workbench history ").append(entry.seq());
+            text.append("\n查询原文：Lookup kind=history ref=").append(entry.seq());
         }
         return Message.text("user", text.toString());
     }

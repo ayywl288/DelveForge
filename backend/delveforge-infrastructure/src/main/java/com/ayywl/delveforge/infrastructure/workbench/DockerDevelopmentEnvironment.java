@@ -2,7 +2,9 @@ package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.Workbench;
+import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
@@ -16,34 +18,39 @@ import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Consumer;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
+/** 宿主核对登记的容器、网桥及挂载，执行项目工具并向对应网关发布受信路由。 */
 public final class DockerDevelopmentEnvironment implements ExecutionEnvironment, AutoCloseable {
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record Settings(
             String owner,
             String endpoint,
             String container,
             String parent,
             int previewPort,
-            int controlPort, String installation, String project, String containerId, String image,
-            String startedAt, String stateVolume, Map<String, String> images, String previousOwner, String cacheContainer) {}
+            String installation, String project, String containerId, String image,
+            String stateVolume, Map<String, String> images, int previewRuntime, String previewGeneration,
+            String gatewayId) {}
 
     private final ObjectMapper json;
     private final ProjectRuntime runtime;
     private final Map<String, Object> projectLocks = new ConcurrentHashMap<>();
-    private volatile Consumer<String> onReady = project -> {};
+    private final Workbench store;
     private final int timeout;
     private DockerClient docker;
     private String endpoint;
@@ -53,48 +60,49 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     }
 
     public DockerDevelopmentEnvironment(Path root, ObjectMapper json, int timeout, int cpu, int memory, int pids) {
+        this(root, json, timeout, cpu, memory, pids, null);
+    }
+
+    public DockerDevelopmentEnvironment(Path root, ObjectMapper json, int timeout, int cpu, int memory, int pids,
+            Workbench store) {
         this.json = json;
         this.timeout = timeout;
+        this.store = store;
         runtime = new ProjectRuntime(root, json, cpu, memory, pids);
-    }
-
-    void onReady(Consumer<String> listener) {
-        onReady = listener;
-    }
-
-    Path certificateDirectory(Settings settings) {
-        return runtime.directory(settings.project()).resolve("tls-" + settings.owner()).resolve("client");
     }
 
     Settings registered(String project) {
         return runtime.registered(project);
     }
 
+    @Override
+    public void checkMaintenanceRegistration(String project) {
+        registered(project);
+    }
+
     private Settings ensure(String project) {
-        synchronized (projectLocks.computeIfAbsent(project, ignored -> new Object())) {
+        synchronized (projectLock(project)) {
             Settings settings = registered(project);
-            if (settings == null || !downloadCacheReady(settings)
-                    || client().listContainersCmd()
-                    .withLabelFilter(Map.of("dev.delveforge.workbench", settings.owner())).exec().size() != 4) {
-                runtime.provision(project, "Ensure");
+            if (settings == null || client().listContainersCmd()
+                    .withLabelFilter(Map.of("dev.delveforge.workbench", settings.owner())).exec().size() != 3) {
+                provision(project, "Ensure", settings);
                 settings = registered(project);
+                restoreRoutes(settings);
             }
-            onReady.accept(project);
             return settings;
         }
     }
 
-    private boolean downloadCacheReady(Settings settings) {
-        if (settings.cacheContainer() == null) {
-            return !runtime.catalog().path("images").hasNonNull("cache");
-        }
+    private void provision(String project, String action, Settings previous) {
         try {
-            var cache = client().inspectContainerCmd(settings.cacheContainer()).exec();
-            return Boolean.TRUE.equals(cache.getState().getRunning())
-                    && settings.installation().equals(cache.getConfig().getLabels().get("dev.delveforge.cache"))
-                    && cache.getNetworkSettings().getNetworks().containsKey(settings.owner() + "-inside");
-        } catch (NotFoundException missing) {
-            return false;
+            runtime.provision(project, action);
+        } catch (IllegalStateException unavailable) {
+            if (previous != null && ("Ensure".equals(action) || "Restart".equals(action))) {
+                throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY,
+                        "原预览地址未确认恢复，请核对环境日志和回环端口 " + previous.previewPort()
+                                + "。释放被占用的端口后重试，或显式重建并重新登记");
+            }
+            throw unavailable;
         }
     }
 
@@ -109,12 +117,22 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                 return false;
             }
         }
-        try (var channel = java.nio.channels.FileChannel.open(directory.resolve("provision.lock"),
-                java.nio.file.StandardOpenOption.WRITE); var lock = channel.tryLock()) {
-            if (lock == null || registered(project) == null) {
+        try (var channel = FileChannel.open(directory.resolve("provision.lock"), StandardOpenOption.WRITE);
+                var lock = channel.tryLock()) {
+            if (lock == null || !Files.notExists(directory.resolve("provisioning.json"))
+                    || !Files.notExists(directory.resolve("handover.json"))) {
                 return false;
             }
-            development(registered(project));
+            Settings settings = registered(project);
+            if (settings == null) {
+                return false;
+            }
+            // 候选未提交且维护已结束。原端口仍可能被占用，解开维护锁以便重试，Run 继续持有前台。
+            if (store != null && store.blockedPreviewTarget(project).filter(target(settings)::equals).isPresent()) {
+                return true;
+            }
+            development(settings);
+            restoreRoutes(settings);
             return true;
         } catch (RuntimeException | IOException unavailable) {
             return false;
@@ -123,10 +141,10 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
 
     @Override
     public void maintain(String project, String action) {
-        synchronized (projectLocks.computeIfAbsent(project, ignored -> new Object())) {
-            runtime.provision(project, action);
+        synchronized (projectLock(project)) {
+            provision(project, action, registered(project));
             development(registered(project));
-            onReady.accept(project);
+            restoreRoutes(registered(project));
         }
     }
 
@@ -211,7 +229,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
         return dev;
     }
 
-    private static String mountPath(String value) {
+    static String mountPath(String value) {
         String p = value.replace('\\', '/');
         for (String prefix : List.of("/run/desktop/mnt/host/", "/host_mnt/")) {
             if (p.startsWith(prefix) && p.length() > prefix.length() + 1) {
@@ -222,7 +240,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     }
 
     @Override
-    public Prepared prepare(Workbench.Run run, Workbench.Call call, String capability) {
+    public Prepared prepare(Workbench.Run run, Workbench.Call call) {
         Settings s = ensure(run.projectId());
         var dev = development(s);
         String home = "/state/projects/" + run.projectId() + "/home";
@@ -236,7 +254,6 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                         .withEnv(
                                 List.of(
                                         "HOME=" + home,
-                                        "DF_INVOCATION=" + capability,
                                         "DF_PROJECT_ID=" + run.projectId(),
                                         "MAVEN_USER_HOME=" + home + "/.m2"))
                         .withCmd(commandArguments(call))
@@ -272,52 +289,143 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
         attach(client(), prepared.execId(), timeout, capture);
     }
 
-    /** 检查已登记容器中的监听者；只有唯一的原进程可自动恢复预览。 */
-    public String previewListener(String project, int port) {
-        return previewIdentity(registered(project), port).inode();
+    private Object projectLock(String project) {
+        return projectLocks.computeIfAbsent(project, ignored -> new Object());
     }
 
-    record PreviewIdentity(String inode, String owner) {}
-
-    PreviewIdentity previewIdentity(Settings settings, int port) {
-        if (port < 1 || port > 65535 || !settings.equals(registered(settings.project()))) {
-            return new PreviewIdentity("", "");
+    private PreviewTarget target(Settings settings) {
+        if (settings == null) {
+            throw new IllegalStateException("项目尚未登记开发环境");
         }
-        var dev = development(settings);
-        var c = client();
-        String exec =
-                c.execCreateCmd(dev.getId())
-                        .withTty(false)
-                        .withAttachStdout(true)
-                        .withCmd(
-                                "python3",
-                                "/opt/delveforge/listener.py",
-                                settings.project(),
-                                String.valueOf(port),
-                                "--identity")
-                        .exec()
-                        .getId();
-        var out = new ByteArrayOutputStream();
-        attach(
-                c,
-                exec,
-                4,
-                (channel, bytes) -> {
-                    if (out.size() + bytes.length < 128) {
-                        out.writeBytes(bytes);
+        return new PreviewTarget(settings.previewGeneration(), settings.previewPort());
+    }
+
+    @Override
+    public Optional<PreviewTarget> registeredPreviewTarget(String project) {
+        try {
+            return Optional.of(target(registered(project)));
+        } catch (RuntimeException unavailable) {
+            // 展示历史不依赖可用的运行时；损坏或旧版登记都不能证明原链接仍是当前入口。
+            return Optional.empty();
+        }
+    }
+
+    private DockerPreviewGateway gateway(Settings settings) {
+        var network = development(settings).getNetworkSettings().getNetworks().get(settings.owner() + "-inside");
+        if (network.getIpamConfig() == null || network.getIpAddress() == null
+                || !network.getIpAddress().equals(network.getIpamConfig().getIpv4Address())) {
+            throw new IllegalStateException("开发容器未使用已预留的项目内网地址");
+        }
+        return new DockerPreviewGateway(client(), settings, runtime.directory(settings.project()), json,
+                network.getIpAddress());
+    }
+
+    @Override
+    public PreviewTarget previewTarget(String project) {
+        synchronized (projectLock(project)) {
+            Settings settings = ensure(project);
+            PreviewTarget current = target(settings);
+            gateway(settings).verify();
+            return current;
+        }
+    }
+
+    private Settings currentPreview(String project, PreviewTarget expected) {
+        Settings settings = registered(project);
+        if (!target(settings).equals(expected)) {
+            throw new IllegalStateException("预览环境已切换，请在当前环境重新登记");
+        }
+        return settings;
+    }
+
+    @Override
+    public void probePreview(String project, PreviewTarget expected, int port) {
+        synchronized (projectLock(project)) {
+            gateway(currentPreview(project, expected)).probe(port);
+        }
+    }
+
+    @Override
+    public void applyPreview(String project, PreviewTarget expected, Map<String, Integer> routes) {
+        synchronized (projectLock(project)) {
+            gateway(currentPreview(project, expected)).publish(routes);
+        }
+    }
+
+    @Override
+    public boolean previewRetired(String project, PreviewTarget prior) {
+        synchronized (projectLock(project)) {
+            Path directory = runtime.directory(project);
+            // 在与维护脚本相同的锁中核实退役已经提交。端口连不上不能证明原网关已退出。
+            try (var channel = FileChannel.open(directory.resolve("provision.lock"), StandardOpenOption.WRITE);
+                    var lock = channel.tryLock()) {
+                if (lock == null || !Files.notExists(directory.resolve("handover.json"))
+                        || !Files.notExists(directory.resolve("provisioning.json"))) {
+                    return false;
+                }
+                Settings active = registered(project);
+                if (active == null || prior.generation().equals(active.previewGeneration())) {
+                    return false;
+                }
+                Settings old = runtime.retired(project, prior);
+                if (old == null || old.owner().equals(active.owner())) {
+                    return false;
+                }
+                Path snapshot = directory.resolve("preview-" + old.owner()).resolve("routes.json");
+                var routes = json.readTree(snapshot.toFile());
+                return routes != null && routes.isObject() && routes.isEmpty()
+                        && gatewayOffline(old.gatewayId()) && gatewayOffline(old.owner() + "-gateway");
+            } catch (RuntimeException | IOException unavailable) {
+                return false;
+            }
+        }
+    }
+
+    private boolean gatewayOffline(String idOrName) {
+        try {
+            return Boolean.FALSE.equals(client().inspectContainerCmd(idOrName).exec().getState().getRunning());
+        } catch (NotFoundException missing) {
+            return true;
+        }
+    }
+
+    private void restoreRoutes(Settings settings) {
+        if (store != null && settings != null) {
+            gateway(settings).publish(store.previewRoutes(settings.project(), settings.previewGeneration()));
+        }
+    }
+
+    /** 只对已经运行的项目重新投影 SQLite 中的当前代次，不启动已停止的容器。 */
+    public void restoreRunningPreviews() {
+        for (var project : store.projects()) {
+            String id = (String) project.get("id");
+            synchronized (projectLock(id)) {
+                try {
+                    Settings settings = registered(id);
+                    if (settings == null || !store.maintenance(id).isEmpty()
+                            || !Boolean.TRUE.equals(client().inspectContainerCmd(settings.containerId())
+                                    .exec().getState().getRunning())) {
+                        continue;
                     }
-                });
-        String[] identity = out.toString(StandardCharsets.US_ASCII).strip().split(" ");
-        if (!identity[0].matches("[1-9][0-9]*")) {
-            return new PreviewIdentity("", "");
+                    development(settings);
+                    try {
+                        if (Boolean.TRUE.equals(client().inspectContainerCmd(settings.gatewayId())
+                                .exec().getState().getRunning())) {
+                            restoreRoutes(settings);
+                        }
+                    } catch (NotFoundException missingGateway) {
+                        // 开发容器仍属当前代次。沿普通 Ensure 路径重新申领原端口并发布 SQLite 快照。
+                        ensure(id);
+                    }
+                } catch (RuntimeException unavailable) {
+                    System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                            "项目 {0} 的预览尚未恢复，请核对环境登记与网关状态", id);
+                }
+            }
         }
-        // 旧镜像或共享监听仍可登记，但无法证明替换监听与原进程相同。
-        String owner = identity.length == 2 && identity[1].matches("[1-9][0-9]*:[0-9]+")
-                ? dev.getId() + "/" + dev.getState().getStartedAt() + "/" + identity[1] : "";
-        return new PreviewIdentity(identity[0], owner);
     }
 
-    private static void attach(
+    static void attach(
             DockerClient docker, String exec, int seconds, BiConsumer<String, byte[]> receiver) {
         var failed = new AtomicReference<RuntimeException>();
         try (var callback =

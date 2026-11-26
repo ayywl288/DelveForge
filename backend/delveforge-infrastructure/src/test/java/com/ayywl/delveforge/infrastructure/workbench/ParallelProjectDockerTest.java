@@ -49,8 +49,10 @@ class ParallelProjectDockerTest {
             if ("tool".equals(last.role()) || !"执行项目夹具".equals(last.text())) {
                 return WorkbenchIntegrationTest.finalText("本任务已完成");
             }
-            return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("bash", "Bash",
-                    "{\"command\":\"bash acceptance.sh\"}")), 1L, null, "fixture");
+            return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("start", "Bash",
+                    "{\"command\":\"bash start.sh\"}"), new AgentProtocol.ToolCall("preview", "Preview", "{\"port\":8086}"),
+                    new AgentProtocol.ToolCall("history", "Lookup", "{\"kind\":\"history\"}"),
+                    new AgentProtocol.ToolCall("bash", "Bash", "{\"command\":\"bash acceptance.sh\"}")), 1L, null, "fixture");
         };
     }
 
@@ -98,10 +100,7 @@ class ParallelProjectDockerTest {
     private static final String BASH = """
             set -euo pipefail
             owner=$(cat owner)
-            setsid -f python3 server.py </dev/null >server.log 2>&1
-            for i in {1..300}; do test -f listener && break; sleep .1; done
-            df-workbench preview 8086 >preview.json
-            df-workbench history >history.json
+            test -z "${DF_INVOCATION:-}"
             touch entered
             for i in {1..1800}; do test -f peer && break; sleep .1; done
             read -r foreign addr invocation <peer
@@ -112,8 +111,6 @@ class ParallelProjectDockerTest {
             test ! -e /state/control.db
             if curl --noproxy '*' -fsS --connect-timeout 2 "http://$addr:8086/" >/dev/null 2>&1; then exit 21; fi
             test "$(curl --proxy http://egress:3128 --noproxy '' -s --max-time 6 -o /dev/null -w '%{http_code}' http://$addr:80/)" = 403
-            if df-workbench output "$invocation" >foreign-output 2>foreign-error; then exit 22; fi
-            grep -q 404 foreign-error
             printf '%s' "$owner" > "$HOME/private-marker"
             printf '#!/bin/sh\\nprintf %s\\n' "$owner" > /usr/local/bin/project-private-tool
             chmod +x /usr/local/bin/project-private-tool
@@ -130,6 +127,11 @@ class ParallelProjectDockerTest {
 
     private static void fixture(Project p, String name) throws Exception {
         Files.writeString(p.copy.resolve("server.py"), SERVER);
+        Files.writeString(p.copy.resolve("start.sh"), """
+                setsid -f python3 server.py </dev/null >server.log 2>&1
+                for i in {1..300}; do test -f listener && exit 0; sleep .1; done
+                exit 1
+                """);
         Files.writeString(p.copy.resolve("acceptance.sh"), BASH);
         mavenFiles(p.copy, name);
     }
@@ -155,8 +157,11 @@ class ParallelProjectDockerTest {
         Files.move(me.copy.resolve("peer.tmp"),me.copy.resolve("peer"),java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
-    private static URI preview(Project p) throws Exception {
-        return URI.create(JSON.readTree(p.copy.resolve("preview.json").toFile()).get("url").asText());
+    private static URI preview(Workbench store, Project project) throws Exception {
+        var row = store.timeline(project.conversation()).stream()
+                .filter(entry -> "tool".equals(entry.get("role")) && "Preview".equals(entry.get("tool_name")))
+                .findFirst().orElseThrow();
+        return URI.create(JSON.readTree(row.get("text").toString()).path("value").path("url").asText());
     }
 
     @Test
@@ -170,10 +175,8 @@ class ParallelProjectDockerTest {
         fixture(a,"Alpha");
         fixture(b,"Bravo");
         assertFalse(Files.exists(root.resolve("environments").resolve(a.id)));
-        try (var env=new DockerDevelopmentEnvironment(root,JSON,540);
-                var relay=new GatewayConnection(root,env,store,JSON);
+        try (var env=new DockerDevelopmentEnvironment(root, JSON, 540, 2, 3072, 768, store);
                 var agent=WorkbenchDockerTest.agent(store,env,model())) {
-            relay.start();
             var ra=agent.receive(a.conversation,"original","执行项目夹具");
             var rb=agent.receive(b.conversation,"original","执行项目夹具");
             var qc=agent.receive(c.conversation,"queue","独立的排队任务");
@@ -193,8 +196,8 @@ class ParallelProjectDockerTest {
                     a.id,ca.container(),b.id,cb.container());
             peer(a,b,cb.id());
             peer(b,a,ca.id());
-            var ua=preview(a);
-            var ub=preview(b);
+            var ua=preview(store, a);
+            var ub=preview(store, b);
             assertNotEquals(ua,ub);
             assertEquals("Alpha",response(ua,false));
             assertEquals("Bravo",response(ub,false));
@@ -209,7 +212,7 @@ class ParallelProjectDockerTest {
             waitFor(() -> store.run(qc.runId()).state()==RunState.COMPLETED
                     && store.run(qa.runId()).state()==RunState.COMPLETED,30);
             assertEquals(RunState.RUNNING,store.run(rb.runId()).state());
-            assertEquals(1,store.timeline(a.conversation).stream().filter(row -> "tool".equals(row.get("role"))).count());
+            assertEquals(4,store.timeline(a.conversation).stream().filter(row -> "tool".equals(row.get("role"))).count());
             assertFalse(Files.exists(root.resolve("environments").resolve(c.id)));
             agent.maintain(a.id,"Restart");
             assertEquals("Bravo",response(ub,false));

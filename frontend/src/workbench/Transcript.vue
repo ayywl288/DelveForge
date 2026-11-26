@@ -15,12 +15,12 @@ const waiting = computed(() => awaitingReply(props.entries, props.runs[0]))
 <template>
     <ol class="transcript" aria-label="对话消息">
         <template v-for="section in sections" :key="section.key">
-            <TranscriptMessage v-if="section.kind === 'message'" :message="section.message" />
+            <TranscriptMessage v-if="section.kind === 'message'" :message="section.message" :preview-links="section.previewLinks" />
             <ActivityDisclosure v-else class="work-history" icon="activity" :tools="section.tools" :project-id="projectId"
                 :title="'工作过程 · ' + section.tools.length + ' 次工具调用'" :collapsible="section.batches > 1"
                 :run-state="states.get(section.runId ?? '')" :initially-open="states.get(section.runId ?? '') === 'RUNNING'">
                 <template v-for="step in section.steps" :key="step.key">
-                    <TranscriptMessage v-if="step.kind === 'message'" :message="step.message" />
+                    <TranscriptMessage v-if="step.kind === 'message'" :message="step.message" :preview-links="step.previewLinks" />
                     <ActivityDisclosure v-else class="tool-batch" :icon="step.tools[0]?.name === 'Bash' ? 'terminal' : 'layers'"
                         :title="batchTitle(step.tools)" :tools="step.tools" :project-id="projectId"
                         :run-state="states.get(section.runId ?? '')" :collapsible="step.tools.length > 1">

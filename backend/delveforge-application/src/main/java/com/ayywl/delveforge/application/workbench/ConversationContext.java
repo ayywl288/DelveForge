@@ -44,7 +44,23 @@ public final class ConversationContext {
                     new AgentProtocol.ToolSpec(
                             "Bash",
                             "在当前项目根目录启动新的 /bin/bash，可构建、测试、搜索、安装软件、启动服务。",
-                            schema("\"command\":{\"type\":\"string\"}", "\"command\"")));
+                            schema("\"command\":{\"type\":\"string\"}", "\"command\"")),
+                    new AgentProtocol.ToolSpec(
+                            "Lookup",
+                            "查询本对话的公开历史或工具输出。history 省略 ref 时按记录编号浏览索引，指定 ref 时按字节读取该记录；output 的 ref 是 invocation。",
+                            schema("""
+                                    "kind":{"type":"string","enum":["history","output"]},
+                                    "ref":{"type":"string","maxLength":200},
+                                    "offset":{"type":"integer","minimum":0,"maximum":1073741824},
+                                    "limit":{"type":"integer","minimum":1,"maximum":8192}
+                                    """, "\"kind\"")),
+                    new AgentProtocol.ToolSpec(
+                            "Preview",
+                            "提供 port 登记本项目的 HTTP 服务并取得独立 URL；或提供 revoke（原回执的 routeId）撤销路由。只能选一项。",
+                            schema("""
+                                    "port":{"type":"integer","minimum":1,"maximum":65535},
+                                    "revoke":{"type":"string","maxLength":36}
+                                    """, "")));
     private final Workbench store;
     private final AgentModelPort model;
     private final AgentTokenCounter counter;
@@ -89,9 +105,10 @@ public final class ConversationContext {
         项目工作副本根目录为 /projects/%s，Linux 工具共享同一文件系统，每次 Bash 都是新 shell。
         这份副本就是用户看到的结果。可直接解释或只读调查；结尾用自然语言陈述结果和真实验证。
         根据当前任务自行选择工具。继续任务前检查相关文件和服务的当前状态，以已记录的退出码及输出缺口为依据，避免重复副作用。
-        需要本机 HTTP 预览时先启动实际服务，再在 Bash 运行 df-workbench preview PORT 并向用户给出返回的 URL。
-        需要保持服务时用 setsid -f 并重定向 stdin/stdout/stderr。用 df-workbench history N 读取 [#N] 对应的本对话原始记录，
-        用 df-workbench history --offset SEQ 浏览索引，用 df-workbench output INVOCATION --offset BYTE 查询输出。输出缺口表示未捕获。
+        需要 HTTP 预览时，将服务监听在 0.0.0.0，调用 Preview(port=实际端口)，把回执中的 URL 返回给用户。
+        预览绑定本代环境的服务端口。要换新地址，先用 Preview(revoke=原 routeId) 撤销旧路由，再登记端口。
+        需要保持服务时用 setsid -f 并重定向 stdin/stdout/stderr。用 Lookup 查询本对话资料：history 的 ref 为 [#N] 中的数字字符串，
+        省略 ref 时按 next 翻页，读至首页的 through 即停。output 的 ref 为 invocation。字节页用 next 续读，gap 表示有输出未捕获。
         不向外发布项目。模型选择行动，平台负责授权、预算与执行事实。
         """
                 .formatted(identity.adapter(), identity.endpoint(), identity.requestedModel(),

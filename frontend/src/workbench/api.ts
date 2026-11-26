@@ -15,7 +15,7 @@ export interface Provider { id: string; name: string; presets: string[]; preset:
 export interface ModelCatalog { providers: Provider[]; models: CatalogModel[] }
 export const effortLabel: Record<string, string> = { default: '默认', off: '无额外推理', on: '开启', minimal: '最低',
     low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' }
-export interface Feed { model?: ModelChoice; modelInfo?: Pick<RuntimeSettings, 'model' | 'contextWindowTokens' | 'responseTokens'>; messages: Message[]; runs: Run[]; activeTools?: ActiveTool[]; foregrounds?: Foreground[] }
+export interface Feed { model?: ModelChoice; modelInfo?: Pick<RuntimeSettings, 'model' | 'contextWindowTokens' | 'responseTokens'>; messages: Message[]; runs: Run[]; activePreviewRouteIds?: string[] | null; activeTools?: ActiveTool[]; foregrounds?: Foreground[] }
 export interface Ack { sequence: number; runId: string | null; newlyStarted: boolean }
 export interface RuntimeSettings {
     model: { adapter: string; endpoint: string; requestedModel: string; thinking: string }
@@ -26,7 +26,25 @@ export interface RuntimeSettings {
     commandSeconds: number
 }
 export interface OutputPage { chunks: { channel: string; base64: string }[]; bytes: number; next: number; gap: boolean }
-export interface Receipt { invocation?: string; stdout?: string; stderr?: string; exit?: number | null; capturedBytes?: number; displayTruncated?: boolean; outputGap?: boolean; detail?: string; notStarted?: boolean }
+interface ProcessReceipt {
+    invocation?: string
+    operationStatus?: never
+    stdout?: string
+    stderr?: string
+    exit?: number | null
+    capturedBytes?: number
+    displayTruncated?: boolean
+    outputGap?: boolean
+    detail?: string
+    notStarted?: boolean
+}
+interface HostReceipt {
+    invocation: string
+    operationStatus: 'SUCCEEDED' | 'FAILED'
+    value?: Record<string, unknown>
+    detail?: string
+}
+export type Receipt = ProcessReceipt | HostReceipt
 
 export async function request<T>(path: string, body?: unknown): Promise<T> {
     const response = await fetch('/api/workbench' + path, body === undefined ? { method: 'GET' } : {

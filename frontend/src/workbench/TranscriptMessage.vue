@@ -2,9 +2,9 @@
 import BrandSymbol from '../components/BrandSymbol.vue'
 import Icon from '../components/NavigationIcon.vue'
 import AssistantMarkdown from './AssistantMarkdown.vue'
-import { previews, type Message } from './api'
+import type { Message } from './api'
 
-defineProps<{ message: Message }>()
+defineProps<{ message: Message; previewLinks?: string[] }>()
 function clock(value: string) {
     const date = new Date(value)
     return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -20,7 +20,7 @@ function clock(value: string) {
         </div>
         <template v-if="message.role === 'assistant'">
             <AssistantMarkdown :text="message.text ?? ''" />
-            <a v-for="url in previews(message.text)" :key="url" class="preview-link" :href="url"
+            <a v-for="url in previewLinks" :key="url" class="preview-link" :href="url"
                 target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
         </template>
         <p v-else>{{ message.text }}</p>

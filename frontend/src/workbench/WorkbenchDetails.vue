@@ -37,7 +37,7 @@ async function copy() {
             <a v-for="(url, index) in previews" :key="url" class="preview-entry" :href="url" target="_blank" rel="noopener noreferrer">
                 <Icon name="external" /><span>{{ index === 0 ? '打开本机预览' : '打开较早的预览' }}<code>{{ url.slice('http://'.length) }}</code></span>
             </a>
-            <p v-if="previews.length > 1" class="helper">最近出现的地址排在最前。旧服务停止后，对应的链接会失效。</p>
+            <p v-if="previews.length > 1" class="helper">最近出现的地址排在最前。服务在同一端口重新启动后，可继续使用原地址。</p>
             <p v-if="!previews.length" class="helper">对话中出现的本机预览链接会显示在这里。</p>
         </section>
     </template>

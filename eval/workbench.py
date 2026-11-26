@@ -329,6 +329,10 @@ def public_messages(m, feed):
 def tool_outcome(receipt):
     if receipt.get("notStarted") is True:
         return "NOT_STARTED"
+    if receipt.get("operationStatus") == "SUCCEEDED":
+        return "SUCCESS"
+    if receipt.get("operationStatus") == "FAILED":
+        return "OPERATION_FAILED"
     if receipt.get("timedOut") is True:
         return "TIMEOUT"
     if type(receipt.get("exit")) is int:
@@ -340,7 +344,7 @@ def trace(folder, m, feed):
     messages = [row for row in feed["messages"] if row["run_id"] == m["runId"]]
     save(folder / "trace.json", public_messages(m, feed))
     calls = executed = gaps = stops = 0
-    outcomes = dict.fromkeys(("SUCCESS", "NONZERO_EXIT", "TIMEOUT", "NOT_STARTED", "UNKNOWN"), 0)
+    outcomes = dict.fromkeys(("SUCCESS", "NONZERO_EXIT", "OPERATION_FAILED", "TIMEOUT", "NOT_STARTED", "UNKNOWN"), 0)
     seen = set()
     for row in messages:
         calls += len(json.loads(row["calls"] or "[]"))
@@ -352,6 +356,13 @@ def trace(folder, m, feed):
             continue
         outcome = tool_outcome(receipt)
         outcomes[outcome] += 1
+        if invocation:
+            seen.add(invocation)
+        if outcome == "NOT_STARTED" and row.get("tool_name") in ("Lookup", "Preview"):
+            continue
+        if receipt.get("operationStatus") in ("SUCCEEDED", "FAILED"):
+            executed += 1
+            continue
         stops += receipt.get("stopRequested") is True
         gap = receipt.get("outputGap") is True
         confirmed = outcome in {"SUCCESS", "NONZERO_EXIT", "TIMEOUT"} or (
@@ -360,7 +371,6 @@ def trace(folder, m, feed):
             gaps += gap
             executed += confirmed
             continue
-        seen.add(invocation)
         offset = 0
         streams = {}
         frames = []
@@ -389,5 +399,6 @@ def trace(folder, m, feed):
               "frames": frames, "base64": channels})
         gaps += gap
         executed += confirmed or (outcome == "UNKNOWN" and page["bytes"] > 0)
+    failures = outcomes["NONZERO_EXIT"] + outcomes["TIMEOUT"] + outcomes["OPERATION_FAILED"]
     m.update(toolCalls=calls, toolExecuted=executed, toolOutcomes=outcomes, toolOutputGaps=gaps,
-             toolStopRequests=stops, toolFailures=outcomes["NONZERO_EXIT"] + outcomes["TIMEOUT"])
+             toolStopRequests=stops, toolFailures=failures)

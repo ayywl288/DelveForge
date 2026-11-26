@@ -27,6 +27,7 @@ function guest(args, mode, specs, notice) {
 function work() {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(project)) throw Error('项目 ID 无效')
     const catalog = read(join(root, 'runtime-catalog.json'))
+    if (catalog.previewRuntime !== 3) throw Error('请运行工作台安装脚本准备当前版本的镜像')
     endpoint = catalog.endpoint
     if (!/^npipe:\/\/\/\/\.\/pipe\/[A-Za-z0-9_-]+$/.test(endpoint)) throw Error('本机 Docker 引擎登记无效')
     const base = catalog.images.development
@@ -40,6 +41,7 @@ function work() {
         return { initialized: false, latest: latest.version, packages: latest.packages }
     }
     const env = read(file)
+    if (env.previewRuntime !== 3) throw Error('此环境登记不受当前版本支持，可将原工作副本导入为新项目')
     if (env.installation !== owner || env.project !== project || !validDigest.test(env.image)) throw Error('项目环境归属待核对')
     const current = releases.find(release => release.image === env.image)?.version ?? 0
     const status = { initialized:true, current, latest:latest.version, image:env.image, latestImage:latest.image,

@@ -24,7 +24,7 @@ $development = @(Invoke-TestDocker @('image','ls','--filter','reference=df-workb
 if (-not $development) { throw 'Run the Workbench setup once to build its development image.' }
 [IO.Directory]::CreateDirectory($root) | Out-Null
 try {
-    $marker = Invoke-TestDocker @('create','--name',"$owner-ingress",'--label',$label,
+    $marker = Invoke-TestDocker @('create','--name',"$owner-marker",'--label',$label,
             '--network','none',$development)
     foreach ($action in @('Ensure','Restart','Rebuild')) {
         $failure = $null

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
 import Icon, { type NavigationIconName } from '../components/NavigationIcon.vue'
-import { previews } from './api'
 import type { ToolActivity } from './activity'
 import { activitySummary } from './transcriptLayout'
 
@@ -13,7 +12,7 @@ const expanded = computed(() => !props.collapsible || (choice.value ?? !!props.i
 const visited = ref(false)
 watch(expanded, value => { if (value) visited.value = true }, { immediate: true })
 const summary = computed(() => activitySummary(props.tools, props.projectId, props.runState))
-const preview = computed(() => props.tools.flatMap(row => previews(row.result?.stdout ?? '')).at(-1))
+const preview = computed(() => props.tools.flatMap(row => row.previewLinks ?? []).at(-1))
 
 function keepOpen(event: MouseEvent) {
     if (props.collapsible && event.target instanceof Element && event.target.closest('button, summary, a')) {
