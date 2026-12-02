@@ -87,7 +87,7 @@ it('侧栏圆环跟随正在运行的对话和折叠项目，轮询停止后移�
 let cleanup: (() => void) | undefined
 afterEach(() => { cleanup?.(); cleanup = undefined; vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear() })
 
-async function mount(receive: (body: { requestId: string; text: string }) => Promise<Response>,
+async function mount(receive: (body: { requestId: string; text: string; selectedSkillIds: string[]; requestLimit?: number }) => Promise<Response>,
     readFeed: (path: string) => Response | Promise<Response> = () => response({ runs: [], messages: [] })) {
     vi.stubGlobal('fetch', vi.fn(async (address: string, init: RequestInit) => {
         const path = address.replace('/api/workbench', '')
@@ -168,4 +168,77 @@ it('确认丢失后刷新再提交沿用原请求标识，收到成功确认后�
     expect(ids[1]).toBe(ids[0])
     expect(wb.draft.value).toBe('')
     expect(wb.notice.value).toContain('消息已保存')
+})
+
+it.each(['ACK 先到', '投影先到'])('%s 时，原消息重试保留 A，较新同文草稿 B 不受迟到确认影响', async order => {
+    const received: { requestId: string; text: string; selectedSkillIds: string[]; requestLimit?: number }[] = []
+    let settle!: (result: Response) => void
+    let feed: Feed = { runs: [], messages: [] }
+    const wb = await mount(async body => {
+        received.push(body)
+        if (received.length === 1) throw new Error('受理后丢失确认')
+        return new Promise(resolve => { settle = resolve })
+    }, () => response(feed))
+    wb.draft.value = 'T'
+    wb.limit.value = 21
+    wb.selectedSkillIds.value = ['user:a', 'user:a']
+    expect(await wb.send()).toBe(false)
+    const requestId = received[0]!.requestId
+    wb.selectedSkillIds.value = ['user:b']
+    wb.limit.value = 33
+    const retry = wb.retry(requestId)
+    expect(received).toHaveLength(2)
+    expect(received[1]).toEqual({ requestId, text: 'T', selectedSkillIds: ['user:a'], requestLimit: 21 })
+    const projection = { ...message(41, 'r', 'user'), text: 'T', requestId, messageId: 'input:7',
+        selectedSkills: [{ id: 'user:a', name: 'a', scope: 'user' as const }] }
+    const ack = () => settle(response({ requestId, messageId: 'input:7', sequence: 7, runId: 'r', newlyStarted: false }))
+    if (order === '投影先到') {
+        // 此刻同步路径已发布正式记录，旧快照读取仍可能只看到 pending。
+        feed = { ...feed, messages: [{ ...projection, seq: 7, role: 'pending' }] }
+        wb.feed.value = { ...feed, messages: [projection] }
+        expect(wb.deliveries.value).toEqual([])
+        ack()
+        await retry
+    } else {
+        ack()
+        await retry
+        wb.feed.value = { ...feed, messages: [{ ...projection, seq: 7, role: 'pending' }] }
+        wb.feed.value = { ...feed, messages: [projection] }
+    }
+    expect(wb.draft.value).toBe('T')
+    expect(wb.selectedSkillIds.value).toEqual(['user:b'])
+    expect(wb.limit.value).toBe(33)
+    expect(wb.deliveries.value).toEqual([])
+    expect(wb.feed.value.messages.map(m => [m.role, m.messageId, m.selectedSkills?.[0]?.id]))
+        .toEqual([['user', 'input:7', 'user:a']])
+    expect(received).toHaveLength(2)
+})
+
+it('断线重连只关联已有 requestId，确认 A 时保留 B 的待交付记录', async () => {
+    const requests: string[] = []
+    const wb = await mount(async body => { requests.push(body.requestId); throw new Error('未取得确认') })
+    wb.draft.value = 'T'
+    wb.selectedSkillIds.value = ['user:a']
+    await wb.send()
+    wb.selectedSkillIds.value = ['user:b']
+    await wb.send()
+    expect(new Set(requests).size).toBe(2)
+    const [first, second] = requests
+    // 增量同步就地更新已有消息数组。
+    wb.feed.value.messages.push({ ...message(10, 'r', 'user'), requestId: first!, messageId: 'input:1' })
+    expect(wb.deliveries.value.map(item => item.requestId)).toEqual([second])
+    expect(wb.selectedSkillIds.value).toEqual(['user:b'])
+    expect(requests).toHaveLength(2)
+})
+
+it('旧版无编辑版本的待交付记录可以原样重试，保留重名草稿', async () => {
+    sessionStorage.setItem('delveforge.workbench.draft.A1', 'T')
+    sessionStorage.setItem('delveforge.workbench.outgoing.A1', JSON.stringify({ id: 'old', text: 'T', requestLimit: 7 }))
+    const received = vi.fn(async () => response({ requestId: 'old', messageId: null, sequence: 4, runId: 'r', newlyStarted: false }))
+    const wb = await mount(received)
+    expect(received).not.toHaveBeenCalled()
+    await wb.retry('old')
+    expect(received).toHaveBeenCalledWith({ text: 'T', selectedSkillIds: [], requestId: 'old', requestLimit: 7 })
+    expect(wb.draft.value).toBe('T')
+    expect(wb.deliveries.value).toEqual([])
 })

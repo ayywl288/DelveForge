@@ -23,6 +23,11 @@ function clock(value: string) {
             <a v-for="url in previewLinks" :key="url" class="preview-link" :href="url"
                 target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
         </template>
-        <p v-else>{{ message.text }}</p>
+        <template v-else>
+            <p>{{ message.text }}</p>
+            <small v-for="skill in message.selectedSkills" :key="skill.id" class="skill-selection">
+                {{ skill.name }} · {{ skill.scope === 'project' ? '项目' : '用户' }}
+            </small>
+        </template>
     </li>
 </template>

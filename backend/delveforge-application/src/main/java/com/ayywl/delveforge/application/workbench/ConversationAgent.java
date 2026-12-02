@@ -22,6 +22,8 @@ import java.util.concurrent.Executors;
 /** 前台准入、纠正消息、工具配对与恢复走同一控制端存储。模型和外部命令均在事务之外。 */
 public final class ConversationAgent implements AutoCloseable {
     private final Workbench store;
+    private final RemoteTools remote;
+    private final ConcurrentHashMap<String, Thread> remoteCalls = new ConcurrentHashMap<>();
     private final ProjectFiles files;
     private final ExecutionEnvironment environment;
     private record RunModel(AgentModelPort model, ConversationContext context) {}
@@ -41,21 +43,28 @@ public final class ConversationAgent implements AutoCloseable {
             ConversationContext context,
             ObjectMapper json,
             int allowance) {
-        this(store, files, environment, id -> new RunModel(model, context), json, allowance);
+        this(store, files, environment, id -> new RunModel(model, context), json, allowance, RemoteTools.NONE);
     }
 
     public ConversationAgent(Workbench store, ProjectFiles files, ExecutionEnvironment environment,
             WorkbenchModels models, ObjectMapper json, int allowance) {
+        this(store, files, environment, models, json, allowance, RemoteTools.NONE);
+    }
+
+    public ConversationAgent(Workbench store, ProjectFiles files, ExecutionEnvironment environment,
+            WorkbenchModels models, ObjectMapper json, int allowance, RemoteTools remote) {
         this(store, files, environment, id -> {
             var config = store.runModel(id);
             var binding = models.bind(config);
             return new RunModel(binding.model(), new ConversationContext(store, binding.model(),
-                    binding.counter(), config.budget()));
-        }, json, allowance);
+                    binding.counter(), config.budget(), store.capabilities(id)));
+        }, json, allowance, remote);
     }
 
     private ConversationAgent(Workbench store, ProjectFiles files, ExecutionEnvironment environment,
-            java.util.function.Function<String, RunModel> resolveModel, ObjectMapper json, int allowance) {
+            java.util.function.Function<String, RunModel> resolveModel, ObjectMapper json, int allowance,
+            RemoteTools remote) {
+        this.remote = remote;
         this.store = store;
         this.files = files;
         this.environment = environment;
@@ -114,10 +123,13 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public Workbench.Ack receive(String conversation, String request, String text, Integer limit) {
-        var ack =
-                store.receive(
+        return receive(conversation, request, text, limit, List.of());
+    }
+
+    public Workbench.Ack receive(String conversation, String request, String text, Integer limit, List<String> ids) {
+        var ack = store.receive(
                         conversation, required(request, 120), required(text, 64000),
-                        allowance, limit == null ? null : requestLimit(limit));
+                        allowance, limit == null ? null : requestLimit(limit), ids);
         if (ack.newlyStarted()) {
             schedule(ack.runId(), false);
         }
@@ -155,7 +167,12 @@ public final class ConversationAgent implements AutoCloseable {
         workers.execute(
                 () -> {
                     for (var call : store.pending(id)) {
-                        if (call.state().equals("ADMITTED") && !hostTool(call)) {
+                        if (call.state().equals("ADMITTED") && call.executor().equals("MCP")) {
+                            Thread request = remoteCalls.get(call.id());
+                            if (request != null) {
+                                request.interrupt();
+                            }
+                        } else if (call.state().equals("ADMITTED") && !hostTool(call)) {
                             try {
                                 environment.reconcile(call, true);
                             } catch (RuntimeException failure) {
@@ -246,7 +263,7 @@ public final class ConversationAgent implements AutoCloseable {
                             var pending = store.pending(id);
                             // 未确认的容器执行和已准入的 Preview 都要保留现场；只读 Lookup 可以直接配对中断回执。
                             if (pending.stream().anyMatch(c -> c.state().equals("ADMITTED")
-                                    && !c.name().equals("Lookup"))) {
+                                    && (!hostTool(c) || c.name().equals("Preview")))) {
                                 store.state(id, RunState.BLOCKED, "前台执行待核对：" + safe(e));
                             } else {
                                 for (var call : pending) {
@@ -288,6 +305,7 @@ public final class ConversationAgent implements AutoCloseable {
         }
         if (e instanceof com.ayywl.delveforge.application.agent.AgentException a) {
             return switch (a.code()) {
+                case "SKILLS_MOUNT_REQUIRED" -> "原项目环境缺少只读用户 Skills 挂载，请在工作副本面板显式重建环境。";
                 case "MODEL_AUTHORIZATION" -> "提供方未接受当前凭据。请检查密钥及模型权限。";
                 case "MODEL_ACCESS_DENIED" -> "当前账户没有访问模型的权限。请检查提供方账户。";
                 case "MODEL_CAPABILITY_UNSUPPORTED" -> "提供方不支持所选工具或思考设置。可结束任务后更换配置。";
@@ -327,7 +345,7 @@ public final class ConversationAgent implements AutoCloseable {
                 continue;
             }
             var admitted =
-                    ModelRequests.call(store, runtime.model(), id, messages, ConversationContext.TOOLS);
+                    ModelRequests.call(store, runtime.model(), id, messages, runtime.context().tools());
             if (admitted.isEmpty()) {
                 continue;
             }
@@ -358,8 +376,17 @@ public final class ConversationAgent implements AutoCloseable {
             reconcileRun(run.id());
             return false;
         }
+        var capabilities = store.capabilities(run.id());
+        if (capabilities.tools().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
+            skip(call, "本任务未登记此工具，调用未开始");
+            return true;
+        }
         try {
             var a = json.readTree(call.arguments());
+            if (call.executor().equals("MCP")) {
+                remoteTool(run, call, a, capabilities);
+                return true;
+            }
             if (a != null && a.isObject() && call.name().equals("Lookup")) {
                 lookup(call, a);
                 return true;
@@ -402,6 +429,51 @@ public final class ConversationAgent implements AutoCloseable {
         return finish(active, gap, timeout);
     }
 
+    private void remoteTool(Workbench.Run run, Workbench.Call call, JsonNode arguments, RunCapabilities capabilities) {
+        var tool = capabilities.remoteTools().stream()
+                .filter(route -> route.definition().name().equals(call.name())).findFirst();
+        if (tool.isEmpty() || !remote.valid(tool.get(), arguments)) {
+            skip(call, "此远端工具或参数未获准，调用未开始");
+            return;
+        }
+        if (!store.admitHost(call)) {
+            skip(call, "新输入或停止请求先到，此调用未开始");
+            return;
+        }
+        // 只中断请求线程。即使停止和结果同时到达，工作线程也能写入真实的配对回执。
+        var completed = new java.util.concurrent.CompletableFuture<Map<String, Object>>();
+        Thread request = Thread.ofVirtual().unstarted(() -> {
+            try {
+                if (store.run(run.id()).stop()) {
+                    throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "发送前任务已停止");
+                }
+                completed.complete(remote.execute(tool.get(), arguments));
+            } catch (Throwable failure) {
+                completed.completeExceptionally(failure);
+            }
+        });
+        remoteCalls.put(call.id(), request);
+        try {
+            request.start();
+            Map<String, Object> value = completed.join();
+            byte[] payload = serialize(value).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] captured = null;
+            if (payload.length > 24_000) {
+                captured = payload;
+                String text = String.valueOf(value.getOrDefault("text", ""));
+                int end = text.offsetByCodePoints(0, Math.min(2400, text.codePointCount(0, text.length())));
+                value = Map.of("text", text.substring(0, end), "displayTruncated", true, "bytes", payload.length,
+                        "lookup", Map.of("kind", "output", "ref", call.id()));
+            }
+            store.hostResult(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED", "value", value)), captured);
+        } catch (java.util.concurrent.CompletionException failure) {
+            hostFailure(call, failure.getCause() instanceof WorkbenchRejection safe
+                    ? safe.getMessage() : "远端请求中断，结果未知");
+        } finally {
+            remoteCalls.remove(call.id(), request);
+        }
+    }
+
     private void lookup(Workbench.Call call, JsonNode arguments) {
         String kind = arguments.path("kind").asText("");
         String ref = arguments.path("ref").asText("");
@@ -442,7 +514,7 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     private static boolean hostTool(Workbench.Call call) {
-        return call.name().equals("Lookup") || call.name().equals("Preview");
+        return !call.executor().equals("CONTAINER");
     }
 
     private boolean preview(Workbench.Call call, JsonNode arguments) {
@@ -602,7 +674,9 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     private void interrupted(Workbench.Call call) {
-        if (call.state().equals("ADMITTED") && call.name().equals("Lookup")) {
+        if (call.state().equals("ADMITTED") && call.executor().equals("MCP")) {
+            hostFailure(call, "已准入的远端调用中断，结果未知，未重新执行");
+        } else if (call.state().equals("ADMITTED") && call.name().equals("Lookup")) {
             // 宿主退出后读取不可能仍在运行；未保存的页面不重新查询，也不推断查询结果。
             hostFailure(call, "宿主查询中断，结果未保存");
         } else {
@@ -631,6 +705,7 @@ public final class ConversationAgent implements AutoCloseable {
     @Override
     public void close() {
         workers.shutdownNow();
+        remoteCalls.values().forEach(Thread::interrupt);
         // Run 进入终态后线程还会核对队列；等它退出再交还数据库。
         workers.close();
     }

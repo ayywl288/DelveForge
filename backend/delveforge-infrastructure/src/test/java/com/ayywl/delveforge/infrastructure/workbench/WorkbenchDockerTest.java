@@ -88,6 +88,36 @@ class WorkbenchDockerTest {
                 end.exit());
     }
 
+
+    @Test
+    void completeUserSkillIsReadableAndScriptsWriteOnlyToTheProject() throws Exception {
+        String project = id();
+        Path copy = Path.of(new ProjectWorkcopies(root().resolve("projects")).prepare(project, null));
+        String name = "fixture-" + project;
+        Path user = Files.createDirectories(root().resolve("user/skills").resolve(name));
+        Path projectSkill = Files.createDirectories(copy.resolve(".agents/skills/" + name));
+        Files.writeString(projectSkill.resolve("SKILL.md"), "project skill");
+        Files.writeString(user.resolve("SKILL.md"), "user skill");
+        Files.writeString(user.resolve("example.txt"), "expected input");
+        Files.writeString(user.resolve("run.sh"), "set -eu\ncat \"$(dirname \"$0\")/example.txt\" > \"$1\"\n");
+        String path = WorkbenchSkills.USER_MOUNT + "/" + name;
+        var run = new Workbench.Run(id(), id(), project, RunState.RUNNING, 1, false);
+        try (var env = new DockerDevelopmentEnvironment(root(), JSON, 20)) {
+            assertEquals("project skill", JSON.readTree(execute(env, run, "Read", Map.of("path", ".agents/skills/" + name + "/SKILL.md")).out()).path("text").asText());
+            assertEquals("user skill", JSON.readTree(execute(env, run, "Read", Map.of("path", path + "/SKILL.md")).out()).path("text").asText());
+            var script = execute(env, run, "Bash", Map.of("command", "bash " + path + "/run.sh result.txt"));
+            assertEquals(0, script.exit(), script.err());
+            assertEquals("expected input", Files.readString(copy.resolve("result.txt")));
+            assertNotEquals(0, execute(env, run, "Bash", Map.of("command", "touch " + path + "/generated")).exit());
+            assertFalse(Files.exists(user.resolve("generated")));
+        } finally {
+            for (String file : List.of("SKILL.md", "example.txt", "run.sh")) {
+                Files.deleteIfExists(user.resolve(file));
+            }
+            Files.deleteIfExists(user);
+        }
+    }
+
     @Test
     void fourToolsUseWindowsWorkcopyLinuxVersionsAndFreshShells() throws Exception {
         String project = id();

@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.agent.AgentException;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
@@ -11,6 +12,7 @@ import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.InspectContainerResponse;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Frame;
+import com.github.dockerjava.api.model.MountType;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
@@ -48,6 +50,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
             String gatewayId) {}
 
     private final ObjectMapper json;
+    private final Path userSkills;
     private final ProjectRuntime runtime;
     private final Map<String, Object> projectLocks = new ConcurrentHashMap<>();
     private final Workbench store;
@@ -66,6 +69,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     public DockerDevelopmentEnvironment(Path root, ObjectMapper json, int timeout, int cpu, int memory, int pids,
             Workbench store) {
         this.json = json;
+        this.userSkills = root.toAbsolutePath().normalize().resolve("user/skills");
         this.timeout = timeout;
         this.store = store;
         runtime = new ProjectRuntime(root, json, cpu, memory, pids);
@@ -131,7 +135,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
             if (store != null && store.blockedPreviewTarget(project).filter(target(settings)::equals).isPresent()) {
                 return true;
             }
-            development(settings);
+            development(settings, false);
             restoreRoutes(settings);
             return true;
         } catch (RuntimeException | IOException unavailable) {
@@ -143,7 +147,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     public void maintain(String project, String action) {
         synchronized (projectLock(project)) {
             provision(project, action, registered(project));
-            development(registered(project));
+            development(registered(project), action.equals("Rebuild"));
             restoreRoutes(registered(project));
         }
     }
@@ -177,7 +181,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
         return docker;
     }
 
-    private InspectContainerResponse development(Settings s) {
+    private InspectContainerResponse development(Settings s, boolean requireSkillMount) {
         var c = client();
         var dev = c.inspectContainerCmd(s.container()).exec();
         var hc = dev.getHostConfig();
@@ -209,24 +213,39 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                                                         .contains(cap.name()))) {
             throw new IllegalStateException("开发容器未运行或隔离配置与登记不符");
         }
+        validateMounts(dev, s, userSkills, requireSkillMount);
+        return dev;
+    }
+
+    static void validateMounts(InspectContainerResponse dev, Settings s, Path userSkills, boolean requireSkillMount) {
+        var hc = dev.getHostConfig();
         boolean project = false;
         boolean state = false;
+        boolean skills = false;
         for (var m : dev.getMounts()) {
             String dest = m.getDestination().getPath();
             if (dest.equals("/projects/" + s.project())
                     && Boolean.TRUE.equals(m.getRW())
                     && mountPath(m.getSource()).equalsIgnoreCase(mountPath(s.parent()))) {
                 project = true;
+            } else if (dest.equals(WorkbenchSkills.USER_MOUNT) && Boolean.FALSE.equals(m.getRW())
+                    && hc.getMounts() != null && hc.getMounts().stream().anyMatch(config ->
+                            config.getType() == MountType.BIND && dest.equals(config.getTarget()))
+                    && mountPath(m.getSource()).equalsIgnoreCase(mountPath(userSkills.toString()))) {
+                skills = true;
             } else if (dest.equals("/state") && s.stateVolume().equals(m.getName()) && Boolean.TRUE.equals(m.getRW())) {
                 state = true;
             } else {
                 throw new IllegalStateException("开发容器包含未登记的挂载");
             }
         }
+        if (!skills && requireSkillMount) {
+            throw new AgentException("SKILLS_MOUNT_REQUIRED",
+                    "原项目环境缺少只读用户 Skills 挂载，请在工作副本面板显式重建环境");
+        }
         if (!project || !state) {
             throw new IllegalStateException("工作副本或状态卷缺失");
         }
-        return dev;
     }
 
     static String mountPath(String value) {
@@ -242,7 +261,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     @Override
     public Prepared prepare(Workbench.Run run, Workbench.Call call) {
         Settings s = ensure(run.projectId());
-        var dev = development(s);
+        var dev = development(s, true);
         String home = "/state/projects/" + run.projectId() + "/home";
         String exec =
                 client()
@@ -311,7 +330,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     }
 
     private DockerPreviewGateway gateway(Settings settings) {
-        var network = development(settings).getNetworkSettings().getNetworks().get(settings.owner() + "-inside");
+        var network = development(settings, false).getNetworkSettings().getNetworks().get(settings.owner() + "-inside");
         if (network.getIpamConfig() == null || network.getIpAddress() == null
                 || !network.getIpAddress().equals(network.getIpamConfig().getIpv4Address())) {
             throw new IllegalStateException("开发容器未使用已预留的项目内网地址");
@@ -407,7 +426,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                                     .exec().getState().getRunning())) {
                         continue;
                     }
-                    development(settings);
+                    development(settings, false);
                     try {
                         if (Boolean.TRUE.equals(client().inspectContainerCmd(settings.gatewayId())
                                 .exec().getState().getRunning())) {

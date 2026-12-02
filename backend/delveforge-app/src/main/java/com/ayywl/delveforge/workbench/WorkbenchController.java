@@ -31,7 +31,7 @@ public final class WorkbenchController {
 
     public record Title(String title) {}
 
-    public record Message(String requestId, String text, Integer requestLimit) {}
+    public record Message(String requestId, String text, Integer requestLimit, List<String> selectedSkillIds) {}
 
     public record Continue(Integer requestLimit) {}
 
@@ -202,7 +202,7 @@ public final class WorkbenchController {
     @PostMapping("/conversations/{id}/messages")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Workbench.Ack receive(@PathVariable String id, @RequestBody Message input) {
-        return agent.receive(id, input.requestId(), input.text(), input.requestLimit());
+        return agent.receive(id, input.requestId(), input.text(), input.requestLimit(), input.selectedSkillIds());
     }
 
     @PostMapping("/conversations/{id}/continue")
@@ -239,10 +239,15 @@ public final class WorkbenchController {
 
     @ExceptionHandler(WorkbenchRejection.class)
     public ResponseEntity<Map<String, String>> rejected(WorkbenchRejection e) {
+        return rejectionResponse(e);
+    }
+
+    static ResponseEntity<Map<String, String>> rejectionResponse(WorkbenchRejection e) {
         HttpStatus status =
                 switch (e.kind()) {
                     case INVALID -> HttpStatus.BAD_REQUEST;
                     case BUSY -> HttpStatus.CONFLICT;
+                    case RETRYABLE -> HttpStatus.SERVICE_UNAVAILABLE;
                     case MISSING -> HttpStatus.NOT_FOUND;
                     case FORBIDDEN -> HttpStatus.FORBIDDEN;
                 };

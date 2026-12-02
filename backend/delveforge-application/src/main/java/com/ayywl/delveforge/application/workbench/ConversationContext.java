@@ -23,10 +23,10 @@ public final class ConversationContext {
             List.of(
                     new AgentProtocol.ToolSpec(
                             "Read",
-                            "从 1 起按行分页读取 UTF-8 文件；返回完整文件版本、下一行或 EOF。",
+                            "从 1 起分页读取 UTF-8 文件。按 next 续读；有 nextByteOffset 时另传 byteOffset，直至 eof。",
                             schema(
                                     """
-                                    "path":{"type":"string"},"start":{"type":"integer","minimum":1},"count":{"type":"integer","minimum":1,"maximum":500}
+                                    "path":{"type":"string"},"start":{"type":"integer","minimum":1},"count":{"type":"integer","minimum":1,"maximum":500},"byteOffset":{"type":"integer","minimum":0}
                                     """,
                                     "\"path\"")),
                     new AgentProtocol.ToolSpec(
@@ -61,6 +61,8 @@ public final class ConversationContext {
                                     "port":{"type":"integer","minimum":1,"maximum":65535},
                                     "revoke":{"type":"string","maxLength":36}
                                     """, "")));
+    private final RunCapabilities capabilities;
+    private final List<AgentProtocol.ToolSpec> tools;
     private final Workbench store;
     private final AgentModelPort model;
     private final AgentTokenCounter counter;
@@ -81,11 +83,18 @@ public final class ConversationContext {
             AgentModelPort model,
             AgentTokenCounter counter,
             AgentContextBudget budget) {
+        this(store, model, counter, budget, RunCapabilities.LEGACY);
+    }
+
+    public ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
+            AgentContextBudget budget, RunCapabilities capabilities) {
+        this.capabilities = capabilities;
+        this.tools = capabilities.tools();
         this.store = store;
         this.model = model;
         this.counter = counter;
         this.budget = budget;
-        this.retention = new ConversationRetention(store, model, counter, budget);
+        this.retention = new ConversationRetention(store, model, counter, budget, tools);
     }
 
     private static String schema(String properties, String required) {
@@ -94,6 +103,10 @@ public final class ConversationContext {
                 + "},\"required\":["
                 + required
                 + "]}";
+    }
+
+    public List<AgentProtocol.ToolSpec> tools() {
+        return tools;
     }
 
     private String instructions(Workbench.Run run) {
@@ -112,11 +125,16 @@ public final class ConversationContext {
         不向外发布项目。模型选择行动，平台负责授权、预算与执行事实。
         """
                 .formatted(identity.adapter(), identity.endpoint(), identity.requestedModel(),
-                        identity.thinking(), run.projectId());
+                        identity.thinking(), run.projectId()) + capabilities.instructions() + capabilities.catalogText();
     }
 
-    private Message system(Run run, String summary, long through, Originals originals) {
+    private Message system(Run run, String summary, long through, Originals originals, List<String> refs) {
         var text = new StringBuilder(instructions(run));
+        if (!refs.isEmpty()) {
+            text.append("\n当前任务已选用或读取的 Skills：").append(String.join(", ", refs))
+                    .append("。若本次视图缺少相关完整正文，请在继续依赖它的步骤前按目录路径重新 Read，"
+                            + "根据 next/eof 续读。此前读过一页并不表示已读完。\n");
+        }
         if (through > 0) {
             text.append("\n此前任务检查点（覆盖至 [#").append(through).append("]）\n").append(summary);
         }
@@ -135,7 +153,7 @@ public final class ConversationContext {
             return pause(run, "历史工具调用与回执未完整配对，无法安全重放。请检查本对话的原始记录。");
         }
         Originals originals = retention.originals(run.conversationId(), ctx.through());
-        Message system = system(run, ctx.summary(), ctx.through(), originals);
+        Message system = system(run, ctx.summary(), ctx.through(), originals, ctx.skillRefs());
         var current = retention.view(system, originals.messages(), records);
         long before = retention.count(current);
         if (before < budget.triggerTokens()) {
@@ -144,9 +162,9 @@ public final class ConversationContext {
 
         int unanswered = ConversationRetention.firstUnanswered(records);
         var mandatory = records.subList(unanswered, records.size());
-        if (before > budget.usableInputTokens() && !mandatory.isEmpty()
+        if (before > budget.usableInputTokens()
                 && retention.count(retention.view(
-                        Message.text("system", instructions(run)), List.of(), mandatory)) > budget.usableInputTokens()) {
+                        system(run, "", 0, new Originals(List.of(), 0), ctx.skillRefs()), List.of(), mandatory)) > budget.usableInputTokens()) {
             return pause(run, "最新尚未回应的用户输入连同系统指令和工具超过上下文容量。请另开对话并缩短输入，或选择上下文容量更大的模型。");
         }
 
@@ -213,7 +231,7 @@ public final class ConversationContext {
         }
         var originals = retention.originals(run.conversationId(), through);
         var suffix = records.subList(cut, records.size());
-        long floor = retention.count(retention.view(system(run, "", through, originals),
+        long floor = retention.count(retention.view(system(run, "", through, originals, ctx.skillRefs()),
                 originals.messages(), suffix));
         if (!enough(before, floor)) {
             return Outcome.NO_HEADROOM;
@@ -242,7 +260,7 @@ public final class ConversationContext {
             return Outcome.INVALID;
         }
         String summary = reply.text().strip();
-        long after = retention.count(retention.view(system(run, summary, through, originals),
+        long after = retention.count(retention.view(system(run, summary, through, originals, ctx.skillRefs()),
                 originals.messages(), suffix));
         if (!enough(before, after)) {
             deferred.put(run.id(), new Deferred(ctx.version(), through, before));

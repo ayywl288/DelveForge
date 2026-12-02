@@ -21,6 +21,11 @@ public interface AgentModelPort {
         return List.copyOf(messages);
     }
 
+    default List<AgentProtocol.Message> projectHistory(List<AgentProtocol.Message> prefix, List<Entry> entries,
+            List<AgentProtocol.ToolSpec> tools) {
+        return projectHistory(prefix, entries);
+    }
+
     AgentProtocol.Reply call(List<AgentProtocol.Message> history, List<AgentProtocol.ToolSpec> tools);
 
     /** 在每次实际发送前取得额度，包括首次发送和重试。 */
