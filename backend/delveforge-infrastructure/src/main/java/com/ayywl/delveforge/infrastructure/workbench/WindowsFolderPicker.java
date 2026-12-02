@@ -44,7 +44,7 @@ final class WindowsFolderPicker {
             var builder = new ProcessBuilder(powershell.toString(), "-NoProfile", "-NonInteractive", "-STA",
                     "-WindowStyle", "Hidden", "-EncodedCommand", script)
                     .redirectError(ProcessBuilder.Redirect.DISCARD);
-            builder.environment().remove(GithubIssuesClient.TOKEN_VARIABLE);
+            GithubIssuesClient.removeTokenFrom(builder.environment());
             Process dialog = builder.start();
             try (var input = dialog.getInputStream()) {
                 String path = new String(input.readAllBytes(), StandardCharsets.UTF_8);

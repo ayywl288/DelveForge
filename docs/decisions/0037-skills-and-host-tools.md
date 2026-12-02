@@ -14,6 +14,12 @@ Run 冻结两份指令、可见 Skill 目录和有序工具 schema。每次构�
 
 每条受理输入的衍生资料与用户原文分别保存。压缩只逐字保护用户原文。每个 Run 持久化其显式选择以及成功读取过的目录项引用，引用数量受目录界限约束。正文离开保留视图后，模型会看到重读提示和路径。普通文件读取反映读取时的工作副本状态。
 
+### 宿主读取的待验证边界
+
+`WorkbenchSkills.read` 先按路径检查目录，再打开文件，读完后再次检查。若另一个进程在此期间替换父目录，这些检查无法证明所读字节属于已登记工作副本。OpenJDK 21 的 Windows 默认文件系统提供普通 `DirectoryStream`，无法依赖 `SecureDirectoryStream` 完成相对目录句柄读取。[OpenJDK Windows 目录实现](https://github.com/openjdk/jdk21u/blob/master/src/java.base/windows/classes/sun/nio/fs/WindowsDirectoryStream.java) · [Java 21 SecureDirectoryStream](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/SecureDirectoryStream.html)
+
+此项仍是 Windows 发布门槛。补救范围应限于宿主读取指令和 Skill 的文件边界。可信根和最终文件都用句柄固定，检查已打开文件的类型、重解析属性和规范化最终位置，只从通过检查的同一句柄读取。目录枚举也应绑定到已核验的目录。无法确认归属时拒绝操作。在 Windows 上须验证普通文件、目录改名和查询失败三种情况，确认允许正常读取且失败时没有内容进入模型或公开目录。[Windows 文件句柄](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) · [按句柄查询最终路径](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
+
 ## GitHub Issues
 
 宿主使用与 Spring AI 2.1.0-RC2 兼容的 MCP Java SDK 2.2.0-M2 和 JDK Streamable HTTP。受支持的服务器固定为 GitHub Issues 只读入口。宿主在发现和执行时分别限制 `issue_read` 的动作与参数，并仅向模型公布适配后的 schema。Bearer 由宿主构造请求时取得，连接状态只含布尔字段。模型使用原有循环，已准入的远端请求与容器进程独立核对。宿主在同一事务中保存成功回执和分页输出。重启发现已准入且缺少结果的调用时，配对一条结果未知的失败回执。用户纠正、停止和恢复继续服从同一执行准入次序。[GitHub 官方远端服务](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md)

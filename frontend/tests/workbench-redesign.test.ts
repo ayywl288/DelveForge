@@ -249,6 +249,81 @@ it.each(['ACK 先到', '投影先到'])('%s 时，原消息重试保留 A，较�
     expect(received).toHaveLength(2)
 })
 
+it.each(['update', 'snapshot'] as const)('%s 确认受理后，迟到的传输错误保留成功状态和同文新草稿', async frame => {
+    let requestId = '', fail!: (e: Error) => void
+    let view: Feed = { runs: [], messages: [] }
+    const wb = await mount(body => {
+        requestId = body.requestId
+        return new Promise<Response>((_, reject) => { fail = reject })
+    }, () => response(view))
+    wb.draft.value = 'T'
+    wb.selectedSkillIds.value = ['user:a']
+    const original = wb.send()
+    wb.selectedSkillIds.value = ['user:b']
+    wb.limit.value = 33
+    const formal = { ...message(41, 'r', 'user'), text: 'T', requestId, messageId: 'input:7' }
+    if (frame === 'snapshot') {
+        view = { runs: [], messages: [formal] }
+        vi.useFakeTimers()
+        try {
+            wb.streams[0]!.onerror!()
+            await vi.advanceTimersByTimeAsync(500)
+        } finally {
+            vi.useRealTimers()
+        }
+    } else {
+        wb.streams[0]!.frame('update', { messages: [formal] })
+    }
+    fail(new TypeError('HTTP 连接中断'))
+    expect(await original).toBe(true)
+    expect(wb.error.value).toBe('')
+    expect(wb.notice.value).toBe('消息已保存')
+    expect(wb.feed.value.messages).toEqual([formal])
+    expect(wb.deliveries.value).toEqual([])
+    expect([wb.draft.value, wb.selectedSkillIds.value, wb.limit.value]).toEqual(['T', ['user:b'], 33])
+})
+
+it.each([[504, true], [409, false]] as const)('流确认后 HTTP %i 保留对应的投递结果', async (status, accepted) => {
+    let requestId = '', settle!: (response: Response) => void
+    const wb = await mount(body => {
+        requestId = body.requestId
+        return new Promise(resolve => { settle = resolve })
+    })
+    wb.draft.value = 'T'
+    const sending = wb.send()
+    wb.streams[0]!.frame('update', { messages: [{ ...message(41, 'r', 'user'), requestId, messageId: 'input:7' }] })
+    settle(new Response(JSON.stringify({ message: 'HTTP ' + status }), { status }))
+    expect(await sending).toBe(accepted)
+    expect(wb.error.value).toBe(accepted ? '' : 'HTTP ' + status)
+    expect(wb.draft.value).toBe('T')
+    expect(wb.feed.value.messages).toHaveLength(1)
+})
+
+it('A 的流确认和迟到错误不会替 B 确认或覆盖 B 的失败提示', async () => {
+    let requestA = '', requestB = '', failA!: (e: Error) => void
+    const wb = await mount(body => {
+        if (!requestA) {
+            requestA = body.requestId
+            return new Promise<Response>((_, reject) => { failA = reject })
+        }
+        requestB = body.requestId
+        return Promise.reject(new TypeError('B 的连接中断'))
+    })
+    wb.draft.value = 'T'
+    wb.selectedSkillIds.value = ['user:a']
+    const original = wb.send()
+    wb.selectedSkillIds.value = ['user:b']
+    wb.streams[0]!.frame('update', { messages: [{ ...message(41, 'r', 'user'), text: 'T',
+        requestId: requestA, messageId: 'input:7' }] })
+    expect(await wb.send()).toBe(false)
+    failA(new TypeError('A 的连接中断'))
+    expect(await original).toBe(true)
+    expect(wb.deliveries.value.map(d => d.requestId)).toEqual([requestB])
+    expect(wb.selectedSkillIds.value).toEqual(['user:b'])
+    expect(wb.error.value).toBe('B 的连接中断')
+    expect(wb.notice.value).toBe('')
+})
+
 it('断线重连只关联已有 requestId，确认 A 时保留 B 的待交付记录', async () => {
     const requests: string[] = []
     const wb = await mount(async body => { requests.push(body.requestId); throw new Error('未取得确认') })

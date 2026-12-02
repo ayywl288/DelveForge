@@ -394,7 +394,7 @@ public final class SqliteWorkbench implements Workbench {
         if (run != null) {
             return new PreparedRun(project, runModel(run), capabilities(run));
         }
-        var model = models == null ? null : models.freeze(modelChoice(conversation));
+        var model = currentModel(conversation);
         if (skills == null) {
             return new PreparedRun(project, model, RunCapabilities.LEGACY);
         }
@@ -407,6 +407,10 @@ public final class SqliteWorkbench implements Workbench {
             throw new WorkbenchRejection(Kind.INVALID, "启用的 Skills 目录超过 " + catalogLimit + " tokens，请减少启用项");
         }
         return new PreparedRun(project, model, caps);
+    }
+
+    private WorkbenchModels.Frozen currentModel(String conversation) {
+        return models == null ? null : models.freeze(modelChoice(conversation));
     }
 
     private String enqueue(String conversation, PreparedRun prepared, int allowance) {
@@ -496,8 +500,8 @@ public final class SqliteWorkbench implements Workbench {
                 if (duplicate != null) {
                     return duplicate;
                 }
-                if (!Objects.equals(target, activeRun(conversation)) || target == null && models != null
-                        && !prepared.model().choice().equals(modelChoice(conversation))) {
+                if (!Objects.equals(target, activeRun(conversation)) || target == null
+                        && !Objects.equals(prepared.model(), currentModel(conversation))) {
                     return null;
                 }
                 jdbc.update("""
@@ -614,7 +618,7 @@ public final class SqliteWorkbench implements Workbench {
                     || count("SELECT count(*) FROM input WHERE conversation_id=? AND consumed=0", conversation) == 0) {
                 throw new WorkbenchRejection(Kind.BUSY, "当前对话没有可继续的待处理任务");
             }
-            if (candidate == null || models != null && !candidate.model().choice().equals(modelChoice(conversation))) {
+            if (candidate == null || !Objects.equals(candidate.model(), currentModel(conversation))) {
                 throw new WorkbenchRejection(Kind.BUSY, "对话任务已改变，请重新继续");
             }
             String id = enqueue(conversation, candidate, newLimit == null ? pendingLimit(conversation, defaultLimit) : newLimit);

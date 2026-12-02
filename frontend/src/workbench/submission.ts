@@ -29,6 +29,8 @@ function load(id: string): Saved {
 /** 每个会话用一次 sessionStorage 写入同步草稿与交付，先冻结再发送。 */
 export function useSubmission(conversation: Ref<string>) {
     const saved = shallowRef<Saved>({ draft: blank(), deliveries: [] })
+    // 只保留仍等待 HTTP 结果的尝试；一个原请求与它的重试可以同时在途。
+    const inFlight = new Set<{ conversation: string; requestId: string; accepted: boolean }>()
     function save(id: string, next: Saved) {
         sessionStorage.setItem(key('submission', id), JSON.stringify(next))
         sessionStorage.removeItem(key('draft', id))
@@ -75,21 +77,25 @@ export function useSubmission(conversation: Ref<string>) {
 
     // 流只确认匹配的待交付项。仅原 HTTP 确认能够清理它拥有的编辑版本。
     function observeAccepted(id: string, message: Pick<Message, 'requestId' | 'messageId'>) {
-        if (message.requestId && message.messageId && saved.value.deliveries.some(item => item.body.requestId === message.requestId)) {
+        if (!message.requestId || !message.messageId) return
+        for (const attempt of inFlight) {
+            if (attempt.conversation === id && attempt.requestId === message.requestId) attempt.accepted = true
+        }
+        if (saved.value.deliveries.some(item => item.body.requestId === message.requestId)) {
             confirm(id, message.requestId)
         }
     }
 
     async function post(id: string, delivery: Delivery) {
         const key = delivery.body.requestId
+        const attempt = { conversation: id, requestId: key, accepted: false }
+        inFlight.add(attempt)
+        let ack: Ack
         try {
-            const ack = await request<Ack>(delivery.path, delivery.body)
-            if (!ack || !Number.isSafeInteger(ack.sequence) || ack.requestId !== undefined && ack.requestId !== key) {
-                throw new Error('消息确认不完整，可重试原请求')
-            }
-            confirm(id, key, delivery)
-            return ack
+            ack = await request<Ack>(delivery.path, delivery.body)
         } catch (e) {
+            // 已提交的流投影可以确认丢失的响应或网关超时。明确的 HTTP 拒绝仍交给调用方。
+            if (attempt.accepted && (!(e instanceof HttpError) || e.status >= 500 || e.status === 408)) return null
             if (e instanceof HttpError && [400, 403, 404, 409].includes(e.status)) {
                 // 确定拒绝后保留草稿供修正，下一次提交取得新标识。
                 const current = load(id)
@@ -98,7 +104,14 @@ export function useSubmission(conversation: Ref<string>) {
                 save(id, { draft, deliveries: current.deliveries.filter(item => item.body.requestId !== key) })
             }
             throw e
+        } finally {
+            inFlight.delete(attempt)
         }
+        if (!ack || !Number.isSafeInteger(ack.sequence) || ack.requestId !== undefined && ack.requestId !== key) {
+            throw new Error('消息确认不完整，可重试原请求')
+        }
+        confirm(id, key, delivery)
+        return ack
     }
 
     function delivery(requestId: string) {

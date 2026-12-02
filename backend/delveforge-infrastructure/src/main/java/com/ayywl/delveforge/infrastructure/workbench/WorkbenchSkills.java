@@ -59,7 +59,7 @@ public final class WorkbenchSkills {
     }
 
     private BasicFileAttributes attributes(Path path) throws IOException {
-        // 逐层检查，包括 Windows junction。宿主绝不沿项目提供的链接读取其他目录。
+        // 逐层拒绝当前可见的链接及 Windows junction。检查与后续打开之间仍存在目录替换窗口。
         Path current = root;
         for (Path part : root.relativize(path)) {
             current = current.resolve(part);

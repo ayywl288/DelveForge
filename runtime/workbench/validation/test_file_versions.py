@@ -11,21 +11,23 @@ import tool
 
 class FileVersionTest(unittest.TestCase):
     def test_long_utf8_line_can_be_read_to_the_next_line_and_eof(self):
-        text = "title\n" + "读a" * 11000 + "\nend"
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "SKILL.md"
-            path.write_text(text, encoding="utf-8")
-            cursor = {}
-            chunks = []
-            for _ in range(10):
-                page = tool.read(path, cursor)
-                chunks.append(page["text"])
-                self.assertLessEqual(len(page["text"].encode("utf-8")), tool.MAX_PAGE)
-                if page["eof"]:
-                    break
-                cursor = {"start": page["next"], "byteOffset": page.get("nextByteOffset", 0)}
-            self.assertTrue(page["eof"])
-            self.assertEqual(text, "".join(chunks))
+            for newline in (b"\n", b"\r\n"):
+                with self.subTest(newline=newline):
+                    source = newline.join((b"title", ("读a" * 11000).encode("utf-8"), b"end"))
+                    path.write_bytes(source)
+                    cursor, chunks = {}, []
+                    for _ in range(10):
+                        page = tool.read(path, cursor)
+                        chunk = page["text"].encode("utf-8")
+                        self.assertLessEqual(len(chunk), tool.MAX_PAGE)
+                        chunks.append(chunk)
+                        if page["eof"]:
+                            break
+                        cursor = {"start": page["next"], "byteOffset": page.get("nextByteOffset", 0)}
+                    self.assertTrue(page["eof"])
+                    self.assertEqual(source, b"".join(chunks))
 
     def test_eof_page_rechecks_version_after_editor_save(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -13,6 +13,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 
@@ -23,8 +24,12 @@ import static org.mockito.Mockito.when;
 /** 浏览器联合验收入口。保留实际控制器、调度、持久化和 MCP 传输，替换模型和远端服务地址。 */
 @TestConfiguration(proxyBeanMethods = false)
 public class BrowserIntegrationFixture {
-    public static void main(String[] args) {
-        SpringApplication.run(new Class<?>[]{WorkbenchApplication.class, BrowserIntegrationFixture.class}, args);
+    public static void main(String[] args) throws IOException {
+        var context = SpringApplication.run(new Class<?>[]{WorkbenchApplication.class, BrowserIntegrationFixture.class}, args);
+        // 仅供夹具父进程通过专用 stdin 请求正常关闭，复用 Spring 的实际生命周期。
+        if (System.in.read() == 'Q') {
+            context.close();
+        }
     }
 
     @Bean

@@ -18,13 +18,16 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 /** 单一固定连接。发现和调用分别核对远端工具与动作；SDK 不参与模型决策或工具调度。 */
@@ -40,14 +43,35 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
     private final boolean enabled;
     private final Supplier<String> token;
     private final ObjectMapper json;
-    private McpSyncClient client;
+    private final Duration requestTimeout;
+    private final Set<Session> sessions = new HashSet<>();
+    private Session current;
+    private boolean closed;
     private volatile boolean ready;
+
+    private static final class Session {
+        final McpSyncClient sdk;
+        int users;
+
+        Session(McpSyncClient sdk) {
+            this.sdk = sdk;
+        }
+    }
+
+    static void removeTokenFrom(Map<String, String> environment) {
+        environment.keySet().removeIf(TOKEN_VARIABLE::equalsIgnoreCase);
+    }
 
     public GithubIssuesClient(boolean enabled, Supplier<String> token, ObjectMapper json) {
         this(GITHUB, enabled, token, json);
     }
 
     GithubIssuesClient(URI endpoint, boolean enabled, Supplier<String> token, ObjectMapper json) {
+        this(endpoint, enabled, token, json, TIMEOUT);
+    }
+
+    GithubIssuesClient(URI endpoint, boolean enabled, Supplier<String> token, ObjectMapper json, Duration requestTimeout) {
+        this.requestTimeout = requestTimeout;
         this.endpoint = endpoint;
         this.enabled = enabled;
         this.token = token;
@@ -69,11 +93,11 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
         return new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, detail);
     }
 
-    private synchronized McpSyncClient connection() {
-        if (!enabled || !configured()) {
+    private synchronized Session acquire() {
+        if (closed || !enabled || !configured()) {
             throw invalid("GitHub Issues 连接未启用或未配置宿主令牌");
         }
-        if (client == null) {
+        if (current == null) {
             var transport = HttpClientStreamableHttpTransport.builder(endpoint.resolve("/").toString())
                     .endpoint(endpoint.getRawPath()).resumableStreams(false).openConnectionOnStartup(false)
                     .clientBuilder(HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER))
@@ -85,10 +109,35 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
                         request.setHeader("Authorization", "Bearer " + token.get());
                     })
                     .connectTimeout(TIMEOUT).maxResponseSize(512 * 1024).build();
-            client = McpClient.sync(transport).requestTimeout(TIMEOUT).initializationTimeout(TIMEOUT)
-                    .enableCallToolSchemaCaching(false).build();
+            current = new Session(McpClient.sync(new ExplicitDiscoveryTransport(transport))
+                    .requestTimeout(requestTimeout).initializationTimeout(TIMEOUT)
+                    .enableCallToolSchemaCaching(false).build());
+            sessions.add(current);
         }
-        return client;
+        current.users++;
+        return current;
+    }
+
+    private synchronized void release(Session session, RuntimeException failure, boolean discovery) {
+        if (session == null) {
+            return;
+        }
+        if (session == current) {
+            if (discovery || failure != null && !(failure instanceof WorkbenchRejection)) {
+                ready = failure == null;
+            }
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof TimeoutException || cause instanceof HttpTimeoutException
+                        || cause instanceof InterruptedException || cause instanceof CancellationException) {
+                    // SDK 超时或本地取消后仍可能保留应答槽。新请求换用会话，在途调用自行结束。
+                    current = null;
+                    break;
+                }
+            }
+        }
+        if (--session.users == 0 && session != current && sessions.remove(session)) {
+            session.sdk.close();
+        }
     }
 
     @Override
@@ -96,8 +145,11 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
         if (!enabled) {
             return List.of();
         }
+        Session session = null;
+        RuntimeException failure = null;
         try {
-            McpSyncClient connection = connection();
+            session = acquire();
+            McpSyncClient connection = session.sdk;
             if (connection.initialize().capabilities().tools() == null) {
                 throw invalid("GitHub Issues 服务未声明工具能力");
             }
@@ -123,11 +175,12 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
             if (allowed == null) {
                 throw invalid("GitHub Issues 缺少许可的 issue_read 工具");
             }
-            ready = true;
             return List.of(allowed);
         } catch (RuntimeException error) {
-            ready = false;
+            failure = error;
             throw sanitized(error);
+        } finally {
+            release(session, failure, true);
         }
     }
 
@@ -203,8 +256,11 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
         if (!valid(tool, args)) {
             throw invalid("GitHub 工具或参数未获准");
         }
+        Session session = null;
+        RuntimeException failure = null;
         try {
-            var result = connection().callTool(new McpSchema.CallToolRequest(tool.name(),
+            session = acquire();
+            var result = session.sdk.callTool(new McpSchema.CallToolRequest(tool.name(),
                     json.convertValue(args, ARGUMENTS), null));
             if (Boolean.TRUE.equals(result.isError())) {
                 throw invalid("GitHub issue_read 返回工具错误，请检查仓库、编号和访问权限");
@@ -221,11 +277,11 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
             }
             String secret = token.get();
             return Map.of("text", secret == null || secret.isBlank() ? text : text.replace(secret, "[已隐藏]"));
-        } catch (RuntimeException failure) {
-            if (!(failure instanceof WorkbenchRejection)) {
-                ready = false;
-            }
-            throw sanitized(failure);
+        } catch (RuntimeException error) {
+            failure = error;
+            throw sanitized(error);
+        } finally {
+            release(session, failure, false);
         }
     }
 
@@ -248,9 +304,9 @@ public final class GithubIssuesClient implements RemoteTools, AutoCloseable {
     @Override
     public synchronized void close() {
         ready = false;
-        if (client != null) {
-            client.close();
-            client = null;
-        }
+        closed = true;
+        current = null;
+        sessions.forEach(session -> session.sdk.close());
+        sessions.clear();
     }
 }

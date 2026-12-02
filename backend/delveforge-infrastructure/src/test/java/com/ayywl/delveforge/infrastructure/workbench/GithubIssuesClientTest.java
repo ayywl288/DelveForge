@@ -12,9 +12,17 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -24,8 +32,13 @@ class GithubIssuesClientTest {
     final List<String> methods = new CopyOnWriteArrayList<>();
     final List<String> authHeaders = new CopyOnWriteArrayList<>();
     final List<String> bodies = new CopyOnWriteArrayList<>();
+    final CountDownLatch cleanCall = new CountDownLatch(1);
+    final CountDownLatch releaseClean = new CountDownLatch(1);
+    final CountDownLatch unanswered = new CountDownLatch(1);
+    final ExecutorService httpWorkers = Executors.newVirtualThreadPerTaskExecutor();
     HttpServer server;
     GithubIssuesClient client;
+    URI endpoint;
     volatile String mode = "ok";
 
     @BeforeEach
@@ -35,15 +48,18 @@ class GithubIssuesClientTest {
                 "io.modelcontextprotocol", org.springframework.boot.logging.LogLevel.OFF);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/test/issues", this::handle);
+        server.setExecutor(httpWorkers);
         server.start();
-        URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/test/issues");
-        client = new GithubIssuesClient(uri, true, () -> token, json);
+        endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/test/issues");
+        client = new GithubIssuesClient(endpoint, true, () -> token, json);
     }
 
     @AfterEach
     void close() {
+        releaseClean.countDown();
         client.close();
         server.stop(0);
+        httpWorkers.close();
     }
 
     private void handle(HttpExchange exchange) throws IOException {
@@ -78,6 +94,23 @@ class GithubIssuesClientTest {
                     response.set("result", json.valueToTree(Map.of("tools", List.of(Map.of("name", "issue_read", "inputSchema", schema)))));
                 }
             } else if (method.equals("tools/call")) {
+                int issue = body.at("/params/arguments/issue_number").asInt();
+                if (mode.equals("overlap") && issue == 2) {
+                    cleanCall.countDown();
+                    try {
+                        if (!releaseClean.await(8, TimeUnit.SECONDS)) {
+                            throw new IOException("fixture call was not released");
+                        }
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                if (mode.equals("acceptedWithoutResult") || mode.equals("overlap") && issue == 1) {
+                    unanswered.countDown();
+                    exchange.sendResponseHeaders(202, -1);
+                    return;
+                }
                 if (mode.equals("disconnect")) {
                     return;
                 }
@@ -96,7 +129,14 @@ class GithubIssuesClientTest {
                 return;
             }
             byte[] bytes = json.writeValueAsBytes(response);
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            if (method.equals("tools/call") && mode.equals("notify")) {
+                // 正常的目录变化通知与调用结果同处一个 SDK 响应流。
+                bytes = ("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
+                        + "event: message\ndata: " + response + "\n\n").getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            } else {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+            }
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
         }
@@ -125,6 +165,78 @@ class GithubIssuesClientTest {
         assertTrue(bodies.stream().noneMatch(body -> body.contains(token)));
         assertFalse(json.writeValueAsString(allowed).contains(token));
         assertFalse(json.writeValueAsString(client.status()).contains(token));
+    }
+
+    @Test
+    void childEnvironmentsDropAllTokenSpellings() {
+        var environment = new HashMap<>(Map.of("DELVEFORGE_GITHUB_MCP_TOKEN", "synthetic-1",
+                "DelveForge_GitHub_MCP_Token", "synthetic-2", "delveforge_github_mcp_token", "synthetic-3",
+                "Path", "keep"));
+        GithubIssuesClient.removeTokenFrom(environment);
+        assertEquals(Map.of("Path", "keep"), environment);
+    }
+
+    @Test
+    void catalogNotificationDoesNotDiscoverAndSuccessfulCallsReuseSession() throws Exception {
+        var tool = client.discover().getFirst();
+        var args = json.readTree("{\"method\":\"get\",\"owner\":\"o\",\"repo\":\"r\",\"issue_number\":1}");
+        mode = "notify";
+        assertEquals("issue [已隐藏]", client.execute(tool, args).get("text"));
+        mode = "ok";
+        assertEquals("issue [已隐藏]", client.execute(tool, args).get("text"));
+        assertEquals(1, methods.stream().filter("initialize"::equals).count());
+        assertEquals(2, methods.stream().filter("tools/list"::equals).count());
+        assertEquals(2, methods.stream().filter("tools/call"::equals).count());
+    }
+
+    @Test
+    void unansweredCallTimesOutAndNextExplicitOperationGetsFreshSessionWithoutReplay() throws Exception {
+        client.close();
+        client = new GithubIssuesClient(endpoint, true, () -> token, json, Duration.ofSeconds(1));
+        var tool = client.discover().getFirst();
+        var args = json.readTree("{\"method\":\"get\",\"owner\":\"o\",\"repo\":\"r\",\"issue_number\":1}");
+        mode = "acceptedWithoutResult";
+        assertThrows(WorkbenchRejection.class, () -> client.execute(tool, args));
+        assertFalse(client.status().ready());
+        assertEquals(1, methods.stream().filter("tools/call"::equals).count());
+        mode = "ok";
+        assertEquals("issue [已隐藏]", client.execute(tool, args).get("text"));
+        assertEquals(2, methods.stream().filter("initialize"::equals).count());
+        assertEquals(2, methods.stream().filter("tools/call"::equals).count());
+        assertEquals(2, methods.stream().filter("tools/list"::equals).count());
+    }
+
+    @Test
+    void cancellingOneCallerRetiresSessionWithoutCancellingConcurrentSuccess() throws Exception {
+        var tool = client.discover().getFirst();
+        var args = json.createObjectNode().put("method", "get").put("owner", "o").put("repo", "r");
+        var first = args.deepCopy().put("issue_number", 1);
+        var second = args.deepCopy().put("issue_number", 2);
+        mode = "overlap";
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var clean = workers.submit(() -> client.execute(tool, second));
+            try {
+                assertTrue(cleanCall.await(4, TimeUnit.SECONDS));
+                var ended = new CompletableFuture<WorkbenchRejection>();
+                var cancelled = Thread.startVirtualThread(() -> {
+                    try {
+                        ended.complete(assertThrows(WorkbenchRejection.class, () -> client.execute(tool, first)));
+                    } catch (Throwable error) {
+                        ended.completeExceptionally(error);
+                    }
+                });
+                assertTrue(unanswered.await(4, TimeUnit.SECONDS));
+                cancelled.interrupt();
+                ended.get(4, TimeUnit.SECONDS);
+                mode = "ok";
+                assertEquals("issue [已隐藏]", client.execute(tool, first).get("text"));
+                assertEquals(2, methods.stream().filter("initialize"::equals).count());
+            } finally {
+                releaseClean.countDown();
+            }
+            assertEquals("issue [已隐藏]", clean.get(4, TimeUnit.SECONDS).get("text"));
+            assertEquals(3, methods.stream().filter("tools/call"::equals).count());
+        }
     }
 
     @Test

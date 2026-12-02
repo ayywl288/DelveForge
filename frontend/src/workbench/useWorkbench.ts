@@ -154,7 +154,7 @@ export function useWorkbench() {
         try {
             const ack = await submission.post(id, frozen)
             if (!disposed && id === conversationId.value && latestAttempt === attempt) {
-                notice.value = ack.runId ? '消息已保存' : '消息已保存，等待此对话继续'
+                notice.value = ack && !ack.runId ? '消息已保存，等待此对话继续' : '消息已保存'
             }
             return true
         } catch (failure) {

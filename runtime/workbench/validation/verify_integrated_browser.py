@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import socket
 import sqlite3
@@ -30,8 +31,9 @@ def free_port():
 
 
 class Gate:
-    def __init__(self, chat):
+    def __init__(self, chat, retry_timeout):
         self.chat = chat
+        self.retry_timeout = retry_timeout
         self.posts = []
         self.ack_ready = [asyncio.Event(), asyncio.Event()]
         self.ack_release = [asyncio.Event(), asyncio.Event()]
@@ -104,6 +106,8 @@ class Loopback:
                 if n < 2:
                     gate.ack_ready[n].set()
                     await gate.ack_release[n].wait()
+                    if n == 1 and gate.retry_timeout:
+                        return web.json_response({"message": "fixture gateway timeout"}, status=504)
             return web.Response(status=upstream.status, body=data,
                                 headers={"Content-Type": upstream.headers.get("Content-Type", "application/json")})
 
@@ -179,7 +183,7 @@ async def joint(browser, url, session, loop, db, order):
     async def conversation(title):
         return (await api(session, url, f"/projects/{project}/conversations", {"title": title}))["id"]
     owner, chat = await conversation("owner"), await conversation("subject")
-    gate = loop.gate = Gate(chat)
+    gate = loop.gate = Gate(chat, retry_timeout=order == "sse-then-504")
     context, page = await browser_page(browser, url, project, chat)
     try:
         await page.locator(".skill-picker summary").click()
@@ -222,7 +226,7 @@ async def joint(browser, url, session, loop, db, order):
         await expect(page.locator(".message.user .skill-selection")).to_have_text("a · 用户")
         await expect(page.locator(".state-chip")).to_have_text("已完成")
         assert await page.locator(".message.user").evaluate("element => element === window.acceptedRow")
-        if order == "sse-first":
+        if order != "ack-first":
             gate.ack_release[1].set()
             await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
         gate.ack_release[0].set()
@@ -303,11 +307,40 @@ async def tools_in_browser(browser, url, session, loop, db):
     await page.locator("#task").fill("fixture-issue-4!")
     await page.locator(".send-btn").click()
     await wait(entered)
-    return context
+    return chat, page
 
 
-async def start_process(args, cwd, env, log):
-    return await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env, stdout=log, stderr=log)
+def child_environment():
+    names = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP"]
+    if os.name == "nt":
+        names.extend(("SystemRoot", "WINDIR", "SystemDrive", "ComSpec", "PATHEXT",
+                      "USERPROFILE", "LOCALAPPDATA", "APPDATA"))
+    return {**{name: os.environ[name] for name in names if name in os.environ}, "LANG": "C.UTF-8"}
+
+
+def process_log_tail(log):
+    with open(log.name, "rb") as reader:
+        reader.seek(max(0, reader.seek(0, os.SEEK_END) - 4096))
+        return reader.read().decode("utf-8", errors="replace").replace(SECRET, "[redacted]")
+
+
+STOP_METHOD = "Windows TerminateProcess" if os.name == "nt" else "SIGTERM"
+
+
+async def start_process(args, cwd, env, log, stdin=None):
+    return await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env, stdin=stdin, stdout=log, stderr=log)
+
+
+async def wait_for_backend(java, session, backend):
+    async with asyncio.timeout(20):
+        while java.returncode is None:
+            try:
+                if (await api(session, backend, "/health"))["status"] == "UP":
+                    return
+            except (OSError, AssertionError):
+                pass
+            await asyncio.sleep(.1)
+    raise RuntimeError(f"Java exited during startup (code {java.returncode})")
 
 
 async def stop_process(process):
@@ -319,7 +352,7 @@ async def stop_process(process):
     except TimeoutError:
         process.kill()
         await process.wait()
-        raise AssertionError("process did not terminate gracefully")
+        raise AssertionError(f"process did not exit within 12s of {STOP_METHOD}")
 
 
 async def direct_vite(session, backend, env, log):
@@ -360,7 +393,7 @@ async def direct_vite(session, backend, env, log):
             other = (await api(session, url, path, {"title": "neighbour"}))["id"]
             delta = await frame("update")
             assert {c["id"] for c in delta["conversations"]} == {chat, other} and "messages" not in delta
-        print("PASS direct Linux Vite to Java SSE snapshot and scoped navigation delta", flush=True)
+        print(f"PASS direct {platform.system()} Vite to Java SSE snapshot and scoped navigation delta", flush=True)
     finally:
         await stop_process(vite)
 
@@ -392,39 +425,39 @@ async def main(chromium):
             port = runner.addresses[0][1]
             java_log = files.enter_context((Path(root) / "java.log").open("w+b"))
             vite_log = files.enter_context((Path(root) / "vite.log").open("w+b"))
-            env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
-            java = await start_process(["java", "-cp", classpath,
+            env = child_environment()
+            java_args = ["java", "-cp", classpath,
                 "com.ayywl.delveforge.infrastructure.workbench.BrowserIntegrationFixture", f"--fixture.port={port}",
                 f"--server.port={backend}", f"--delveforge.workbench.ui-port={ui}",
                 f"--delveforge.workbench.directory={workbench}", "--logging.file.name=",
-                "--logging.level.io.modelcontextprotocol=OFF"], ROOT, env, java_log)
-            vite = await start_process(["node", "node_modules/vite/bin/vite.js", "--host", "127.0.0.1",
-                "--port", str(ui), "--strictPort"], ROOT / "frontend",
-                {**env, "BACKEND_DEV_URL": f"http://127.0.0.1:{port}"}, vite_log)
+                "--logging.level.io.modelcontextprotocol=OFF"]
+            java = await start_process(java_args, ROOT, env, java_log, asyncio.subprocess.PIPE)
+            vite = None
             try:
-                for _ in range(150):
-                    if java.returncode is not None or vite.returncode is not None:
-                        raise RuntimeError("fixture exited during startup")
-                    try:
-                        if (await api(session, loop.backend, "/health"))["status"] == "UP":
-                            break
-                    except (OSError, AssertionError):
-                        pass
-                    await asyncio.sleep(.1)
-                else:
-                    raise TimeoutError("fixture startup")
+                vite = await start_process(["node", "node_modules/vite/bin/vite.js", "--host", "127.0.0.1",
+                    "--port", str(ui), "--strictPort"], ROOT / "frontend",
+                    {**env, "BACKEND_DEV_URL": f"http://127.0.0.1:{port}"}, vite_log)
+                await wait_for_backend(java, session, loop.backend)
+                if vite.returncode is not None:
+                    raise RuntimeError(f"Vite exited during startup (code {vite.returncode})")
                 versions = dbrows(db, "SELECT version FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank")
                 assert [v for (v,) in versions] == [str(v) for v in range(1, 13)]
                 await direct_vite(session, loop.backend, env, vite_log)
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)
                     try:
-                        for order in ("ack-first", "sse-first"):
+                        for order in ("ack-first", "sse-first", "sse-then-504"):
                             await joint(browser, origin, session, loop, db, order)
-                        await tools_in_browser(browser, origin, session, loop, db)
+                        chat, page = await tools_in_browser(browser, origin, session, loop, db)
+                        inputs = "SELECT request_id,seq,record_seq FROM input WHERE conversation_id=? ORDER BY seq"
+                        accepted = dbrows(db, inputs, chat)
                         before = time.monotonic()
                         loop.stopping = True
-                        await stop_process(java)
+                        assert java.returncode is None, 'Java exited before the shutdown check'
+                        java.stdin.write(b"Q")
+                        await java.stdin.drain()
+                        java.stdin.close()
+                        assert await asyncio.wait_for(java.wait(), 12) == 0, "Spring fixture did not exit cleanly"
                         shutdown_time = time.monotonic() - before
                         assert loop.calls.count(4) == 1
                         assert dbrows(db, "PRAGMA integrity_check") == [("ok",)]
@@ -433,16 +466,36 @@ async def main(chromium):
                         stamped = [(p, p.stat().st_mtime_ns) for p in fileset]
                         await asyncio.sleep(.2)
                         assert all(p.stat().st_mtime_ns == stamp for p, stamp in stamped)
-                        print("PASS shutdown during live stream and MCP call, Java exited in %.2fs, DB intact" %
-                              shutdown_time, flush=True)
+                        print(f"PASS {platform.system()} Spring context close during live SSE and MCP call, "
+                              f"exit 0 in {shutdown_time:.2f}s, DB intact", flush=True)
+                        disconnected = page.get_by_text("正在重新连接对话…", exact=True)
+                        await expect(disconnected).to_be_visible()
+                        frame_count = len(loop.frames[chat])
+                        loop.waits[4][1].set()
+                        java = await start_process(java_args, ROOT, env, java_log, asyncio.subprocess.PIPE)
+                        await wait_for_backend(java, session, loop.backend)
+                        # 浏览器保留原来的订阅，等到重连快照后再检查身份和工具调用次数。
+                        await expect(disconnected).to_have_count(0, timeout=20000)
+                        snapshot = next(frame for kind, frame in loop.frames[chat][frame_count:] if kind == "snapshot")
+                        restored = {(m.get("requestId"), m.get("messageId")) for m in snapshot["messages"]}
+                        assert all((request, f"input:{seq}") in restored for request, seq, _ in accepted)
+                        assert dbrows(db, inputs, chat) == accepted and loop.calls.count(4) == 1
+                        await stop_process(java)
+                        print(f"PASS same-database restart, browser observed restored input, single MCP call; "
+                              f"second Java process stopped via {STOP_METHOD}", flush=True)
                     finally:
                         await browser.close()
                 java_log.seek(0)
                 assert SECRET.encode() not in java_log.read()
+            except Exception as failure:
+                for name, log in (("Java", java_log), ("Vite", vite_log)):
+                    failure.add_note(f"{name} output (last 4 KiB):\n{process_log_tail(log)}")
+                raise
             finally:
                 for _, release in loop.waits.values():
                     release.set()
-                await stop_process(vite)
+                if vite is not None:
+                    await stop_process(vite)
                 await stop_process(java)
                 await runner.cleanup()
 
@@ -450,4 +503,9 @@ async def main(chromium):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chromium", default=shutil.which("chromium"))
-    asyncio.run(main(parser.parse_args().chromium))
+    args = parser.parse_args()
+    # Playwright 的驱动在启动 Chromium 之前就继承当前进程环境。
+    environment = child_environment()
+    os.environ.clear()
+    os.environ.update(environment)
+    asyncio.run(main(args.chromium))

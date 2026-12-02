@@ -12,6 +12,7 @@ import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.domain.workbench.RunState;
+import com.ayywl.delveforge.infrastructure.workbench.model.SpringWorkbenchModels;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,6 +26,7 @@ import org.sqlite.SQLiteDataSource;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -79,6 +81,43 @@ class SkillsWorkbenchTest {
         Path file = Files.createDirectories(dir.resolve(name)).resolve("SKILL.md");
         Files.writeString(file, "---\nname: " + name + "\ndescription: documentation\n---\n" + body);
         return file;
+    }
+
+    @Test
+    void credentialRotationDuringDiscoveryRepreparesBeforeAcceptingInput() throws Exception {
+        var fixtureChoice = new WorkbenchModels.Choice("deepseek", "deepseek-flash", "high");
+        var environment = Map.of("DEEPSEEK_API_KEY", "synthetic-before",
+                "DELVEFORGE_CREDENTIAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var remote = mock(RemoteTools.class);
+        when(remote.discover()).thenAnswer(ignored -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return List.of();
+        });
+        try (var persisted = new SpringWorkbenchModels(source, json, root, fixtureChoice, budget,
+                Duration.ofSeconds(1), 100000, 100000, environment::get);
+                var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            store = new SqliteWorkbench(source, json, 2, persisted, skills, remote);
+            var previous = persisted.freeze(fixtureChoice);
+            var sending = workers.submit(() -> store.receive(chat, "rotation", "T", 5, null, List.of()));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                persisted.save("deepseek", "global", "", "synthetic-after");
+            } finally {
+                release.countDown();
+            }
+            var ack = sending.get(5, TimeUnit.SECONDS);
+            verify(remote, times(2)).discover();
+            var rotated = persisted.freeze(fixtureChoice);
+            assertNotEquals(previous.credentialRef(), rotated.credentialRef());
+            assertEquals(rotated, store.runModel(ack.runId()));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM run", Integer.class));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM input", Integer.class));
+            assertEquals(ack.sequence(), store.receive(chat, "rotation", "T", 5, null, List.of()).sequence());
+            verifyNoMoreInteractions(remote);
+        }
     }
 
     @Test
