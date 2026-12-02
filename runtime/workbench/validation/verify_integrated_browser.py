@@ -208,8 +208,24 @@ async def joint(browser, url, session, loop, db, order):
         gate.disconnect.set()
         await wait(gate.reconnected)
         assert len(gate.posts) == 1
-        await page.get_by_role("button", name="重试原消息").click()
+        retry = page.get_by_role("button", name="重试原消息")
+        if order in ("ack-first", "504-then-sse"):
+            await retry.focus()
+            await page.keyboard.press("Enter" if order == "ack-first" else "Space")
+            await expect(retry).to_be_disabled()
+            await expect(page.locator("#task")).to_be_focused()
+            await page.keyboard.press("Tab")
+            await expect(page.locator("#task")).not_to_be_focused()
+            assert await page.evaluate("document.activeElement !== document.body")
+        else:
+            await retry.click()
         await wait(gate.ack_ready[1])
+        # 用户离开重试操作，回到仍打开的选择器，用 Tab 移到较新草稿 B。
+        await page.locator(".skill-picker summary").focus()
+        await page.keyboard.press("Tab")
+        await expect(buttons.nth(0)).to_be_focused()
+        await page.keyboard.press("Tab")
+        await expect(buttons.nth(1)).to_be_focused()
         original, ack, status = gate.posts[0]
         assert status == 202 and gate.posts[1][2] == 202
         assert original == gate.posts[1][0] and original["selectedSkillIds"] == ["user:a"]
@@ -235,11 +251,13 @@ async def joint(browser, url, session, loop, db, order):
         if order in ("sse-first", "sse-then-504"):
             gate.ack_release[1].set()
             await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
+        await expect(buttons.nth(1)).to_be_focused()
         gate.ack_release[0].set()
         # 两个原始 fetch 的响应体均已交给浏览器，随后等待 Vue 绘制。
         await page.wait_for_function("performance.getEntriesByType('resource').filter(e => e.name.endsWith('/messages')).length >= 2")
         await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         assert len(gate.posts) == 2
+        await expect(buttons.nth(1)).to_be_focused()
         await expect(page.locator(".message.user")).to_have_count(1)
         await expect(page.locator(".message.pending")).to_have_count(0)
         await expect(page.locator("#task")).to_have_value("T")
@@ -262,7 +280,8 @@ async def joint(browser, url, session, loop, db, order):
         await page.get_by_role("button", name="owner", exact=True).click()
         await expect(page.locator(".message.user")).to_contain_text("fixture-issue-99!")
         assert len(gate.posts) == 3
-        print("PASS", order, "native reconnect, frozen retry, delayed original ACK, one input/record/run/row, D2 and new B ID", flush=True)
+        print("PASS", order, "native reconnect, frozen retry, delayed original ACK, one input/record/run/row,"
+              " B draft and picker focus preserved, new B ID", flush=True)
     finally:
         loop.gate = None
         gate.snapshot_release.set()
@@ -271,6 +290,53 @@ async def joint(browser, url, session, loop, db, order):
             event.set()
         if 99 in loop.waits:
             loop.waits[99][1].set()
+        await context.close()
+
+
+async def recovery_layout(browser, url, session, workbench):
+    project = (await api(session, url, "/projects", {"name": "recovery layout"}))["id"]
+    chat = (await api(session, url, f"/projects/{project}/conversations", {"title": "layout"}))["id"]
+    name = "handbook" * 8
+    skill = workbench / "projects" / project / ".agents/skills" / name / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(f"---\nname: {name}\ndescription: layout fixture\n---\n", encoding="utf-8")
+    context, page = await browser_page(browser, url, project, chat)
+    try:
+        await page.route(f"**/conversations/{chat}/messages",
+                         lambda route: route.fulfill(status=504, json={"message": "fixture timeout"}))
+        picker = page.locator(".skill-picker summary")
+        await picker.click()
+        await page.locator(".skill-picker label").filter(has_text=name).click()
+        await expect(page.get_by_role("checkbox", name=name, exact=False)).to_be_checked()
+        await picker.click()
+        await page.locator("#task").fill("T")
+        await page.locator(".send-btn").click()
+        await expect(page.get_by_role("alert")).to_contain_text("fixture timeout")
+        retry = page.get_by_role("button", name="重试原消息")
+        await expect(retry.locator("..")).to_contain_text(f"project:{project}:{name}")
+        for width in (320, 390, 1280):
+            await page.set_viewport_size({"width": width, "height": 900})
+            # 等待 Vue 处理媒体查询后再量取这一宽度的实际布局。
+            await expect(page.locator(".workbench.with-rail")).to_have_count(int(width > 860))
+            metrics = await retry.evaluate("""button => {
+                const card = button.parentElement, summary = button.previousElementSibling
+                const bounds = card.getBoundingClientRect(), action = button.getBoundingClientRect()
+                const text = summary.getBoundingClientRect(), range = document.createRange()
+                range.selectNodeContents(button)
+                return {
+                    lines: range.getClientRects().length,
+                    fits: document.documentElement.scrollWidth <= innerWidth && bounds.left >= 0
+                        && bounds.right <= innerWidth + 1 && action.right <= bounds.right + 1
+                        && card.scrollWidth <= card.clientWidth + 1 && summary.scrollWidth <= summary.clientWidth + 1,
+                    stacked: action.top >= text.bottom - 1,
+                    inline: action.left >= text.right - 1 && action.top < text.bottom,
+                    width: Math.round(action.width), height: Math.round(action.height)
+                }
+            }""")
+            assert metrics["lines"] == 1 and metrics["fits"], (width, metrics)
+            assert metrics["stacked" if width <= 390 else "inline"], (width, metrics)
+            print(f"PASS recovery card at {width}px: {metrics['width']} x {metrics['height']}px, single line", flush=True)
+    finally:
         await context.close()
 
 
@@ -452,6 +518,7 @@ async def main(chromium):
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)
                     try:
+                        await recovery_layout(browser, origin, session, workbench)
                         for order in ("ack-first", "sse-first", "sse-then-504", "504-then-sse"):
                             await joint(browser, origin, session, loop, db, order)
                         chat, page = await tools_in_browser(browser, origin, session, loop, db)

@@ -89,10 +89,6 @@ function form(mode: 'project' | 'conversation', fromFolder = false) {
 async function finishForm(result: Promise<boolean>) {
     if (await result) { panel.value = ''; await nextTick(); composer.value?.focus() }
 }
-async function deliver() {
-    const id = conversationId.value
-    if (await send() && id === conversationId.value) composer.value?.focus()
-}
 function seed(text: string) { draft.value = text; composer.value?.focus() }
 function backToRun() {
     if (elsewhere.value) void selectProject(elsewhere.value.projectId, elsewhere.value.conversationId)
@@ -149,7 +145,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                             :deliveries="deliveries" :retrying="retrying" :conversation="conversationId" @retry="retry" :run="run" :active="active"
                             :pending="pending" :loading="loading" :exhausted="exhausted" :min-limit="minLimit" :valid-limit="validLimit"
                             :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice"
-                            @send="deliver" @control="control" @return-to-run="backToRun">
+                            @send="send" @control="control" @return-to-run="backToRun">
                             <template #models>
                                 <ModelPicker v-if="feed.model" :key="conversationId" :choice="feed.model" :catalog="catalog"
                                     :locked="locked" :busy="pending || loading" @choose="chooseModel"

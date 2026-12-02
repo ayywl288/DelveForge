@@ -14,7 +14,20 @@ const steering = computed(() => props.run?.state === 'RUNNING')
 const canSend = computed(() => draft.value.trim() && !props.pending && !props.loading
     && (props.active || props.run?.state === 'PAUSED' || props.validLimit))
 const showContinue = computed(() => props.run?.state === 'PAUSED')
-function submit() { if (canSend.value) emit('send') }
+// 只在用户激活当前控件时交接焦点。稍后的 HTTP 与 SSE 确认可能属于更早的草稿。
+function focusEditorFrom(control?: EventTarget | null) {
+    if (control && control === document.activeElement) area.value?.focus({ preventScroll: true })
+}
+function submit(event?: SubmitEvent) {
+    if (!canSend.value) return
+    focusEditorFrom(event?.submitter)
+    emit('send')
+}
+function retry(id: string, event: MouseEvent) {
+    // 键盘或辅助技术激活按钮时，在它禁用或移除前移交焦点。
+    if (event.detail === 0) focusEditorFrom(event.currentTarget)
+    emit('retry', id)
+}
 function shortcut(e: KeyboardEvent) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); submit() }
 }
@@ -51,9 +64,9 @@ defineExpose({ focus })
                 <button class="send-btn" type="submit" :disabled="!canSend" :aria-label="active ? '发送补充' : '发送消息'" :title="active ? '发送补充' : '发送消息'"><Icon name="send" /></button>
             </div>
         </form>
-        <div v-for="item in deliveries" :key="item.requestId" class="ack">
+        <div v-for="item in deliveries" :key="item.requestId" class="ack delivery-recovery">
             <span>等待确认 · {{ item.text.slice(0, 40) }} {{ item.selectedSkillIds.join('、') }}</span>
-            <button type="button" :disabled="pending || retrying?.has(item.requestId)" @click="emit('retry', item.requestId)">重试原消息</button>
+            <button type="button" :disabled="pending || retrying?.has(item.requestId)" @click="retry(item.requestId, $event)">重试原消息</button>
         </div>
         <div v-if="notice" class="ack" role="status"><Icon name="check" />{{ notice }}</div>
     </div>

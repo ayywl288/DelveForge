@@ -195,6 +195,8 @@ summary::-webkit-details-marker { display: none; }
 .stop-btn { color: var(--bad); }
 .ack { margin-top: 4px; display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--good); }
 .ack .navigation-icon { width: 13px; }
+.delivery-recovery > span { min-width: 0; overflow-wrap: anywhere; }
+.delivery-recovery > button { flex: none; white-space: nowrap; }
 .jump { position: absolute; right: 0; bottom: calc(100% + 3px); border-radius: 18px; font-size: 12px; box-shadow: 0 3px 8px var(--shadow-float); }
 .run-action { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0 8px; padding: 8px 12px; background: var(--surface); border-radius: 8px; font-size: 12px; }
 .run-reason { flex: 1 1 175px; min-width: 0; }
@@ -281,6 +283,7 @@ summary::-webkit-details-marker { display: none; }
     .compose-region { padding-bottom: max(9px, env(safe-area-inset-bottom)); }
     .composer { padding: 8px 9px; }
     .composer textarea { resize: none; font-size: 16px; }
+    .delivery-recovery { flex-wrap: wrap; }
     .run-action { gap: 4px 8px; padding: 6px 8px; }
     .run-reason { flex-basis: 100%; }
     .run-reason span { max-height: 7dvh; }
