@@ -14,11 +14,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -36,9 +34,11 @@ public final class WorkbenchSkills {
     static final String USER_MOUNT = "/opt/delveforge/user-skills";
 
     private final Path root;
+    private final SkillInputFiles files;
 
     public WorkbenchSkills(Path root) {
-        this.root = root;
+        this.root = root.toAbsolutePath().normalize();
+        this.files = SkillInputFiles.forRoot(this.root);
     }
 
     private static WorkbenchRejection invalid(String message) {
@@ -50,34 +50,19 @@ public final class WorkbenchSkills {
     }
 
     private Path project(String id, String registered) {
-        Path expected = root.resolve("projects").resolve(id).normalize();
-        if (registered == null || !expected.startsWith(root.resolve("projects"))
-                || !expected.equals(Path.of(registered).toAbsolutePath().normalize())) {
+        if (!SkillInputFiles.validName(id)) {
+            throw invalid("项目标识无效");
+        }
+        Path expected = root.resolve("projects").resolve(id);
+        if (registered == null || !expected.equals(Path.of(registered).toAbsolutePath().normalize())) {
             throw invalid("项目工作副本位置与登记不符");
         }
         return expected;
     }
 
-    private BasicFileAttributes attributes(Path path) throws IOException {
-        // 逐层拒绝当前可见的链接及 Windows junction。检查与后续打开之间仍存在目录替换窗口。
-        Path current = root;
-        for (Path part : root.relativize(path)) {
-            current = current.resolve(part);
-            ProjectWorkcopies.rejectLink(current);
-        }
-        return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-    }
-
     private byte[] read(Path file, int max, boolean optional, String label) {
         try {
-            if (!attributes(file).isRegularFile()) {
-                throw invalid(label + " 必须是普通文件");
-            }
-            try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-                byte[] bytes = in.readNBytes(max + 1);
-                attributes(file);
-                return bytes;
-            }
+            return files.read(file, max);
         } catch (NoSuchFileException absent) {
             if (optional) {
                 return new byte[0];
@@ -114,7 +99,7 @@ public final class WorkbenchSkills {
         }
         try {
             Files.createDirectories(user());
-            attributes(user());
+            ProjectWorkcopies.rejectLink(user());
             Path temp = Files.createTempFile(user(), ".instructions-", ".tmp");
             try {
                 Files.writeString(temp, value);
@@ -154,58 +139,62 @@ public final class WorkbenchSkills {
 
     private void discover(Path base, String scope, String prefix, String mount, Map<String, Skill> catalog, long started) {
         try {
+            List<String> names = new ArrayList<>();
             try {
-                attributes(base);
+                files.names(base, name -> {
+                    checkDiscovery(scope, names.size() + 1, started);
+                    names.add(name);
+                });
             } catch (NoSuchFileException optional) {
                 return;
             }
-            try (var entries = Files.newDirectoryStream(base)) {
-                int count = 0;
-                for (Path path : entries) {
-                    if (++count > DIRECTORY_ENTRIES || System.nanoTime() - started > TimeUnit.SECONDS.toNanos(5)) {
-                        throw invalid(scope + " Skills 发现超过目录或时间上限，请减少启用的目录");
-                    }
-                    if (!attributes(path).isDirectory()) {
-                        continue;
-                    }
-                    String name = path.getFileName().toString();
-                    Path file = path.resolve("SKILL.md");
-                    try {
-                        attributes(file);
-                    } catch (NoSuchFileException absent) {
-                        continue;
-                    }
-                    String label = scope + "/" + name + "/SKILL.md";
-                    byte[] bytes = read(file, METADATA_BYTES, false, label);
-                    // 只解码 frontmatter，正文的 UTF-8 字符可能恰好跨过发现窗口。
-                    String prefixBytes = new String(bytes, StandardCharsets.ISO_8859_1);
-                    boolean bom = bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb && bytes[2] == (byte) 0xbf;
-                    var header = HEADER.matcher(prefixBytes).region(bom ? 3 : 0, prefixBytes.length());
-                    if (!header.find() || header.end() > METADATA_BYTES) {
-                        throw invalid(label + " 缺少有界的 YAML frontmatter（上限 16 KiB）");
-                    }
-                    var options = new LoaderOptions();
-                    options.setAllowDuplicateKeys(false);
-                    options.setMaxAliasesForCollections(0);
-                    options.setNestingDepthLimit(8);
-                    options.setCodePointLimit(METADATA_BYTES);
-                    String yaml = utf8(header.group(1).getBytes(StandardCharsets.ISO_8859_1), label);
-                    Object metadata;
-                    try {
-                        metadata = new Yaml(new SafeConstructor(options)).load(yaml);
-                    } catch (RuntimeException malformed) {
-                        throw invalid(label + " 的 YAML 元数据无效");
-                    }
-                    if (!(metadata instanceof Map<?, ?> fields) || name.length() > 64 || !NAME.matcher(name).matches()
-                            || !name.equals(fields.get("name")) || !(fields.get("description") instanceof String description)
-                            || description.isBlank() || description.codePointCount(0, description.length()) > 1024) {
-                        throw invalid(label + " 的 name 必须匹配目录，description 必须为 1 到 1024 个字符");
-                    }
-                    catalog.put(name, new Skill(prefix + name, name, scope, description, mount + "/" + name + "/SKILL.md"));
+            for (String name : names) {
+                checkDiscovery(scope, names.size(), started);
+                Path path = base.resolve(name);
+                if (!files.directory(path)) {
+                    continue;
                 }
+                String label = scope + "/" + name + "/SKILL.md";
+                byte[] bytes;
+                try {
+                    bytes = files.read(path.resolve("SKILL.md"), METADATA_BYTES);
+                } catch (NoSuchFileException absent) {
+                    continue;
+                }
+                // 只解码 frontmatter，正文的 UTF-8 字符可能恰好跨过发现窗口。
+                String prefixBytes = new String(bytes, StandardCharsets.ISO_8859_1);
+                boolean bom = bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb && bytes[2] == (byte) 0xbf;
+                var header = HEADER.matcher(prefixBytes).region(bom ? 3 : 0, prefixBytes.length());
+                if (!header.find() || header.end() > METADATA_BYTES) {
+                    throw invalid(label + " 缺少有界的 YAML frontmatter（上限 16 KiB）");
+                }
+                var options = new LoaderOptions();
+                options.setAllowDuplicateKeys(false);
+                options.setMaxAliasesForCollections(0);
+                options.setNestingDepthLimit(8);
+                options.setCodePointLimit(METADATA_BYTES);
+                String yaml = utf8(header.group(1).getBytes(StandardCharsets.ISO_8859_1), label);
+                Object metadata;
+                try {
+                    metadata = new Yaml(new SafeConstructor(options)).load(yaml);
+                } catch (RuntimeException malformed) {
+                    throw invalid(label + " 的 YAML 元数据无效");
+                }
+                if (!(metadata instanceof Map<?, ?> fields) || name.length() > 64 || !NAME.matcher(name).matches()
+                        || !name.equals(fields.get("name")) || !(fields.get("description") instanceof String description)
+                        || description.isBlank() || description.codePointCount(0, description.length()) > 1024) {
+                    throw invalid(label + " 的 name 必须匹配目录，description 必须为 1 到 1024 个字符");
+                }
+                catalog.put(name, new Skill(prefix + name, name, scope, description, mount + "/" + name + "/SKILL.md"));
             }
-        } catch (IOException | java.nio.file.DirectoryIteratorException failure) {
+        } catch (IOException failure) {
             throw invalid(scope + " Skills 目录无法安全读取，请检查路径、链接和权限");
+        }
+    }
+
+    private static void checkDiscovery(String scope, int count, long started) {
+        if (count > DIRECTORY_ENTRIES || System.nanoTime() - started > TimeUnit.SECONDS.toNanos(5)) {
+            throw invalid(scope + " Skills 发现超过目录或时间上限，请减少启用的目录");
         }
     }
 
@@ -224,6 +213,10 @@ public final class WorkbenchSkills {
         for (String id : ids) {
             Skill skill = catalog.stream().filter(item -> item.id().equals(id)).findFirst()
                     .orElseThrow(() -> invalid("当前任务目录中没有选定的 Skill：" + id));
+            if (!NAME.matcher(skill.name()).matches() || skill.name().length() > 64
+                    || !(skill.scope().equals("user") || skill.scope().equals("project"))) {
+                throw invalid("已保存的 Skill 目录项无效");
+            }
             selected.add(skill.selected());
             references.append(id).append(" ").append(skill.path()).append('\n');
             Path base = skill.scope().equals("user") ? user().resolve("skills")

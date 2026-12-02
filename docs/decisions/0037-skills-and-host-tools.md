@@ -4,7 +4,7 @@
 
 ## 提交与公开投影
 
-浏览器在第一次 POST 前按会话保存完整请求、草稿标识和修订号。改动文字、额度或选择都会推进修订。确认只清除匹配请求的待交付记录，清草稿还要同时匹配提交所有者、草稿标识和版本。断线重连只观察已受理的 `requestId` 和 `messageId`。
+浏览器在第一次 POST 前按会话保存完整请求、草稿标识和修订号。改动文字、额度或选择都会推进修订。确认只清除匹配请求的待交付记录，清草稿还要同时匹配提交所有者、草稿标识和版本。断线重连只观察已受理的 `requestId` 和 `messageId`。同一会话和请求的成功 ACK 或流投影可以消除其传输错误，明确的 HTTP 冲突及其他请求的提示各自保留。
 
 V11 的 `input.selected_skills` 保存面向用户的 JSON 数组，每项含 `id`、`name` 和 `scope`。投影可通过可靠的输入序号读取同一列。正文保存在私有 `skill_material` 中。新 ACK 保留 `sequence`、`runId`、`newlyStarted` 并返回 `requestId` 和 `messageId`。V10 已消费且无来源证据的旧输入可返回空的公开 ID，重试仍复用原输入。提交路径调用同步工作流维护的 `PublicTimeline.ackIdentityColumn()`，将其返回值随第一次受理保存。旧的 pending 输入在首次消费时也会取得这个回执值。正常消费和取消归档的事务共用 `consumeInput` 及 `PublicTimeline.markConsumed(inputSeq, recordSeq)`。V12 提供唯一的 `input.record_seq` 外键以关联正式用户记录，公开身份与前端消息合并归同步路径维护。历史查询和工具关联继续使用 `record.seq`。
 
@@ -14,11 +14,13 @@ Run 冻结两份指令、可见 Skill 目录和有序工具 schema。每次构�
 
 每条受理输入的衍生资料与用户原文分别保存。压缩只逐字保护用户原文。每个 Run 持久化其显式选择以及成功读取过的目录项引用，引用数量受目录界限约束。正文离开保留视图后，模型会看到重读提示和路径。普通文件读取反映读取时的工作副本状态。
 
-### 宿主读取的待验证边界
+### 宿主读取边界
 
-`WorkbenchSkills.read` 先按路径检查目录，再打开文件，读完后再次检查。若另一个进程在此期间替换父目录，这些检查无法证明所读字节属于已登记工作副本。OpenJDK 21 的 Windows 默认文件系统提供普通 `DirectoryStream`，无法依赖 `SecureDirectoryStream` 完成相对目录句柄读取。[OpenJDK Windows 目录实现](https://github.com/openjdk/jdk21u/blob/master/src/java.base/windows/classes/sun/nio/fs/WindowsDirectoryStream.java) · [Java 21 SecureDirectoryStream](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/SecureDirectoryStream.html)
+启动时由宿主确定工作台根的真实路径。用户资料限定在 `user`，项目资料限定在与登记路径一致的 `projects/<id>`。目录项和运行中的文件内容可变。每次宿主读取都重新核验所打开的对象。目录枚举、文件类型和大小查询、有界的字节读取均使用对应的已打开句柄。普通文件须只有一个硬链接。无法确认属性、共享访问或归属时，该次操作失败。真正缺少可选文件仍按空输入处理。已受理的精确重试使用 SQLite 快照。
 
-此项仍是 Windows 发布门槛。补救范围应限于宿主读取指令和 Skill 的文件边界。可信根和最终文件都用句柄固定，检查已打开文件的类型、重解析属性和规范化最终位置，只从通过检查的同一句柄读取。目录枚举也应绑定到已核验的目录。无法确认归属时拒绝操作。在 Windows 上须验证普通文件、目录改名和查询失败三种情况，确认允许正常读取且失败时没有内容进入模型或公开目录。[Windows 文件句柄](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) · [按句柄查询最终路径](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
+Windows 本地卷使用项目已有的 JNA。每一级从已核验的父目录句柄用 `NtCreateFile` 打开一个名称。每一级拒绝重解析点，并以只读共享方式保留父级句柄到操作结束。最终目录通过 `GetFileInformationByHandleEx` 枚举，普通文件通过 `ReadFile` 读取。Windows NTFS 的普通双作用域资料与真实 UI 仍须实机验收。[Windows 相对句柄打开](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile) · [按句柄枚举目录](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_full_dir_info)
+
+Linux x86-64 和 AArch64 通过 `openat2` 从工作台根解析限定的相对路径，禁止跟随链接或跨挂载，再以 `statx(AT_EMPTY_PATH)` 查询同一描述符。目录通过 `getdents64` 枚举。此路径要求内核与 libc 提供这些接口。其他平台或缺少能力时拒绝宿主读取。普通文件可在两次独立读取之间发生编辑。[Linux openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) · [Linux statx](https://man7.org/linux/man-pages/man2/statx.2.html)
 
 ## GitHub Issues
 

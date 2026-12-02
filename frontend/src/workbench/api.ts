@@ -56,11 +56,25 @@ export class HttpError extends Error {
     }
 }
 
+class TransportError extends Error {}
+
+export function isTransportError(failure: unknown): boolean {
+    return failure instanceof TransportError
+        || failure instanceof HttpError && (failure.status === 408 || failure.status >= 500)
+}
+
 export async function request<T>(path: string, body?: unknown): Promise<T> {
-    const response = await fetch('/api/workbench' + path, body === undefined ? { method: 'GET' } : {
+    const options = body === undefined ? { method: 'GET' } : {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    })
-    const text = await response.text()
+    }
+    let response: Response | undefined, text: string
+    try {
+        response = await fetch('/api/workbench' + path, options)
+        text = await response.text()
+    } catch (failure) {
+        if (response && !response.ok) throw new HttpError(response.status, '请求失败（' + response.status + '）')
+        throw new TransportError(failure instanceof Error ? failure.message : String(failure))
+    }
     if (!response.ok) {
         let reason = '请求失败（' + response.status + '）'
         try { reason = JSON.parse(text).message || reason } catch { /* 非 JSON 错误保留 HTTP 状态。 */ }

@@ -183,7 +183,7 @@ async def joint(browser, url, session, loop, db, order):
     async def conversation(title):
         return (await api(session, url, f"/projects/{project}/conversations", {"title": title}))["id"]
     owner, chat = await conversation("owner"), await conversation("subject")
-    gate = loop.gate = Gate(chat, retry_timeout=order == "sse-then-504")
+    gate = loop.gate = Gate(chat, retry_timeout=order in ("sse-then-504", "504-then-sse"))
     context, page = await browser_page(browser, url, project, chat)
     try:
         await page.locator(".skill-picker summary").click()
@@ -219,14 +219,20 @@ async def joint(browser, url, session, loop, db, order):
         if order == "ack-first":
             gate.ack_release[1].set()
             await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
+        elif order == "504-then-sse":
+            gate.ack_release[1].set()
+            await expect(page.get_by_role("alert")).to_contain_text("fixture gateway timeout")
         gate.snapshot_release.set()
         await expect(page.locator(".message.pending .skill-selection")).to_have_text("a · 用户")
+        if order == "504-then-sse":
+            await expect(page.get_by_role("alert")).to_have_count(0)
+            await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
         await page.locator(".message.pending").evaluate("element => { window.acceptedRow = element }")
         release.set()
         await expect(page.locator(".message.user .skill-selection")).to_have_text("a · 用户")
         await expect(page.locator(".state-chip")).to_have_text("已完成")
         assert await page.locator(".message.user").evaluate("element => element === window.acceptedRow")
-        if order != "ack-first":
+        if order in ("sse-first", "sse-then-504"):
             gate.ack_release[1].set()
             await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
         gate.ack_release[0].set()
@@ -446,7 +452,7 @@ async def main(chromium):
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)
                     try:
-                        for order in ("ack-first", "sse-first", "sse-then-504"):
+                        for order in ("ack-first", "sse-first", "sse-then-504", "504-then-sse"):
                             await joint(browser, origin, session, loop, db, order)
                         chat, page = await tools_in_browser(browser, origin, session, loop, db)
                         inputs = "SELECT request_id,seq,record_seq FROM input WHERE conversation_id=? ORDER BY seq"

@@ -1,5 +1,5 @@
 import { computed, shallowRef, watch, type Ref } from 'vue'
-import { HttpError, request, type Ack, type Message } from './api'
+import { HttpError, isTransportError, request, type Ack, type Message } from './api'
 
 interface Draft { id: string; revision: number; text: string; skills: string[]; limit: number | ''; owner?: string }
 interface Submission { requestId: string; text: string; selectedSkillIds: string[]; requestLimit?: number }
@@ -27,7 +27,7 @@ function load(id: string): Saved {
 }
 
 /** 每个会话用一次 sessionStorage 写入同步草稿与交付，先冻结再发送。 */
-export function useSubmission(conversation: Ref<string>) {
+export function useSubmission(conversation: Ref<string>, accepted: (id: string, requestId: string, ack?: Ack) => void) {
     const saved = shallowRef<Saved>({ draft: blank(), deliveries: [] })
     // 只保留仍等待 HTTP 结果的尝试；一个原请求与它的重试可以同时在途。
     const inFlight = new Set<{ conversation: string; requestId: string; accepted: boolean }>()
@@ -75,12 +75,17 @@ export function useSubmission(conversation: Ref<string>) {
         }
     }
 
+    function markAccepted(id: string, key: string, ack?: Ack) {
+        for (const attempt of inFlight) {
+            if (attempt.conversation === id && attempt.requestId === key) attempt.accepted = true
+        }
+        accepted(id, key, ack)
+    }
+
     // 流只确认匹配的待交付项。仅原 HTTP 确认能够清理它拥有的编辑版本。
     function observeAccepted(id: string, message: Pick<Message, 'requestId' | 'messageId'>) {
         if (!message.requestId || !message.messageId) return
-        for (const attempt of inFlight) {
-            if (attempt.conversation === id && attempt.requestId === message.requestId) attempt.accepted = true
-        }
+        markAccepted(id, message.requestId)
         if (saved.value.deliveries.some(item => item.body.requestId === message.requestId)) {
             confirm(id, message.requestId)
         }
@@ -95,7 +100,7 @@ export function useSubmission(conversation: Ref<string>) {
             ack = await request<Ack>(delivery.path, delivery.body)
         } catch (e) {
             // 已提交的流投影可以确认丢失的响应或网关超时。明确的 HTTP 拒绝仍交给调用方。
-            if (attempt.accepted && (!(e instanceof HttpError) || e.status >= 500 || e.status === 408)) return null
+            if (attempt.accepted && isTransportError(e)) return null
             if (e instanceof HttpError && [400, 403, 404, 409].includes(e.status)) {
                 // 确定拒绝后保留草稿供修正，下一次提交取得新标识。
                 const current = load(id)
@@ -110,6 +115,7 @@ export function useSubmission(conversation: Ref<string>) {
         if (!ack || !Number.isSafeInteger(ack.sequence) || ack.requestId !== undefined && ack.requestId !== key) {
             throw new Error('消息确认不完整，可重试原请求')
         }
+        markAccepted(id, key, ack)
         confirm(id, key, delivery)
         return ack
     }

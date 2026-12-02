@@ -324,9 +324,114 @@ it('A 的流确认和迟到错误不会替 B 确认或覆盖 B 的失败提示',
     expect(wb.notice.value).toBe('')
 })
 
+it.each(['update', 'reconnect'] as const)('HTTP 已提示失败时由 %s 确认同一个请求，保留较新草稿', async frame => {
+    let view: Feed = { runs: [], messages: [] }
+    const receive = vi.fn(async () => { throw new TypeError('投递未确认') })
+    const wb = await mount(receive, () => response(view))
+    wb.draft.value = 'T'
+    wb.selectedSkillIds.value = ['user:a']
+    expect(await wb.send()).toBe(false)
+    const requestId = wb.deliveries.value[0]!.requestId
+    expect(wb.error.value).toBe('投递未确认')
+    wb.selectedSkillIds.value = ['user:b']
+    wb.limit.value = 33
+    const formal = { ...message(22, 'r', 'user'), text: 'T', requestId, messageId: 'input:8',
+        selectedSkills: [{ id: 'user:a', name: 'a', scope: 'user' }] }
+    view = { messages: [formal], runs: [] }
+    if (frame === 'reconnect') {
+        vi.useFakeTimers()
+        try {
+            wb.streams[0]!.onerror!()
+            await vi.advanceTimersByTimeAsync(500)
+        } finally { vi.useRealTimers() }
+    } else {
+        wb.streams[0]!.frame('update', view)
+    }
+    expect(wb.error.value).toBe('')
+    expect(wb.notice.value).toBe('消息已保存')
+    expect(wb.feed.value.messages).toEqual([formal])
+    expect(wb.deliveries.value).toEqual([])
+    expect([wb.draft.value, wb.selectedSkillIds.value, wb.limit.value]).toEqual(['T', ['user:b'], 33])
+    expect(receive).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+    [0, true], [0, false], [1, true], [1, false],
+] as const)('并行投递中第 %i 次取得 ACK，ACK 先到=%s，只有同一请求的传输错误被消除', async (winner, ackFirst) => {
+    const replies: ((result: Response) => void)[] = []
+    const wb = await mount(() => new Promise(resolve => replies.push(resolve)))
+    wb.draft.value = 'T'
+    wb.selectedSkillIds.value = ['user:a']
+    const original = wb.send(), requestId = wb.deliveries.value[0]!.requestId
+    wb.selectedSkillIds.value = ['user:b']
+    wb.limit.value = 33
+    const attempts = [original, wb.retry(requestId)]
+    const other = 1 - winner
+    const ack = () => replies[winner]!(response({ sequence: 8, requestId, messageId: 'input:8', runId: null }))
+    const fail = () => replies[other]!(new Response(null, { status: 504 }))
+    if (ackFirst) {
+        ack()
+        expect(await attempts[winner]).toBe(true)
+        fail()
+        expect(await attempts[other]).toBe(true)
+    } else {
+        fail()
+        expect(await attempts[other]).toBe(false)
+        expect(wb.error.value).toContain('504')
+        ack()
+        expect(await attempts[winner]).toBe(true)
+    }
+    expect(wb.error.value).toBe('')
+    expect(wb.notice.value).toBe('消息已保存，等待此对话继续')
+    expect(wb.deliveries.value).toEqual([])
+    expect([wb.draft.value, wb.selectedSkillIds.value, wb.limit.value]).toEqual(['T', ['user:b'], 33])
+})
+
+it.each([true, false])('明确的 409 不受同一请求的 ACK 和流覆盖，冲突先到=%s', async conflictFirst => {
+    const replies: ((result: Response) => void)[] = []
+    const wb = await mount(() => new Promise(resolve => replies.push(resolve)))
+    wb.draft.value = 'T'
+    const original = wb.send(), key = wb.deliveries.value[0]!.requestId
+    const retry = wb.retry(key)
+    wb.selectedSkillIds.value = ['user:b']
+    const conflict = () => replies[0]!(new Response(JSON.stringify({ message: '提交内容冲突' }), { status: 409 }))
+    const ack = () => replies[1]!(response({ sequence: 2, requestId: key, runId: 'r' }))
+    if (conflictFirst) {
+        conflict()
+        expect(await original).toBe(false)
+        ack()
+        expect(await retry).toBe(true)
+    } else {
+        ack()
+        expect(await retry).toBe(true)
+        conflict()
+        expect(await original).toBe(false)
+    }
+    wb.streams[0]!.frame('update', { messages: [{ ...message(9, 'r', 'user'), requestId: key, messageId: 'input:2' }] })
+    expect(wb.error.value).toBe('提交内容冲突')
+    expect(wb.notice.value).toBe('')
+    expect(wb.draft.value).toBe('T')
+    expect(wb.selectedSkillIds.value).toEqual(['user:b'])
+})
+
+it('匹配旧请求的确认不会清除其他操作已接管的同文错误', async () => {
+    const wb = await mount(async () => { throw new Error('连接断开') })
+    wb.draft.value = 'T'
+    await wb.send()
+    const key = wb.deliveries.value[0]!.requestId
+    wb.error.value = '连接断开'
+    wb.streams[0]!.frame('update', { messages: [{ ...message(9, 'r', 'user'), requestId: key, messageId: 'input:2' }] })
+    expect(wb.error.value).toBe('连接断开')
+    expect(wb.notice.value).toBe('')
+    expect(wb.deliveries.value).toEqual([])
+})
+
 it('断线重连只关联已有 requestId，确认 A 时保留 B 的待交付记录', async () => {
     const requests: string[] = []
-    const wb = await mount(async body => { requests.push(body.requestId); throw new Error('未取得确认') })
+    const wb = await mount(async body => {
+        requests.push(body.requestId)
+        throw new Error('未取得确认 ' + body.requestId)
+    })
     wb.draft.value = 'T'
     wb.selectedSkillIds.value = ['user:a']
     await wb.send()
@@ -337,6 +442,8 @@ it('断线重连只关联已有 requestId，确认 A 时保留 B 的待交付记
     // 增量同步就地更新已有消息数组。
     wb.streams[0]!.frame('update', { messages: [{ ...message(10, 'r', 'user'), requestId: first!, messageId: 'input:1' }] })
     expect(wb.deliveries.value.map(item => item.requestId)).toEqual([second])
+    expect(wb.error.value).toBe('未取得确认 ' + second)
+    expect(wb.notice.value).toBe('')
     expect(wb.selectedSkillIds.value).toEqual(['user:b'])
     expect(requests).toHaveLength(2)
 })

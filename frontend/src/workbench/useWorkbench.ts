@@ -1,6 +1,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { reconcile, subscribe, type Snapshot, type Update } from './conversationStream'
-import { request, type Conversation, type Feed, type Foreground, type Project, type RuntimeSettings } from './api'
+import { isTransportError, request, type Ack, type Conversation, type Feed, type Foreground, type Project, type RuntimeSettings } from './api'
 import { useSubmission } from './submission'
 
 const selectionKey = 'delveforge.workbench.selection'
@@ -19,8 +19,14 @@ export function useWorkbench() {
     const active = computed(() => ['RUNNING', 'RECONCILING', 'BLOCKED', 'STOPPING'].includes(run.value?.state ?? ''))
     const elsewhere = computed(() => foregrounds.value.find(owner => owner.projectId === projectId.value
         && owner.conversationId !== conversationId.value))
-    const loading = ref(true), pending = ref(false), error = ref(''), notice = ref('')
-    const submission = useSubmission(conversationId)
+    const loading = ref(true), pending = ref(false), problem = ref(''), notice = ref('')
+    let feedback: { conversation: string; requestId: string; state: 'sending' | 'transport' | 'rejected' | 'saved' } | undefined
+    // 设置页、导航等也能报告错误。由它们接管的提示不再属于之前的投递。
+    const error = computed({ get: () => problem.value, set: (message: string) => {
+        feedback = undefined
+        problem.value = message
+    } })
+    const submission = useSubmission(conversationId, accepted)
     const { draft, selectedSkillIds, limit, deliveries, observeAccepted } = submission
     const exhausted = computed(() => run.value?.state === 'PAUSED' && run.value.requests >= run.value.allowance)
     const minLimit = computed(() => run.value?.state === 'PAUSED'
@@ -143,22 +149,36 @@ export function useWorkbench() {
     }
     const sending = new Set<string>()
     const retrying = reactive(new Set<string>())
-    let latestAttempt: symbol | undefined
+    function displayed(id: string, key: string) {
+        if (!disposed && conversationId.value === id && feedback?.conversation === id && feedback.requestId === key) {
+            return feedback
+        }
+    }
+    function accepted(id: string, key: string, ack?: Ack) {
+        const current = displayed(id, key)
+        if (!current || current.state === 'rejected' || current.state === 'saved' && !ack) return
+        current.state = 'saved'
+        problem.value = ''
+        notice.value = ack && !ack.runId ? '消息已保存，等待此对话继续' : '消息已保存'
+    }
     async function sendDelivery(id: string, frozen: ReturnType<typeof submission.freeze>, retry = false) {
         const key = frozen.body.requestId, attempts = retry ? retrying : sending
         if (attempts.has(key)) return false
-        const attempt = Symbol()
-        latestAttempt = attempt
         attempts.add(key)
-        error.value = ''; notice.value = ''
+        feedback = { conversation: id, requestId: key, state: 'sending' }
+        problem.value = ''; notice.value = ''
         try {
-            const ack = await submission.post(id, frozen)
-            if (!disposed && id === conversationId.value && latestAttempt === attempt) {
-                notice.value = ack && !ack.runId ? '消息已保存，等待此对话继续' : '消息已保存'
-            }
+            await submission.post(id, frozen)
             return true
         } catch (failure) {
-            if (!disposed && id === conversationId.value && latestAttempt === attempt) tell(failure)
+            const current = displayed(id, key)
+            const transport = isTransportError(failure)
+            if (current?.state === 'saved' && transport) return true
+            if (current && !(transport && current.state === 'rejected')) {
+                current.state = transport ? 'transport' : 'rejected'
+                problem.value = failure instanceof Error ? failure.message : String(failure)
+                notice.value = ''
+            }
             return false
         } finally {
             attempts.delete(key)
