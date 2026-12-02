@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { request } from './api'
+import { publicRead } from './publicRead'
 
 interface Package { name: string; version: string; arch: string; manual?: boolean; included?: boolean; origin?: string; command?: string }
 interface Inventory { initialized: boolean; stopped?: boolean; missing?: boolean; current?: number; latest: number; image?: string; latestImage?: string
     distribution?: string; rollback?: boolean; installed?: Package[]; packages?: Package[]; manualFiles?: string[] }
 interface Preview { package: Package; current: number; plan: string; dependencies: string[] }
 type Action = 'Restart' | 'Rebuild' | 'Rollback' | 'Check'
-const props = defineProps<{ project: string }>()
+const props = defineProps<{ project: string; revision?: number }>()
 const inventory = ref<Inventory>(), maintenance = ref(''), choice = ref<Action>(), preview = ref<Preview>()
 const busy = ref(''), notice = ref(''), confirmation = ref<HTMLButtonElement>(), panel = ref<HTMLDetailsElement>()
 const triggerLabel = ref('')
@@ -16,12 +17,16 @@ const base = computed(() => inventory.value?.installed?.filter(pkg => pkg.includ
 const url = computed(() => '/projects/' + props.project)
 const names: Record<Action, string> = { Restart: '重启此项目', Rebuild: '更换开发容器', Rollback: '回退到上一代', Check: '核对上次维护' }
 const revision = (n?: number) => n ? 'v' + n : '基础镜像'
-async function load() {
-    const [packages, state] = await Promise.all([request<Inventory>(url.value + '/tools'),
-        request<{operation: string}>(url.value + '/maintenance')])
+const environmentRead = publicRead(() => Promise.all([request<Inventory>(url.value + '/tools'),
+    request<{operation: string}>(url.value + '/maintenance')]), ([packages, state]) => {
     inventory.value = packages
     maintenance.value = state.operation
-}
+})
+const load = environmentRead.refresh
+onUnmounted(environmentRead.close)
+watch([() => props.revision, () => props.project], () => {
+    if (panel.value?.open) void load().catch(err => { notice.value = err.message })
+})
 async function perform(message: string, work: () => Promise<void>) {
     if (busy.value) return
     busy.value = message

@@ -2,6 +2,8 @@
 
 Vue 工作台从 `frontend/src/main.ts` 挂载 `ProjectWorkbench`，通过同源 `/api/workbench` 访问宿主上的 `WorkbenchApplication`。控制端只监听回环地址，并校验 Host 和浏览器来源。项目预览使用独立来源。
 
+每页使用 SSE 订阅当前对话的公开快照和已提交的增量，命令与分页输出继续使用 HTTP。[工作台状态订阅](decisions/0038-workbench-state-stream.md)
+
 | Maven 模块 | 职责 |
 | --- | --- |
 | `delveforge-application` | 定义 Run 状态、前台占用规则和能力端口，编排项目、对话、准入、恢复与上下文 |

@@ -1,4 +1,5 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { reconcile, subscribe, type Snapshot, type Update } from './conversationStream'
 import { request, type Ack, type Conversation, type Feed, type Foreground, type Project, type RuntimeSettings } from './api'
 
 const selectionKey = 'delveforge.workbench.selection'
@@ -37,36 +38,57 @@ export function useWorkbench() {
         ? Math.max(run.value.allowance, run.value.requests + (exhausted.value ? 1 : 0)) : 1)
     const validLimit = computed(() => limit.value === '' ? !exhausted.value
         : Number.isInteger(limit.value) && limit.value >= minLimit.value && limit.value <= 10000)
-    let navigation = 0, revision = 0, disposed = false
-    let timer: ReturnType<typeof setTimeout>
+    const reconnecting = ref(false), catalogRevision = ref(0), environmentRevision = ref(0)
+    let navigation = 0, projectsRevision = 0, disposed = false
+    let unsubscribe: (() => void) | undefined
     function tell(e: unknown) { error.value = e instanceof Error ? e.message : String(e) }
     function remember() { localStorage.setItem(selectionKey, JSON.stringify([projectId.value, conversationId.value])) }
 
-    async function refresh() {
-        const id = conversationId.value, sequence = ++revision
-        if (!id) return
-        try {
-            const next = await request<Feed>('/conversations/' + id)
-            if (disposed || sequence !== revision || id !== conversationId.value) return
-            feed.value = next
-            loading.value = false
-        } catch (e) {
-            if (!disposed && sequence === revision && id === conversationId.value) {
-                loading.value = false
-                tell(e)
-            }
+    function closeStream() {
+        unsubscribe?.()
+        unsubscribe = undefined
+        reconnecting.value = false
+    }
+
+    function navigationState(frame: Snapshot | Update) {
+        if (frame.projects) {
+            projectsRevision++
+            projects.value = frame.projects
         }
+        if (frame.conversations) conversations.value = frame.conversations
+    }
+
+    function openStream(id: string) {
+        let apply: ReturnType<typeof reconcile>
+        unsubscribe = subscribe(id, snapshot => {
+            const { projects: _projects, conversations: _conversations, ...view } = snapshot
+            navigationState(snapshot)
+            feed.value = view
+            apply = reconcile(feed.value)
+            loading.value = false
+            reconnecting.value = false
+            catalogRevision.value++
+            environmentRevision.value++
+        }, update => {
+            apply(update)
+            navigationState(update)
+            if (update.catalogChanged) catalogRevision.value++
+            if (update.environmentChanged) environmentRevision.value++
+        }, () => { reconnecting.value = true })
     }
     async function selectConversation(id: string) {
+        navigation++
+        closeStream()
         conversationId.value = id
         input.value = id ? sessionStorage.getItem(key('draft', id)) ?? '' : ''
         feed.value = blankFeed(id ? foregrounds.value : [])
         notice.value = ''; error.value = ''; limit.value = ''; loading.value = !!id
         if (id) sessionStorage.setItem(key('last', projectId.value), id)
         remember()
-        await refresh()
+        if (id) openStream(id)
     }
     async function selectProject(id: string, preferred = '') {
+        closeStream()
         const turn = ++navigation
         projectId.value = id; conversationId.value = ''; conversations.value = []
         input.value = ''; feed.value = blankFeed(id ? foregrounds.value : []); loading.value = !!id
@@ -83,21 +105,19 @@ export function useWorkbench() {
     async function load() {
         let selected: string[] = []
         try { selected = JSON.parse(localStorage.getItem(selectionKey) ?? '[]') || [] } catch { /* 使用默认项目。 */ }
+        const turn = navigation
         try {
-            projects.value = await request<Project[]>('/projects')
+            const list = await request<Project[]>('/projects')
+            if (disposed || turn !== navigation) return
+            projects.value = list
             const ready = projects.value.filter(p => p.state === 'READY')
             await selectProject(ready.find(p => p.id === selected[0])?.id || ready[0]?.id || '', selected[1])
-        } catch (e) { loading.value = false; tell(e) }
-    }
-    async function poll() {
-        await refresh()
-        if (!disposed) timer = setTimeout(poll, active.value || run.value?.state === 'QUEUED' || elsewhere.value ? 800 : 2500)
+        } catch (e) { if (!disposed && turn === navigation) { loading.value = false; tell(e) } }
     }
     onMounted(async () => {
         await Promise.all([load(), request<RuntimeSettings>('/settings').then(s => { settings.value = s }).catch(tell)])
-        if (!disposed) timer = setTimeout(poll, 800)
     })
-    onUnmounted(() => { disposed = true; clearTimeout(timer) })
+    onUnmounted(() => { disposed = true; closeStream() })
 
     async function action(f: () => Promise<void>, scope = conversationId.value): Promise<boolean> {
         if (pending.value) return false
@@ -109,7 +129,9 @@ export function useWorkbench() {
     function createProject(name: string, source: string) {
         return action(async () => {
             const p = await request<{id: string}>('/projects', { name: name.trim(), source: source.trim() || null })
-            projects.value = await request<Project[]>('/projects')
+            const revision = projectsRevision
+            const list = await request<Project[]>('/projects')
+            if (!disposed && revision === projectsRevision) projects.value = list
             let conversation = ''
             try {
                 const created = await request<{id: string}>('/projects/' + p.id + '/conversations', { title: '项目对话' })
@@ -150,7 +172,6 @@ export function useWorkbench() {
             if (draft.value.trim() === text) draft.value = ''
             if (delivery.requestLimit !== undefined) limit.value = ''
             notice.value = ack.runId ? '消息已保存' : '消息已保存，等待此对话继续'
-            await refresh()
         }, id)
     }
     function control(op: 'continue' | 'stop' | 'reconcile' | 'cancel-queue') {
@@ -159,10 +180,11 @@ export function useWorkbench() {
         return action(async () => {
             const path = op === 'continue' ? '/conversations/' + id + '/continue' : '/runs/' + current!.id + '/' + op
             await request(path, op === 'continue' && typeof limit.value === 'number' ? { requestLimit: limit.value } : {})
-            if (id === conversationId.value) { limit.value = ''; await refresh() }
+            if (id === conversationId.value) limit.value = ''
         })
     }
     return { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings,
         active, elsewhere, loading, pending, error, notice, draft, limit, exhausted, minLimit, validLimit,
+        reconnecting, catalogRevision, environmentRevision,
         selectProject, selectConversation, createProject, createConversation, send, control, action }
 }

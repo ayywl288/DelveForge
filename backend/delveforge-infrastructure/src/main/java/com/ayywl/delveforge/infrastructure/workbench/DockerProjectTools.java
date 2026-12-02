@@ -1,6 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.ProjectTools;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -22,9 +23,15 @@ import java.util.concurrent.TimeUnit;
 public final class DockerProjectTools implements ProjectTools {
     private final Path root;
     private final Path helper;
+    private final WorkbenchChanges changes;
     private final ObjectMapper json;
 
     public DockerProjectTools(Path root, ObjectMapper json) {
+        this(root, json, WorkbenchChanges.NONE);
+    }
+
+    public DockerProjectTools(Path root, ObjectMapper json, WorkbenchChanges changes) {
+        this.changes = changes;
         this.root = root.toAbsolutePath().normalize();
         this.json = json;
         Path repository = Path.of("").toAbsolutePath();
@@ -80,6 +87,7 @@ public final class DockerProjectTools implements ProjectTools {
             try {
                 json.writeValue(pending.toFile(), Map.of("releases", history));
                 Files.move(pending, registry, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                changes.changed(WorkbenchChanges.Part.INVENTORY, null);
             } finally {
                 Files.deleteIfExists(pending);
             }

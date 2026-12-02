@@ -2,6 +2,7 @@ package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.Workbench;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -51,6 +52,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     private final ProjectRuntime runtime;
     private final Map<String, Object> projectLocks = new ConcurrentHashMap<>();
     private final Workbench store;
+    private final WorkbenchChanges changes;
     private final int timeout;
     private DockerClient docker;
     private String endpoint;
@@ -65,7 +67,13 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
 
     public DockerDevelopmentEnvironment(Path root, ObjectMapper json, int timeout, int cpu, int memory, int pids,
             Workbench store) {
+        this(root, json, timeout, cpu, memory, pids, store, WorkbenchChanges.NONE);
+    }
+
+    public DockerDevelopmentEnvironment(Path root, ObjectMapper json, int timeout, int cpu, int memory, int pids,
+            Workbench store, WorkbenchChanges changes) {
         this.json = json;
+        this.changes = changes;
         this.timeout = timeout;
         this.store = store;
         runtime = new ProjectRuntime(root, json, cpu, memory, pids);
@@ -103,6 +111,9 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                                 + "。释放被占用的端口后重试，或显式重建并重新登记");
             }
             throw unavailable;
+        } finally {
+            // 外部维护可能只完成一部分；此时重新读取公开登记，不能只在成功返回时通知。
+            changes.changed(WorkbenchChanges.Part.ENVIRONMENT, project);
         }
     }
 
@@ -115,6 +126,8 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                 runtime.provision(project, Files.exists(directory.resolve("environment.json")) ? "Recover" : "Ensure");
             } catch (RuntimeException unresolved) {
                 return false;
+            } finally {
+                changes.changed(WorkbenchChanges.Part.ENVIRONMENT, project);
             }
         }
         try (var channel = FileChannel.open(directory.resolve("provision.lock"), StandardOpenOption.WRITE);

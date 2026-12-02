@@ -17,7 +17,11 @@ public interface Workbench {
             long observed,
             boolean stop) {}
 
-    record Ack(long sequence, String runId, boolean newlyStarted) {}
+    record Ack(long sequence, String runId, boolean newlyStarted, String requestId, String messageId) {
+        public Ack(long sequence, String runId, boolean newlyStarted) {
+            this(sequence, runId, newlyStarted, null, null);
+        }
+    }
 
     record Call(
             String id,

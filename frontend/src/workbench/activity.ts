@@ -1,3 +1,4 @@
+import { messageKey } from './conversationStream'
 import { previews, proposedTools, receipt, type ActiveTool, type Feed, type Message, type Receipt } from './api'
 
 export interface ToolActivity {
@@ -31,6 +32,7 @@ function argumentsOf(raw: string): Record<string, unknown> {
 // 回执匹配此前同一 Run 的提议。提供方可在后续轮次重复使用调用 ID。
 export function timeline(feed: Feed, presentation = previewPresentation(feed.messages, feed.activePreviewRouteIds)): Entry[] {
     const entries: Entry[] = []
+    const proposals = new Map<string, ToolActivity>()
     const waiting = new Map<string, ToolActivity[]>()
     const live = new Map((feed.activeTools ?? []).map(tool =>
         [JSON.stringify([tool.run_id, tool.assistant_seq, tool.provider_id]), tool]))
@@ -38,9 +40,12 @@ export function timeline(feed: Feed, presentation = previewPresentation(feed.mes
         if (m.role === 'tool') {
             const result = receipt(m)
             const queue = waiting.get(JSON.stringify([m.run_id, m.provider_id]))
-            const activity = queue?.shift()
+            const activity = m.assistant_seq == null ? queue?.[0]
+                : proposals.get(JSON.stringify([m.run_id, m.assistant_seq, m.provider_id]))
             if (activity) {
                 activity.result = result
+                const at = queue?.indexOf(activity) ?? -1
+                if (queue && at >= 0) queue.splice(at, 1)
             } else {
                 entries.push({ kind: 'tool', key: 'receipt-' + m.seq, name: m.tool_name || '工具',
                     runId: m.run_id, values: {}, arguments: '', result })
@@ -49,13 +54,14 @@ export function timeline(feed: Feed, presentation = previewPresentation(feed.mes
         }
         const calls = proposedTools(m)
         if (m.text) {
-            entries.push({ kind: 'message', key: m.role + '-' + m.seq, message: m,
+            entries.push({ kind: 'message', key: messageKey(m), message: m,
                 accompaniesTools: m.role === 'assistant' && calls.length > 0 })
         }
         for (const call of calls) {
             const key = JSON.stringify([m.run_id, m.seq, call.id])
             const row: ToolActivity = { kind: 'tool', key, name: call.name, arguments: call.arguments,
                 values: argumentsOf(call.arguments), live: live.get(key), runId: m.run_id }
+            proposals.set(key, row)
             live.delete(key)
             const lookup = JSON.stringify([m.run_id, call.id])
             if (!waiting.has(lookup)) waiting.set(lookup, [])

@@ -5,6 +5,7 @@ import com.ayywl.delveforge.application.agent.AgentException;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.ConversationContext;
 import com.ayywl.delveforge.application.workbench.Workbench;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Choice;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
@@ -27,6 +28,7 @@ import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -104,6 +106,29 @@ class RunModelPersistenceTest {
         assertEquals(original, store.runModel(queued));
         assertThrows(org.springframework.dao.DataAccessException.class, () ->
                 new JdbcTemplate(database()).update("UPDATE run SET model_config='{}' WHERE id=?", queued));
+    }
+
+    @Test
+    void modelConfigurationPublishesOnlyChangesIncludingPersistedNegativeEvidence() {
+        migrate("latest");
+        var changes = new ArrayList<WorkbenchChanges.Change>();
+        var jdbc = new JdbcTemplate(database());
+        var models = models();
+        var credentials = new ProviderCredentials(jdbc, env::get,
+                (part, scope, key) -> changes.add(new WorkbenchChanges.Change(part, scope, key)));
+        var catalog = new WorkbenchChanges.Change(WorkbenchChanges.Part.CATALOG, null, null);
+        var config = models.freeze(deepseek);
+        credentials.recordValidation(config, false);
+        assertEquals(List.of(catalog), changes);
+        assertThrows(WorkbenchRejection.class, () -> models.freeze(deepseek));
+        credentials.recordValidation(config, false);
+        assertEquals(List.of(catalog), changes);
+        changes.clear();
+        credentials.save(ProviderFamily.DEEPSEEK, "global", "", "fixture-only");
+        assertThrows(WorkbenchRejection.class, () -> credentials.recordValidation(config, true));
+        credentials.delete(ProviderFamily.DEEPSEEK);
+        credentials.delete(ProviderFamily.DEEPSEEK);
+        assertEquals(List.of(catalog, catalog), changes);
     }
 
     @Test

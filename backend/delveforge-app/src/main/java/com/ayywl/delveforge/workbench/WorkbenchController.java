@@ -172,33 +172,6 @@ public final class WorkbenchController {
                 "id", store.conversation(project, ConversationAgent.required(title.title(), 160)));
     }
 
-    public record Foreground(String projectId, String conversationId, String state) {}
-
-    public record ConversationView(List<Map<String, Object>> messages, List<Map<String, Object>> runs,
-            List<Map<String, Object>> activeTools, List<Foreground> foregrounds, WorkbenchModels.Choice model,
-            WorkbenchModels.View modelInfo, List<String> activePreviewRouteIds) {}
-
-    @GetMapping("/conversations/{id}")
-    public ConversationView conversation(@PathVariable String id) {
-        var foreground = store.owners().stream()
-                .map(run -> new Foreground(run.projectId(), run.conversationId(), run.state().name()))
-                .toList();
-        var frozen = store.activeModel(id);
-        var choice = frozen == null ? store.modelChoice(id) : frozen.choice();
-        WorkbenchModels.View info = null;
-        if (frozen != null) {
-            info = model.describe(frozen);
-        } else {
-            try {
-                info = model.preview(choice);
-            } catch (WorkbenchRejection unknownModel) {
-                // 已退役的选择仍可展示历史；用户可以选择其他可用模型。
-            }
-        }
-        return new ConversationView(store.timeline(id), store.runs(id), store.activeTools(id), foreground, choice, info,
-                agent.activePreviewRouteIds(id).orElse(null));
-    }
-
     @PostMapping("/conversations/{id}/messages")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Workbench.Ack receive(@PathVariable String id, @RequestBody Message input) {

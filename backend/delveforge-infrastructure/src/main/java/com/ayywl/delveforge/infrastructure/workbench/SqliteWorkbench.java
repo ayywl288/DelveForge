@@ -3,6 +3,8 @@ package com.ayywl.delveforge.infrastructure.workbench;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.Workbench;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges.Part;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection.Kind;
@@ -40,6 +42,9 @@ public final class SqliteWorkbench implements Workbench {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final ObjectMapper json;
+    private final TransactionTemplate reads;
+    private final CommittedChanges changes;
+    private final PublicTimeline publicTimeline;
     private final Object writes = new Object();
 
     public SqliteWorkbench(DataSource source, ObjectMapper json) {
@@ -51,12 +56,21 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     public SqliteWorkbench(DataSource source, ObjectMapper json, int capacity, WorkbenchModels models) {
+        this(source, json, capacity, models, WorkbenchChanges.NONE);
+    }
+
+    public SqliteWorkbench(DataSource source, ObjectMapper json, int capacity, WorkbenchModels models,
+            WorkbenchChanges sink) {
         this.models = models;
+        changes = new CommittedChanges(sink);
         if (capacity < 1 || capacity > 64) {
             throw new IllegalArgumentException("并发 Run 上限须在 1 到 64 之间");
         }
         jdbc = new JdbcTemplate(source);
         transactions = new TransactionTemplate(new DataSourceTransactionManager(source));
+        reads = new TransactionTemplate(new DataSourceTransactionManager(source));
+        reads.setReadOnly(true);
+        publicTimeline = new PublicTimeline(jdbc, json);
         this.json = json;
         jdbc.update("UPDATE workbench_capacity SET slots=? WHERE id=1", capacity);
         if (models != null && count("SELECT count(*) FROM run WHERE model_config IS NULL AND ("
@@ -76,6 +90,11 @@ public final class SqliteWorkbench implements Workbench {
         synchronized (writes) {
             return transactions.execute(status -> operation.get());
         }
+    }
+
+    /** 所有公开 SELECT（含同 DataSource 的模型元数据）共享一个 WAL 读快照。 */
+    public <T> T readSnapshot(Supplier<T> read) {
+        return reads.execute(status -> read.get());
     }
 
     private static String now() {
@@ -125,7 +144,12 @@ public final class SqliteWorkbench implements Workbench {
                 throw new WorkbenchRejection(Kind.BUSY, "当前任务已锁定模型。请先完成或结束任务。");
             }
             models.freeze(choice);
-            return jdbc.update("UPDATE conversation SET model_choice=? WHERE id=?", encode(choice), conversation);
+            String value = encode(choice);
+            if (jdbc.update("UPDATE conversation SET model_choice=? WHERE id=? AND model_choice IS NOT ?",
+                    value, conversation, value) != 0) {
+                changes.mark(Part.MODEL, conversation);
+            }
+            return null;
         });
     }
 
@@ -162,20 +186,16 @@ public final class SqliteWorkbench implements Workbench {
                                 name,
                                 source,
                                 now()));
+        changes.mark(Part.PROJECTS, null);
         return project;
     }
 
     @Override
     public void projectResult(String id, String workcopy, String error) {
-        tx(
-                () ->
-                        jdbc.update(
-                                "UPDATE project SET state=?,workcopy=?,detail=? WHERE id=? AND"
-                                        + " state='IMPORTING'",
-                                error == null ? "READY" : "FAILED",
-                                workcopy,
-                                error,
-                                id));
+        if (tx(() -> jdbc.update("UPDATE project SET state=?,workcopy=?,detail=? WHERE id=? AND state='IMPORTING'",
+                error == null ? "READY" : "FAILED", workcopy, error, id)) != 0) {
+            changes.mark(Part.PROJECTS, null);
+        }
     }
 
     @Override
@@ -200,6 +220,7 @@ public final class SqliteWorkbench implements Workbench {
                             project,
                             name,
                             now());
+                    changes.mark(Part.CONVERSATIONS, project);
                     return conversation;
                 });
     }
@@ -255,6 +276,7 @@ public final class SqliteWorkbench implements Workbench {
             if (added == 0) {
                 throw new WorkbenchRejection(Kind.BUSY, "该项目已有环境操作，请先核对上一次维护");
             }
+            changes.mark(Part.ENVIRONMENT, project);
             return null;
         });
     }
@@ -280,14 +302,21 @@ public final class SqliteWorkbench implements Workbench {
             if (!current.state().ownsForeground() || !maintenance(current.projectId()).isEmpty()) {
                 return false;
             }
-            return jdbc.update("UPDATE run SET state='RECONCILING',detail='正在核对原前台执行',ended_at=NULL WHERE id=?",
+            boolean changed = jdbc.update("UPDATE run SET state='RECONCILING',detail='正在核对原前台执行',ended_at=NULL"
+                    + " WHERE id=? AND (state!='RECONCILING' OR detail IS NOT '正在核对原前台执行' OR ended_at IS NOT NULL)",
                     id) == 1;
+            if (changed) {
+                changedState(current.conversationId(), id, current.state() != RunState.RECONCILING);
+            }
+            return true;
         });
     }
 
     @Override
     public void unlockEnvironment(String project) {
-        tx(() -> jdbc.update("DELETE FROM project_maintenance WHERE project_id=?", project));
+        if (tx(() -> jdbc.update("DELETE FROM project_maintenance WHERE project_id=?", project)) != 0) {
+            changes.mark(Part.ENVIRONMENT, project);
+        }
     }
 
     @Override
@@ -296,7 +325,7 @@ public final class SqliteWorkbench implements Workbench {
                 String.class, project).stream().findFirst().orElse("");
     }
 
-    private String projectOf(String conversation) {
+    public String projectOf(String conversation) {
         return jdbc
                 .query(
                         "SELECT project_id FROM conversation WHERE id=?",
@@ -323,6 +352,7 @@ public final class SqliteWorkbench implements Workbench {
                 now(),
                 allowance,
                 nextOrder(), config);
+        changedState(conversation, run, false);
         return run;
     }
 
@@ -344,7 +374,8 @@ public final class SqliteWorkbench implements Workbench {
                                     requestLimit);
                     var accepted =
                             jdbc.queryForMap(
-                                    "SELECT seq,text,acknowledged_run,request_limit FROM input WHERE"
+                                    "SELECT seq,text,acknowledged_run,request_limit,"
+                                            + publicTimeline.ackIdentityColumn() + " FROM input WHERE"
                                             + " conversation_id=? AND request_id=?",
                                     conversation,
                                     requestId);
@@ -353,20 +384,22 @@ public final class SqliteWorkbench implements Workbench {
                         throw new WorkbenchRejection(Kind.BUSY, "同一消息 ID 已用于不同内容");
                     }
                     long seq = ((Number) accepted.get("seq")).longValue();
+                    String messageId = (String) accepted.get("messageId");
                     if (added == 0) {
-                        return new Ack(seq, (String) accepted.get("acknowledged_run"), false);
+                        return new Ack(seq, (String) accepted.get("acknowledged_run"), false, requestId, messageId);
                     }
+                    changes.mark(Part.INPUTS, conversation);
                     var existing = jdbc.query("SELECT * FROM run WHERE conversation_id=? AND ("
                                     + OWNS + " OR state IN ('QUEUED','PAUSED')) ORDER BY rowid DESC LIMIT 1",
                             SqliteWorkbench::readRun, conversation);
                     if (!existing.isEmpty()) {
                         Run run = existing.getFirst();
                         jdbc.update("UPDATE input SET acknowledged_run=? WHERE seq=?", run.id(), seq);
-                        return new Ack(seq, run.id(), false);
+                        return new Ack(seq, run.id(), false, requestId, messageId);
                     }
                     String run = enqueue(conversation, project, pendingLimit(conversation, defaultLimit));
                     jdbc.update("UPDATE input SET acknowledged_run=? WHERE seq=?", run, seq);
-                    return new Ack(seq, run, claim(run).isPresent());
+                    return new Ack(seq, run, claim(run).isPresent(), requestId, messageId);
                 });
     }
 
@@ -386,7 +419,16 @@ public final class SqliteWorkbench implements Workbench {
         }
         String id = candidates.getFirst();
         jdbc.update("UPDATE run SET state='RUNNING',detail=NULL WHERE id=? AND state='QUEUED'", id);
+        changedState(run(id).conversationId(), id, true);
         return Optional.of(id);
+    }
+
+    private void changedState(String conversation, String id, boolean ownershipChanged) {
+        changes.mark(Part.RUN, conversation, id);
+        changes.mark(Part.MODEL, conversation);
+        if (ownershipChanged) {
+            changes.mark(Part.FOREGROUNDS, null);
+        }
     }
 
     @Override
@@ -405,8 +447,8 @@ public final class SqliteWorkbench implements Workbench {
                     """, String.class);
             for (String conversation : waiting) {
                 String id = enqueue(conversation, projectOf(conversation), pendingLimit(conversation, defaultLimit));
-                jdbc.update("UPDATE input SET acknowledged_run=? WHERE conversation_id=? AND consumed=0",
-                        id, conversation);
+                jdbc.update("UPDATE input SET acknowledged_run=? WHERE conversation_id=? AND consumed=0"
+                        + " AND acknowledged_run IS NULL", id, conversation);
             }
             return null;
         });
@@ -441,6 +483,7 @@ public final class SqliteWorkbench implements Workbench {
                 }
                 jdbc.update("UPDATE run SET state='QUEUED',environment_kind='PROJECT',detail=NULL,"
                         + "allowance=?,queue_order=? WHERE id=?", limit, nextOrder(), id);
+                changedState(conversation, id, false);
                 claim(id);
                 return id;
             }
@@ -449,7 +492,8 @@ public final class SqliteWorkbench implements Workbench {
                 throw new WorkbenchRejection(Kind.BUSY, "当前对话没有可继续的待处理任务");
             }
             String id = enqueue(conversation, project, newLimit == null ? pendingLimit(conversation, defaultLimit) : newLimit);
-            jdbc.update("UPDATE input SET acknowledged_run=? WHERE conversation_id=? AND consumed=0", id, conversation);
+            jdbc.update("UPDATE input SET acknowledged_run=? WHERE conversation_id=? AND consumed=0"
+                    + " AND acknowledged_run IS NULL", id, conversation);
             claim(id);
             return id;
         });
@@ -463,6 +507,7 @@ public final class SqliteWorkbench implements Workbench {
                 throw new WorkbenchRejection(Kind.BUSY, "任务已离开队列，请刷新状态");
             }
             Run run = run(id);
+            changedState(run.conversationId(), id, false);
             archivePendingInputs(run);
             record(run, "assistant", "用户已取消排队，本轮任务未执行。", "[]", null, null, null);
             return null;
@@ -472,9 +517,13 @@ public final class SqliteWorkbench implements Workbench {
     private void archivePendingInputs(Run run) {
         for (var input : jdbc.queryForList("SELECT seq,text FROM input WHERE conversation_id=? AND consumed=0 ORDER BY seq",
                 run.conversationId())) {
-            record(run, "user", (String) input.get("text"), "[]", null, null, null);
-            jdbc.update("UPDATE input SET consumed=1 WHERE seq=?", input.get("seq"));
+            consumeInput(run, input);
         }
+    }
+
+    private void consumeInput(Run run, Map<String, Object> input) {
+        long recordSeq = record(run, "user", (String) input.get("text"), "[]", null, null, null);
+        publicTimeline.markConsumed(input.get("seq"), recordSeq);
     }
 
     private int pendingLimit(String conversation, int defaultLimit) {
@@ -504,6 +553,7 @@ public final class SqliteWorkbench implements Workbench {
                 name,
                 reasoning,
                 now());
+        changes.mark(Part.RECORDS, run.conversationId());
         return count("SELECT last_insert_rowid()");
     }
 
@@ -536,9 +586,7 @@ public final class SqliteWorkbench implements Workbench {
                                         "SELECT seq,text FROM input WHERE conversation_id=? AND"
                                                 + " consumed=0 ORDER BY seq",
                                         run.conversationId())) {
-                            record(run, "user", (String) input.get("text"), "[]", null, null, null);
-                            jdbc.update(
-                                    "UPDATE input SET consumed=1 WHERE seq=?", input.get("seq"));
+                            consumeInput(run, input);
                             jdbc.update(
                                     "UPDATE run SET observed_input=? WHERE id=?",
                                     input.get("seq"),
@@ -601,12 +649,16 @@ public final class SqliteWorkbench implements Workbench {
                                             + " state='RUNNING' AND stop=0 AND requests<allowance",
                                     id)
                             == 1) {
+                        changes.mark(Part.RUN, run(id).conversationId(), id);
                         return true;
                     }
-                    jdbc.update(
+                    int paused = jdbc.update(
                             "UPDATE run SET state='PAUSED', detail='已达到本任务的模型请求总上限' WHERE id=? AND"
                                     + " state='RUNNING' AND stop=0",
                             id);
+                    if (paused != 0) {
+                        changedState(run(id).conversationId(), id, true);
+                    }
                     return false;
                 });
     }
@@ -661,6 +713,7 @@ public final class SqliteWorkbench implements Workbench {
                                 "UPDATE run SET state='COMPLETED',ended_at=? WHERE id=?",
                                 now(),
                                 id);
+                        changedState(run.conversationId(), id, true);
                     }
                     return true;
                 });
@@ -718,21 +771,30 @@ public final class SqliteWorkbench implements Workbench {
                     if (!currentDecision(run)) {
                         return false;
                     }
-                    return jdbc.update(
-                                    "UPDATE invocation SET state='ADMITTED' WHERE id=? AND run_id=? AND state='PREPARED'",
-                                    call.id(), run.id())
-                            == 1;
+                    boolean admitted = jdbc.update("UPDATE invocation SET state='ADMITTED'"
+                            + " WHERE id=? AND run_id=? AND state='PREPARED'", call.id(), run.id()) == 1;
+                    if (admitted) {
+                        changes.mark(Part.TOOLS, run.conversationId(), call.id());
+                    }
+                    return admitted;
                 });
     }
 
     @Override
     public boolean admitHost(Call call) {
-        return tx(() -> currentDecision(run(call.runId())) && jdbc.update("""
+        return tx(() -> {
+            Run run = run(call.runId());
+            boolean admitted = currentDecision(run) && jdbc.update("""
                 UPDATE invocation SET state='ADMITTED'
                 WHERE id=? AND run_id=? AND name IN ('Lookup','Preview') AND state='PROPOSED' AND id=(
                     SELECT id FROM invocation WHERE run_id=? AND state!='FINISHED'
                     ORDER BY assistant_seq,position LIMIT 1)
-                """, call.id(), call.runId(), call.runId()) == 1);
+                """, call.id(), call.runId(), call.runId()) == 1;
+            if (admitted) {
+                changes.mark(Part.TOOLS, run.conversationId(), call.id());
+            }
+            return admitted;
+        });
     }
 
     @Override
@@ -792,6 +854,7 @@ public final class SqliteWorkbench implements Workbench {
                 if (changed != 1) {
                     throw new WorkbenchRejection(Kind.MISSING, "当前项目预览环境没有这条有效路由");
                 }
+                changes.mark(Part.PREVIEWS, run.projectId());
             }
             return previewChange(call).orElseThrow();
         });
@@ -824,13 +887,14 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public void capture(String id, String channel, byte[] bytes) {
-        tx(
-                () ->
-                        jdbc.update(
-                                "INSERT INTO captured(invocation_id,channel,bytes) VALUES(?,?,?)",
-                                id,
-                                channel,
-                                bytes));
+        tx(() -> {
+            jdbc.update("INSERT INTO captured(invocation_id,channel,bytes) VALUES(?,?,?)", id, channel, bytes);
+            jdbc.query("SELECT r.conversation_id FROM invocation i JOIN run r ON r.id=i.run_id"
+                    + " WHERE i.id=? AND i.state='ADMITTED'", row -> {
+                changes.mark(Part.TOOLS, row.getString(1), id);
+            }, id);
+            return null;
+        });
     }
 
     @Override
@@ -885,7 +949,12 @@ public final class SqliteWorkbench implements Workbench {
                 WHERE id=? AND run_id=? AND state!='FINISHED'
                 """, text, exit, gap, call.id(), call.runId());
         if (changed != 0) {
-            record(run(call.runId()), "tool", text, "[]", call.providerId(), call.name(), null);
+            Run run = run(call.runId());
+            record(run, "tool", text, "[]", call.providerId(), call.name(), null);
+            changes.mark(Part.TOOLS, run.conversationId(), call.id());
+            if ("Preview".equals(call.name())) {
+                changes.mark(Part.PREVIEWS, run.projectId());
+            }
         }
         return changed != 0;
     }
@@ -902,6 +971,9 @@ public final class SqliteWorkbench implements Workbench {
                         archivePendingInputs(current);
                         record(current, "assistant", "用户已结束暂停的任务。", "[]", null, null, null);
                     }
+                    if (current.state() == RunState.RUNNING || current.state() == RunState.PAUSED) {
+                        changedState(current.conversationId(), run, current.state() == RunState.RUNNING);
+                    }
                     return jdbc.update(
                             "UPDATE run SET stop=1,ended_at=CASE WHEN state='PAUSED' THEN ? ELSE"
                                 + " ended_at END,state=CASE WHEN state='PAUSED' THEN 'STOPPED' WHEN"
@@ -915,19 +987,31 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public void state(String id, RunState state, String detail) {
-        tx(
-                () ->
-                        jdbc.update(
-                                "UPDATE run SET state=?,detail=?,ended_at=? WHERE id=? AND " + OWNS,
-                                state.name(),
-                                detail,
-                                state.ownsForeground() || state == RunState.PAUSED ? null : now(),
-                                id));
+        tx(() -> {
+            var owners = jdbc.query("SELECT * FROM run WHERE id=? AND " + OWNS, SqliteWorkbench::readRun, id);
+            if (owners.isEmpty()) {
+                return null;
+            }
+            Run current = owners.getFirst();
+            if (jdbc.update("UPDATE run SET state=?,detail=?,ended_at=? WHERE id=? AND " + OWNS
+                    + " AND (state!=? OR detail IS NOT ?)", state.name(), detail,
+                    state.ownsForeground() || state == RunState.PAUSED ? null : now(), id, state.name(), detail) != 0) {
+                changedState(current.conversationId(), id, current.state() != state);
+            }
+            return null;
+        });
     }
 
     @Override
     public void usage(String run, long tokens) {
-        tx(() -> jdbc.update("UPDATE run SET tokens=tokens+? WHERE id=?", tokens, run));
+        if (tokens != 0) {
+            tx(() -> {
+                if (jdbc.update("UPDATE run SET tokens=tokens+? WHERE id=?", tokens, run) != 0) {
+                    changes.mark(Part.RUN, run(run).conversationId(), run);
+                }
+                return null;
+            });
+        }
     }
 
     @Override
@@ -981,40 +1065,47 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public List<Map<String, Object>> timeline(String conversation) {
-        return jdbc.queryForList(
-                "SELECT seq,run_id,role,text,calls,provider_id,tool_name,recorded_at FROM record"
-                        + " WHERE conversation_id=? UNION ALL SELECT"
-                        + " seq,NULL,'pending',text,'[]',NULL,NULL,accepted_at FROM input WHERE"
-                        + " conversation_id=? AND consumed=0 ORDER BY recorded_at,seq",
-                conversation,
-                conversation);
+        return publicTimeline.all(conversation);
     }
+
+    public List<Map<String, Object>> recordsAfter(String conversation, long seq, int limit) {
+        return publicTimeline.records(conversation, seq, limit);
+    }
+
+    public List<Map<String, Object>> pendingAfter(String conversation, long seq, int limit) {
+        return publicTimeline.pending(conversation, seq, limit);
+    }
+
+    private static final String PUBLIC_RUN =
+            "SELECT id,state,detail,started_at,ended_at,requests,tokens,allowance FROM run WHERE conversation_id=?";
 
     @Override
     public List<Map<String, Object>> runs(String conversation) {
-        return jdbc.queryForList(
-                "SELECT id,state,detail,started_at,ended_at,requests,tokens,allowance FROM run "
-                        + "WHERE conversation_id=? ORDER BY started_at DESC",
-                conversation);
+        return jdbc.queryForList(PUBLIC_RUN + " ORDER BY started_at DESC", conversation);
+    }
+
+    public Map<String, Object> publicRun(String conversation, String runId) {
+        return jdbc.queryForMap(PUBLIC_RUN + " AND id=?", conversation, runId);
     }
 
     @Override
     public void interruptImports() {
-        tx(
-                () ->
-                        jdbc.update(
-                                "UPDATE project SET state='FAILED',detail='上次导入被中断，请重新导入' WHERE"
-                                        + " state='IMPORTING'"));
+        if (tx(() -> jdbc.update("UPDATE project SET state='FAILED',detail='上次导入被中断，请重新导入'"
+                + " WHERE state='IMPORTING'")) != 0) {
+            changes.mark(Part.PROJECTS, null);
+        }
     }
 
     @Override
     public List<Map<String, Object>> activeTools(String conversation) {
-        var rows =
-                jdbc.queryForList(
-                        "SELECT i.id,i.run_id,i.assistant_seq,i.provider_id,i.name,i.state "
-                                + "FROM invocation i JOIN run r ON i.run_id=r.id "
-                                + "WHERE r.conversation_id=? AND i.state='ADMITTED'",
-                        conversation);
+        return activeTools(conversation, null);
+    }
+
+    public List<Map<String, Object>> activeTools(String conversation, String invocation) {
+        String query = "SELECT i.id,i.run_id,i.assistant_seq,i.provider_id,i.name,i.state "
+                + "FROM invocation i JOIN run r ON i.run_id=r.id WHERE r.conversation_id=? AND i.state='ADMITTED'";
+        var rows = invocation == null ? jdbc.queryForList(query, conversation)
+                : jdbc.queryForList(query + " AND i.id=?", conversation, invocation);
         for (var row : rows) {
             row.put(
                     "frames",

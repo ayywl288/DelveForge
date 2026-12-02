@@ -93,11 +93,17 @@ public final class ConversationAgent implements AutoCloseable {
     /** 快捷入口按已登记代次和回环端口筛选。维护或登记不明时只展示历史记录。 */
     public Optional<List<String>> activePreviewRouteIds(String conversation) {
         List<Workbench.ConversationPreview> previews = store.conversationPreviews(conversation);
+        boolean maintaining = !previews.isEmpty() && !store.maintenance(previews.getFirst().project()).isEmpty();
+        return activePreviewRouteIds(previews, maintaining);
+    }
+
+    /** 从短读事务取得候选和维护标志后，单独核对宿主登记。 */
+    public Optional<List<String>> activePreviewRouteIds(List<Workbench.ConversationPreview> previews, boolean maintaining) {
         if (previews.isEmpty()) {
             return Optional.of(List.of());
         }
         String project = previews.getFirst().project();
-        if (!store.maintenance(project).isEmpty()) {
+        if (maintaining) {
             return Optional.empty();
         }
         return environment.registeredPreviewTarget(project).map(target -> previews.stream()

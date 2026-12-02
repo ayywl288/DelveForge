@@ -15,17 +15,21 @@ import WorkbenchNavigation from './WorkbenchNavigation.vue'
 import { previewPresentation, recordedChanges, timeline } from './activity'
 import { request, stateText, type ModelCatalog, type ModelChoice } from './api'
 import { useWorkbench } from './useWorkbench'
+import { publicRead } from './publicRead'
 
 const { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
-    loading, pending, error, notice, draft, limit, exhausted, minLimit, validLimit, selectProject, selectConversation,
+    loading, pending, error, notice, draft, limit, exhausted, minLimit, validLimit, reconnecting,
+    catalogRevision, environmentRevision, selectProject, selectConversation,
     createProject, createConversation, send, control, action } = useWorkbench()
 const catalog = ref<ModelCatalog>({ providers: [], models: [] })
 const conversationSettings = computed(() => settings.value && ({ ...settings.value, ...feed.value.modelInfo }))
 const settingsProvider = ref('deepseek')
 const locked = computed(() => !!run.value && !['COMPLETED', 'STOPPED', 'FAILED'].includes(run.value.state))
-async function refreshCatalog() { catalog.value = await request<ModelCatalog>('/models') }
+const catalogRead = publicRead(() => request<ModelCatalog>('/models'), value => { catalog.value = value })
+const refreshCatalog = catalogRead.refresh
+watch(catalogRevision, () => loadCatalog())
+onUnmounted(catalogRead.close)
 function loadCatalog() { void refreshCatalog().catch(e => { error.value = e.message }) }
-onMounted(loadCatalog)
 function providerSettings(provider: string) { settingsProvider.value = provider; panel.value = 'model'; loadCatalog() }
 async function chooseModel(choice: ModelChoice) {
     const id = conversationId.value, previous = feed.value.model
@@ -33,7 +37,6 @@ async function chooseModel(choice: ModelChoice) {
         await request('/conversations/' + id + '/model', choice)
         if (previous) rememberModel(previous)
         rememberModel(choice)
-        if (id === conversationId.value) feed.value = { ...feed.value, model: choice }
     })
 }
 const previews = computed(() => previewPresentation(feed.value.messages, feed.value.activePreviewRouteIds))
@@ -116,6 +119,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                 <AppearanceSwitcher />
             </div></header>
             <div v-if="error && !panel" class="error-banner" role="alert">{{ error }}<button class="icon-btn" aria-label="关闭提示" @click="error = ''"><Icon name="close" /></button></div>
+            <p v-if="reconnecting" class="muted" role="status">正在重新连接对话…</p>
             <section v-if="!conversation" class="welcome-page">
                 <div v-if="loading" role="status" class="muted">正在载入工作台…</div>
                 <div v-else class="welcome">
@@ -169,7 +173,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             </form>
             <ProviderSettings v-if="panel === 'model'" :catalog="catalog" :initial="settingsProvider"
                 :choice="feed.model" :refresh="refreshCatalog" />
-            <WorkbenchDetails v-if="panel === 'model' || panel === 'workspace'" :mode="panel" :project="project" :changes="changes" :previews="links" :settings="conversationSettings" :run="run" :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />
+            <WorkbenchDetails v-if="panel === 'model' || panel === 'workspace'" :mode="panel" :project="project" :environment-revision="environmentRevision" :changes="changes" :previews="links" :settings="conversationSettings" :run="run" :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />
         </WorkbenchDialog>
     </div>
 </template>

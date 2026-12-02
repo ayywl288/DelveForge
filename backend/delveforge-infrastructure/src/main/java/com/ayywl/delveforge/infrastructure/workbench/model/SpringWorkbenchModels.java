@@ -4,6 +4,7 @@ import com.ayywl.delveforge.application.agent.AgentContextBudget;
 import com.ayywl.delveforge.application.agent.AgentException;
 import com.ayywl.delveforge.application.agent.AgentModelFailure;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -35,10 +36,16 @@ public final class SpringWorkbenchModels implements WorkbenchModels {
     public SpringWorkbenchModels(DataSource source, ObjectMapper json, Path root, Choice initial,
             AgentContextBudget ceiling, Duration timeout, int requestBytes, int responseBytes,
             Function<String, String> environment) {
+        this(source, json, root, initial, ceiling, timeout, requestBytes, responseBytes, environment, WorkbenchChanges.NONE);
+    }
+
+    public SpringWorkbenchModels(DataSource source, ObjectMapper json, Path root, Choice initial,
+            AgentContextBudget ceiling, Duration timeout, int requestBytes, int responseBytes,
+            Function<String, String> environment, WorkbenchChanges changes) {
         jdbc = new JdbcTemplate(source);
-        credentials = new ProviderCredentials(jdbc, environment);
+        credentials = new ProviderCredentials(jdbc, environment, changes);
         credentials.removeInactiveEnvironmentChecks();
-        metadata = new WorkbenchCatalog(root, json);
+        metadata = new WorkbenchCatalog(root, json, changes);
         this.initial = initial;
         this.ceiling = ceiling;
         this.requestBytes = requestBytes;

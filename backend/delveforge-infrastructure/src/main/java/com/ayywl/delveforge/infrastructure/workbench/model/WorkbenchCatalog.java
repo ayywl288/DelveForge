@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench.model;
 
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Model;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -24,12 +25,18 @@ import java.util.Map;
 final class WorkbenchCatalog {
     private static final int MAX_BYTES = 32 * 1024 * 1024;
     private final ObjectMapper json;
+    private final WorkbenchChanges changes;
     private final Path cache;
     private final Map<String, Model> builtin;
     private volatile Map<String, Model> current;
     private Instant nextRefresh = Instant.MIN;
 
     WorkbenchCatalog(Path root, ObjectMapper json) {
+        this(root, json, WorkbenchChanges.NONE);
+    }
+
+    WorkbenchCatalog(Path root, ObjectMapper json, WorkbenchChanges changes) {
+        this.changes = changes;
         this.json = json;
         cache = root.resolve("models-dev.json");
         try (var input = WorkbenchCatalog.class.getResourceAsStream("/workbench-models.json")) {
@@ -81,7 +88,10 @@ final class WorkbenchCatalog {
                 } finally {
                     Files.deleteIfExists(temp);
                 }
-                current = models;
+                if (!models.equals(current)) {
+                    current = models;
+                    changes.changed(WorkbenchChanges.Part.CATALOG, null);
+                }
                 synchronized (this) {
                     nextRefresh = Instant.now().plus(Duration.ofHours(24));
                 }

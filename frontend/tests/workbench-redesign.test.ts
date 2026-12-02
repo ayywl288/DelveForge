@@ -1,3 +1,4 @@
+import { mockStreams } from './streamFixture'
 import { createApp, h, nextTick, ref } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import { previewPresentation, recordedChanges, timeline, toolStatus, type ToolActivity } from '../src/workbench/activity'
@@ -54,7 +55,7 @@ it('文件面板只列出有成功回执和原始路径的写入', () => {
 const response = (v: unknown) => new Response(JSON.stringify(v))
 const project = (id: string) => ({ id, name: id, workcopy: id, state: 'READY', detail: null })
 const conv = (id: string) => ({ id, title: id, project_id: id[0] })
-it('侧栏圆环跟随正在运行的对话和折叠项目，轮询停止后移除', async () => {
+it('侧栏圆环跟随正在运行的对话和折叠项目，占用释放后移除', async () => {
     const selected = ref('A')
     const owners = ref<Foreground[]>([
         { projectId: 'A', conversationId: 'A1', state: 'RUNNING' },
@@ -89,6 +90,10 @@ afterEach(() => { cleanup?.(); cleanup = undefined; vi.unstubAllGlobals(); local
 
 async function mount(receive: (body: { requestId: string; text: string }) => Promise<Response>,
     readFeed: (path: string) => Response | Promise<Response> = () => response({ runs: [], messages: [] })) {
+    const streams = mockStreams(async url => {
+        const path = url.replace('/api/workbench', '').replace(/\/events$/, '')
+        return (await readFeed(path)).json()
+    })
     vi.stubGlobal('fetch', vi.fn(async (address: string, init: RequestInit) => {
         const path = address.replace('/api/workbench', '')
         if (path === '/projects') return response([project('A'), project('B')])
@@ -96,14 +101,14 @@ async function mount(receive: (body: { requestId: string; text: string }) => Pro
         if (path === '/projects/A/conversations') return response([conv('A1'),conv('A2')])
         if (path === '/projects/B/conversations') return response([conv('B1')])
         if (path.endsWith('/messages')) return receive(JSON.parse(String(init.body)))
-        return readFeed(path)
+        throw Error('意外请求 ' + path)
     }))
     let wb!: ReturnType<typeof useWorkbench>
     const app = createApp({ setup() { wb = useWorkbench(); return () => h('div') } })
     app.mount(document.createElement('div'))
     cleanup = () => app.unmount()
     await vi.waitFor(() => expect(wb.loading.value).toBe(false))
-    return wb
+    return { ...wb, streams }
 }
 
 it('切换对话等候新数据时保留前台标记，新快照到达后立即更新', async () => {
@@ -116,7 +121,7 @@ it('切换对话等候新数据时保留前台标记，新快照到达后立即�
     expect(wb.feed.value.foregrounds).toEqual(owners)
     complete(response({ runs: [], messages: [], foregrounds: [] }))
     await switching
-    expect(wb.feed.value.foregrounds).toEqual([])
+    await vi.waitFor(() => expect(wb.feed.value.foregrounds).toEqual([]))
 })
 
 it('切换项目后找回所选对话和草稿，刷新同一标签页仍可继续输入', async () => {
@@ -168,4 +173,37 @@ it('确认丢失后刷新再提交沿用原请求标识，收到成功确认后�
     expect(ids[1]).toBe(ids[0])
     expect(wb.draft.value).toBe('')
     expect(wb.notice.value).toContain('消息已保存')
+})
+
+it.each(['ACK 先到', '正式投影先到'])('%s 时确认仅更新投递提示，保持一条已消费输入', async order => {
+    let requestId = '', confirm!: (value: Response) => void
+    const receive = vi.fn((body: { requestId: string }) => {
+        requestId = body.requestId
+        return new Promise<Response>(resolve => { confirm = resolve })
+    })
+    const wb = await mount(receive)
+    wb.draft.value = 'T'
+    const sending = wb.send()
+    const pending: Message = { ...message(7, 'run', 'pending'), messageId: 'input:7', requestId,
+        text: 'T', selectedSkills: [{ id: 'a', name: 'A', scope: 'project' }] }
+    const formal = { ...pending, role: 'user', seq: 18 }
+    const stream = wb.streams[0]!
+    stream.frame('update', { messages: [pending] })
+    const acknowledge = () => confirm(response({ requestId, messageId: 'input:7',
+        sequence: 7, runId: 'run', newlyStarted: false }))
+    if (order === 'ACK 先到') {
+        acknowledge()
+        await sending
+        expect(wb.feed.value.messages).toEqual([pending])
+        stream.frame('update', { messages: [formal] })
+    } else {
+        stream.frame('update', { messages: [formal] })
+        expect(wb.draft.value).toBe('T')
+        acknowledge()
+        await sending
+    }
+    stream.frame('update', { messages: [pending] })
+    expect(wb.feed.value.messages).toEqual([formal])
+    expect(timeline(wb.feed.value).map(row => row.key)).toEqual(['input:7'])
+    expect(receive).toHaveBeenCalledTimes(1)
 })

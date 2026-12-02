@@ -96,7 +96,7 @@ export function activitySummary(rows: ToolActivity[], projectId: string, runStat
     }
 }
 
-// 轮询能确认前台 Run 和工具回执。提示表示用户正在等下一条回复。
+// 由已提交的 Run 和回执判断用户是否仍在等下一条回复。
 export function awaitingReply(entries: Entry[], run?: Run) {
     if (run?.state !== 'RUNNING') return false
     return !entries.some(entry => entry.kind === 'tool'

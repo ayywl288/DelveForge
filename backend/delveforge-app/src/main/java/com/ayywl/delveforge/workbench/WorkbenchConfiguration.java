@@ -5,13 +5,14 @@ import com.ayywl.delveforge.application.workbench.ConversationAgent;
 import com.ayywl.delveforge.application.workbench.ProjectFiles;
 import com.ayywl.delveforge.application.workbench.ProjectTools;
 import com.ayywl.delveforge.application.workbench.Workbench;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
-import com.ayywl.delveforge.infrastructure.workbench.model.SpringWorkbenchModels;
 import com.ayywl.delveforge.infrastructure.agent.AgentInstanceLock;
 import com.ayywl.delveforge.infrastructure.workbench.DockerDevelopmentEnvironment;
 import com.ayywl.delveforge.infrastructure.workbench.DockerProjectTools;
 import com.ayywl.delveforge.infrastructure.workbench.ProjectWorkcopies;
 import com.ayywl.delveforge.infrastructure.workbench.SqliteWorkbench;
+import com.ayywl.delveforge.infrastructure.workbench.model.SpringWorkbenchModels;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.flywaydb.core.Flyway;
@@ -20,6 +21,7 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.jdbc.datasource.LazyConnectionDataSourceProxy;
 import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteDataSource;
 
@@ -29,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.Set;
 
 @Configuration
@@ -56,18 +59,27 @@ public class WorkbenchConfiguration {
         var source = new SQLiteDataSource(config);
         source.setUrl("jdbc:sqlite:" + root.resolve("control.db"));
         Flyway.configure().dataSource(source).locations("classpath:db/workbench").load().migrate();
-        return source;
+        var readProperties = new Properties();
+        readProperties.putAll(config.toProperties());
+        var readConfig = new SQLiteConfig(readProperties);
+        readConfig.setTransactionMode(SQLiteConfig.TransactionMode.DEFERRED);
+        readConfig.setReadOnly(true);
+        var reader = new SQLiteDataSource(readConfig);
+        reader.setUrl(source.getUrl());
+        var database = new LazyConnectionDataSourceProxy(source);
+        database.setReadOnlyDataSource(reader);
+        return database;
     }
 
     @Bean
-    ProjectTools projectTools(Path root, ObjectMapper json) {
-        return new DockerProjectTools(root, json);
+    ProjectTools projectTools(Path root, ObjectMapper json, WorkbenchChanges changes) {
+        return new DockerProjectTools(root, json, changes);
     }
 
     @Bean
-    Workbench workbench(DataSource database, ObjectMapper json, WorkbenchModels models,
+    SqliteWorkbench workbench(DataSource database, ObjectMapper json, WorkbenchModels models, WorkbenchChanges changes,
             @Value("${delveforge.workbench.max-concurrent-runs:2}") int capacity) {
-        return new SqliteWorkbench(database, json, capacity, models);
+        return new SqliteWorkbench(database, json, capacity, models, changes);
     }
 
     @Bean
@@ -79,12 +91,12 @@ public class WorkbenchConfiguration {
     DockerDevelopmentEnvironment developmentEnvironment(
             Path root,
             ObjectMapper json,
-            Workbench store,
+            Workbench store, WorkbenchChanges changes,
             @Value("${delveforge.workbench.command-seconds:300}") int timeout,
             @Value("${delveforge.workbench.project-cpus:2}") int cpu,
             @Value("${delveforge.workbench.project-memory-mib:3072}") int memory,
             @Value("${delveforge.workbench.project-pids:768}") int pids) {
-        return new DockerDevelopmentEnvironment(root, json, timeout, cpu, memory, pids, store);
+        return new DockerDevelopmentEnvironment(root, json, timeout, cpu, memory, pids, store, changes);
     }
 
     @Bean
@@ -101,7 +113,7 @@ public class WorkbenchConfiguration {
     }
 
     @Bean
-    WorkbenchModels models(DataSource database, ObjectMapper json, Path root, Environment environment,
+    WorkbenchModels models(DataSource database, ObjectMapper json, Path root, Environment environment, WorkbenchChanges changes,
             AgentContextBudget ceiling, @Value("${delveforge.workbench.model.timeout}") Duration timeout,
             @Value("${delveforge.workbench.model.max-request-bytes}") int requestBytes,
             @Value("${delveforge.workbench.model.max-response-bytes}") int responseBytes) {
@@ -119,7 +131,7 @@ public class WorkbenchConfiguration {
                     }
                     String value = System.getenv(name);
                     return value == null && "GEMINI_API_KEY".equals(name) ? System.getenv("GOOGLE_API_KEY") : value;
-                });
+                }, changes);
     }
 
     @Bean
