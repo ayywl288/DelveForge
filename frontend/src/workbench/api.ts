@@ -1,8 +1,9 @@
 export interface Project { id: string; name: string; workcopy: string | null; state: string; detail: string | null }
 export interface Conversation { id: string; title: string; project_id: string }
 export interface Run { id: string; started_at?: string; state: string; detail: string | null; requests: number; allowance: number; tokens: number }
-export interface Message { messageId?: string; requestId?: string | null; assistant_seq?: number | null;
-    selectedSkills?: { id: string; name: string; scope: string }[]; seq: number; run_id?: string | null; role: string; text: string | null; calls: string; tool_name: string | null; provider_id: string | null; recorded_at: string }
+export interface SelectedSkill { id: string; name: string; scope: string }
+export interface CatalogSkill extends SelectedSkill { description: string; path: string }
+export interface Message { requestId?: string | null; messageId?: string; assistant_seq?: number | null; selectedSkills?: SelectedSkill[]; seq: number; run_id?: string | null; role: string; text: string | null; calls: string; tool_name: string | null; provider_id: string | null; recorded_at: string }
 export interface ActiveTool {
     id: string; run_id: string; assistant_seq: number; provider_id: string; name: string
     frames: { channel: string; text: string }[]
@@ -47,6 +48,14 @@ interface HostReceipt {
 }
 export type Receipt = ProcessReceipt | HostReceipt
 
+export class HttpError extends Error {
+    readonly status: number
+    constructor(status: number, message: string) {
+        super(message)
+        this.status = status
+    }
+}
+
 export async function request<T>(path: string, body?: unknown): Promise<T> {
     const response = await fetch('/api/workbench' + path, body === undefined ? { method: 'GET' } : {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -55,7 +64,7 @@ export async function request<T>(path: string, body?: unknown): Promise<T> {
     if (!response.ok) {
         let reason = '请求失败（' + response.status + '）'
         try { reason = JSON.parse(text).message || reason } catch { /* 非 JSON 错误保留 HTTP 状态。 */ }
-        throw new Error(reason)
+        throw new HttpError(response.status, reason)
     }
     return text ? JSON.parse(text) as T : undefined as T
 }

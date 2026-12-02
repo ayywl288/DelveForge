@@ -6,6 +6,7 @@ public final class WorkbenchRejection extends RuntimeException {
         INVALID,
         MISSING,
         BUSY,
+        RETRYABLE,
         FORBIDDEN
     }
 

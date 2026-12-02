@@ -22,7 +22,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 /** 宿主的模型配置、能力与凭据解析。共享目录和连接池，模型选择由 Run 快照传入。 */
-public final class SpringWorkbenchModels implements WorkbenchModels {
+public final class SpringWorkbenchModels implements WorkbenchModels, AutoCloseable {
     private final WorkbenchCatalog metadata;
     private final ProviderCredentials credentials;
     private final JdbcTemplate jdbc;
@@ -52,6 +52,11 @@ public final class SpringWorkbenchModels implements WorkbenchModels {
         this.responseBytes = responseBytes;
         models = new ProviderChatModels(timeout);
         http = ModelTransport.client(timeout);
+    }
+
+    @Override
+    public void close() {
+        metadata.close();
     }
 
     @Override

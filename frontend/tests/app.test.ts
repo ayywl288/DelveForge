@@ -145,7 +145,7 @@ it('活动 Run 中仍可发送纠正，网络应答丢失后用相同消息 ID �
     field.value = '保留现有接口'; field.dispatchEvent(new Event('input')); await nextTick()
     root.querySelector('.composer')!.dispatchEvent(new Event('submit')); await settle()
     expect(field.value).toBe('保留现有接口')
-    root.querySelector('.composer')!.dispatchEvent(new Event('submit')); await settle()
+    root.querySelector<HTMLButtonElement>('.ack button')!.click(); await settle()
     expect(ids.length).toBe(2); expect(ids[1]).toEqual(ids[0])
     expect(field.value).toBe(''); expect(root.textContent).toContain('消息已保存')
 })

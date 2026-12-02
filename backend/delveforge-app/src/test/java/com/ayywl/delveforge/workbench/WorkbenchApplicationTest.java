@@ -82,9 +82,13 @@ class WorkbenchApplicationTest {
         try (var client = HttpClient.newHttpClient(); var app = start(retired)) {
             var store = app.getBean(Workbench.class);
             String project = store.beginProject("P", null);
-            store.projectResult(project, directory.toString(), null);
+            store.projectResult(project, Files.createDirectories(directory.resolve("workbench/projects").resolve(project)).toString(), null);
             chat = store.conversation(project, "C");
             URI events = base(app).resolve("/api/workbench/conversations/" + chat + "/events");
+            assertEquals(404, get(client, base(app), "/api/workbench/conversations/missing").statusCode());
+            var missing = HttpRequest.newBuilder(base(app).resolve("/api/workbench/conversations/missing/events"))
+                    .header("Accept", "text/event-stream").GET().build();
+            assertEquals(404, client.send(missing, HttpResponse.BodyHandlers.discarding()).statusCode());
             var forbidden = HttpRequest.newBuilder(events).header("Origin", "http://p-123.localhost:5173").GET().build();
             assertEquals(403, client.send(forbidden, HttpResponse.BodyHandlers.discarding()).statusCode());
             try (var reader = openStream(client, events)) {

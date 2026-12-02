@@ -20,6 +20,6 @@ V12 用 `input.record_seq` 唯一关联正式用户记录。正常 `next()` 与 
 
 两条分支共用 `741bab6b83e423bb65a548f0fffcfc7e63a4bd09`。保留一个 `receive()` 和原有 POST。Skills/MCP 管理规范化的 `selectedSkillIds`、接受事务、完整冻结请求、重试和草稿版本。投递确认仅能处理匹配的 requestId 和草稿版本。订阅合并器只更新展示。ACK 加入 `requestId`、`messageId`，同时保留 `sequence`、`runId`、`newlyStarted`。
 
-公开投影从被接受的输入取得 `selectedSkills` 的 `id/name/scope`，两种消息形态共用同一来源。独立分支支持没有 V11 的库，固定夹具的可选列为 `input.selected_skills`。合入时将这一处读取对接 V11 实际保存的接受快照，保留 V12 的消费关联和既有身份回退，MCP 工具沿通用回执路径送达。
+公开投影从被接受的输入取得 `selectedSkills` 的 `id/name/scope`，两种消息形态共用同一来源。V11 在 `input.selected_skills` 中持久化接受时的公开快照，V12 通过消费关联把它用于正式消息。取消排队和结束暂停任务时也将冻结的 Skill 材料复制到正式记录。MCP 工具沿通用回执路径送达。
 
 Windows 联调从新库或 V10 库依次应用 V11、V12。在相同文本先选 A 送出 R1/D1、丢弃确认、改选 B/D2 后，分别让重试确认早于和晚于正式 SSE，再送达迟到的原确认。核对一条接受记录、一次正式投影、一个 A 及完整的 B 草稿。显式发送 B 应产生新的 requestId。另用真实本机浏览器和代理验证断网切页、Run 持续执行、只读 MCP 回执、Docker 工具和预览。

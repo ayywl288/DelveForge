@@ -103,6 +103,13 @@ foreach ($dir in @($dataPath,(Join-Path $dataPath 'projects'),$projectPath)) {
     $entry = Get-Item -LiteralPath $dir -Force
     if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw '项目目录已移动或指向外部位置' }
 }
+$userDirectory = Join-Path $dataPath 'user'
+$userSkills = Join-Path $userDirectory 'skills'
+foreach ($dir in @($userDirectory,$userSkills)) {
+    [IO.Directory]::CreateDirectory($dir) | Out-Null
+    $entry = Get-Item -LiteralPath $dir -Force
+    if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw '用户 Skills 目录指向外部位置' }
+}
 $namespace = $rootOwner + '-p' + $ProjectId.Replace('-','')
 $stateVolume = "$namespace-state"
 $controlDir = Join-Path (Join-Path $dataPath 'environments') $ProjectId
@@ -418,6 +425,7 @@ $devAddress = Get-DevAddress $inside
 $devArgs = @('--network',$inside,'--ip',$devAddress,'--network-alias','dev','--user','0:0','--cap-drop','ALL',
     '--cap-add','CHOWN','--cap-add','DAC_OVERRIDE','--cap-add','FOWNER','--cap-add','SETUID','--cap-add','SETGID',
     '--cap-add','SYS_CHROOT','--mount',"type=bind,src=$projectPath,target=$projectMount",
+    '--mount',"type=bind,src=$userSkills,target=/opt/delveforge/user-skills,readonly",
     '--mount',"type=volume,src=$stateVolume,target=/state",'--pids-limit',"$PidLimit",'--cpus',"$CpuLimit",'--memory',"${MemoryMiB}m")
 foreach ($key in @('http_proxy','https_proxy','HTTP_PROXY','HTTPS_PROXY')) { $devArgs += @('-e',"$key=http://egress:3128") }
 $devArgs += @('-e','NO_PROXY=localhost,127.0.0.1','-e','no_proxy=localhost,127.0.0.1','-e','npm_config_cache=/state/cache/npm','-e','PNPM_CONFIG_STORE_DIR=/state/cache/pnpm')

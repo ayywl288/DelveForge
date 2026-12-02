@@ -6,6 +6,7 @@ import AppearanceSwitcher from './AppearanceSwitcher.vue'
 import ConversationComposer from './ConversationComposer.vue'
 import ProjectForm from './ProjectForm.vue'
 import ModelPicker from './ModelPicker.vue'
+import InstructionSettings from './InstructionSettings.vue'
 import { rememberModel } from './modelPreferences'
 import ProviderSettings from './ProviderSettings.vue'
 import Transcript from './Transcript.vue'
@@ -18,7 +19,7 @@ import { useWorkbench } from './useWorkbench'
 import { publicRead } from './publicRead'
 
 const { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
-    loading, pending, error, notice, draft, limit, exhausted, minLimit, validLimit, reconnecting,
+    loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit, reconnecting,
     catalogRevision, environmentRevision, selectProject, selectConversation,
     createProject, createConversation, send, control, action } = useWorkbench()
 const catalog = ref<ModelCatalog>({ providers: [], models: [] })
@@ -50,7 +51,7 @@ const narrow = ref(media.matches), expanded = ref(true), mobileNav = ref(false)
 const setWidth = () => { narrow.value = media.matches; mobileNav.value = false }
 onMounted(() => media.addEventListener('change', setWidth))
 onUnmounted(() => media.removeEventListener('change', setWidth))
-const panel = ref<'' | 'project' | 'conversation' | 'workspace' | 'model'>('')
+const panel = ref<'' | 'project' | 'conversation' | 'workspace' | 'model' | 'instructions'>('')
 const formName = ref(''), importing = ref(false)
 const navToggle = ref<HTMLButtonElement>(), scroll = ref<HTMLElement>()
 const composer = ref<InstanceType<typeof ConversationComposer>>()
@@ -116,6 +117,8 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             <div class="top-actions">
                 <span v-if="run" class="state-chip" :data-state="run.state" role="status"><i aria-hidden="true" />{{ stateText[run.state] || run.state }}</span>
                 <button v-if="project?.workcopy" class="workspace-btn" aria-label="查看工作副本" title="查看工作副本" @click="panel = 'workspace'"><Icon name="layers" /><span>工作副本</span></button>
+                <button class="workspace-btn" title="用户指令与 GitHub Issues" aria-label="用户指令与 GitHub Issues" @click="panel = 'instructions'">
+                    <Icon name="sliders" /><span>指令</span></button>
                 <AppearanceSwitcher />
             </div></header>
             <div v-if="error && !panel" class="error-banner" role="alert">{{ error }}<button class="icon-btn" aria-label="关闭提示" @click="error = ''"><Icon name="close" /></button></div>
@@ -142,7 +145,8 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         <div v-if="starting" class="greeting"><span class="welcome-mark"><BrandSymbol /></span>
                             <h2>想在这个项目里做什么？</h2></div>
                         <button v-if="!following && !starting" class="jump" @click="latest"><Icon name="down" />回到最新</button>
-                        <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" :run="run" :active="active"
+                        <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" v-model:selected="selectedSkillIds"
+                            :deliveries="deliveries" :retrying="retrying" :conversation="conversationId" @retry="retry" :run="run" :active="active"
                             :pending="pending" :loading="loading" :exhausted="exhausted" :min-limit="minLimit" :valid-limit="validLimit"
                             :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice"
                             @send="deliver" @control="control" @return-to-run="backToRun">
@@ -162,7 +166,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             <WorkbenchNavigation v-bind="navProps" mobile v-on="navEvents" />
         </WorkbenchDialog>
         <WorkbenchDialog v-if="panel" :key="panel" :drawer="panel === 'workspace' || panel === 'model'"
-            :title="panel === 'project' ? '新建或导入项目' : panel === 'conversation' ? '新建对话' : panel === 'workspace' ? '工作副本' : '模型与用量'" @close="panel = ''">
+            :title="panel === 'instructions' ? '用户指令与 GitHub Issues' : panel === 'project' ? '新建或导入项目' : panel === 'conversation' ? '新建对话' : panel === 'workspace' ? '工作副本' : '模型与用量'" @close="panel = ''">
             <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
             <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"
                 @submit="(name, path) => finishForm(createProject(name, path))" />
@@ -171,6 +175,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                 <div class="form-actions"><button type="button" @click="panel = ''">取消</button>
                     <button class="primary" :disabled="pending || !formName.trim()">{{ pending ? '正在创建…' : '创建对话' }}</button></div>
             </form>
+            <InstructionSettings v-if="panel === 'instructions'" />
             <ProviderSettings v-if="panel === 'model'" :catalog="catalog" :initial="settingsProvider"
                 :choice="feed.model" :refresh="refreshCatalog" />
             <WorkbenchDetails v-if="panel === 'model' || panel === 'workspace'" :mode="panel" :project="project" :environment-revision="environmentRevision" :changes="changes" :previews="links" :settings="conversationSettings" :run="run" :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />

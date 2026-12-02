@@ -33,14 +33,25 @@ public interface Workbench {
             String container,
             String generation,
             String execId,
-            String projectId) {
+            String projectId,
+            String executor) {
         public Call(String id, String runId, String providerId, String name, String arguments, String state,
                 String container, String generation, String execId) {
             this(id, runId, providerId, name, arguments, state, container, generation, execId, null);
         }
+
+        public Call(String id, String runId, String providerId, String name, String arguments, String state,
+                String container, String generation, String execId, String projectId) {
+            this(id, runId, providerId, name, arguments, state, container, generation, execId, projectId,
+                    name.equals("Lookup") || name.equals("Preview") ? "HOST" : "CONTAINER");
+        }
     }
 
-    record Receipt(String invocation, String state, Integer exit, boolean gap) {}
+    record Receipt(String invocation, String state, Integer exit, boolean gap, String executor) {
+        public Receipt(String invocation, String state, Integer exit, boolean gap) {
+            this(invocation, state, exit, gap, null);
+        }
+    }
 
     /** 登记和撤销都引用最初的 routeId，重新投影同一调用沿用原有地址。 */
     record PreviewChange(String routeId, String project, ExecutionEnvironment.PreviewTarget target,
@@ -49,13 +60,21 @@ public interface Workbench {
     record ConversationPreview(String routeId, String project, ExecutionEnvironment.PreviewTarget target) {}
 
     /** 来源配置与当前 Run 的比较只用于本次请求；回执归属于同一助手批次。 */
-    record Entry(long seq, AgentProtocol.Message message, boolean sameConfig, Receipt receipt) {
+    record Entry(long seq, AgentProtocol.Message message, boolean sameConfig, Receipt receipt, String skillMaterial) {
+        public Entry(long seq, AgentProtocol.Message message, boolean sameConfig, Receipt receipt) {
+            this(seq, message, sameConfig, receipt, "");
+        }
+
         public Entry(long seq, AgentProtocol.Message message) {
             this(seq, message, false, null);
         }
     }
 
-    record Context(String summary, long through, long version, List<Entry> records) {}
+    record Context(String summary, long through, long version, List<Entry> records, List<String> skillRefs) {
+        public Context(String summary, long through, long version, List<Entry> records) {
+            this(summary, through, version, records, List.of());
+        }
+    }
 
     record Snapshot(Run run, Context context) {}
 
@@ -75,7 +94,16 @@ public interface Workbench {
         return receive(conversation, requestId, text, defaultLimit, null);
     }
 
-    Ack receive(String conversation, String requestId, String text, int defaultLimit, Integer requestLimit);
+    default Ack receive(String conversation, String requestId, String text, int defaultLimit, Integer requestLimit) {
+        return receive(conversation, requestId, text, defaultLimit, requestLimit, List.of());
+    }
+
+    Ack receive(String conversation, String requestId, String text, int defaultLimit, Integer requestLimit,
+            List<String> selectedSkillIds);
+
+    RunCapabilities capabilities(String run);
+
+    List<RunCapabilities.Skill> skillCatalog(String conversation);
 
     default String start(String conversation, int allowance) {
         return start(conversation, allowance, null);
@@ -130,7 +158,7 @@ public interface Workbench {
 
     boolean admit(Call call);
 
-    /** 在当前决定下准入排在首位的宿主 Lookup 或 Preview。 */
+    /** 在当前决定下只准入排在首位、归属宿主的调用。 */
     boolean admitHost(Call call);
 
     Optional<PreviewChange> previewChange(Call call);
@@ -153,6 +181,9 @@ public interface Workbench {
     Output excerpt(String call, int limit);
 
     void result(Call call, String text, Integer exit, boolean gap);
+
+    /** 将有界宿主回执和可选的完整输出作为一次执行事实提交。 */
+    void hostResult(Call call, String receipt, byte[] captured);
 
     void stop(String run);
 

@@ -1,9 +1,13 @@
 package com.ayywl.delveforge.workbench;
 
+import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -27,6 +31,11 @@ final class ConversationFeedController {
     ConversationFeedController(ConversationFeed feed, WorkbenchStreams streams) {
         this.feed = feed;
         this.streams = streams;
+    }
+
+    @ExceptionHandler(WorkbenchRejection.class)
+    ResponseEntity<Map<String, String>> rejected(WorkbenchRejection failure) {
+        return WorkbenchController.rejectionResponse(failure);
     }
 
     @GetMapping("/{id}")

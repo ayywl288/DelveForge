@@ -88,7 +88,7 @@ it('侧栏圆环跟随正在运行的对话和折叠项目，占用释放后移�
 let cleanup: (() => void) | undefined
 afterEach(() => { cleanup?.(); cleanup = undefined; vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear() })
 
-async function mount(receive: (body: { requestId: string; text: string }) => Promise<Response>,
+async function mount(receive: (body: { requestId: string; text: string; selectedSkillIds: string[]; requestLimit?: number }) => Promise<Response>,
     readFeed: (path: string) => Response | Promise<Response> = () => response({ runs: [], messages: [] })) {
     const streams = mockStreams(async url => {
         const path = url.replace('/api/workbench', '').replace(/\/events$/, '')
@@ -154,7 +154,7 @@ it('在提交期间切换对话，迟到的确认只清理原草稿，同一次�
     expect(wb.draft.value).toBe('')
 })
 
-it('确认丢失后刷新再提交沿用原请求标识，收到成功确认后清除草稿', async () => {
+it('确认丢失后刷新重试沿用原请求标识，收到成功确认后清除草稿', async () => {
     const ids: string[] = []
     const receive = vi.fn(async (body: {requestId: string}) => {
         ids.push(body.requestId)
@@ -167,7 +167,7 @@ it('确认丢失后刷新再提交沿用原请求标识，收到成功确认后�
     expect(wb.error.value).toBe('连接中断')
     cleanup!()
     wb = await mount(receive)
-    expect(await wb.send()).toBe(true)
+    expect(await wb.retry(ids[0]!)).toBe(true)
     await nextTick()
     expect(ids).toHaveLength(2)
     expect(ids[1]).toBe(ids[0])
@@ -206,4 +206,116 @@ it.each(['ACK 先到', '正式投影先到'])('%s 时确认仅更新投递提示
     expect(wb.feed.value.messages).toEqual([formal])
     expect(timeline(wb.feed.value).map(row => row.key)).toEqual(['input:7'])
     expect(receive).toHaveBeenCalledTimes(1)
+})
+
+it.each(['ACK 先到', '投影先到'])('%s 时，原消息重试保留 A，较新同文草稿 B 不受迟到确认影响', async order => {
+    const received: { requestId: string; text: string; selectedSkillIds: string[]; requestLimit?: number }[] = []
+    let settle!: (result: Response) => void
+    const wb = await mount(async body => {
+        received.push(body)
+        if (received.length === 1) throw new Error('受理后丢失确认')
+        return new Promise(resolve => { settle = resolve })
+    })
+    wb.draft.value = 'T'
+    wb.limit.value = 21
+    wb.selectedSkillIds.value = ['user:a', 'user:a']
+    expect(await wb.send()).toBe(false)
+    const requestId = received[0]!.requestId
+    wb.selectedSkillIds.value = ['user:b']
+    wb.limit.value = 33
+    const retry = wb.retry(requestId)
+    expect(received).toHaveLength(2)
+    expect(received[1]).toEqual({ requestId, text: 'T', selectedSkillIds: ['user:a'], requestLimit: 21 })
+    const projection = { ...message(41, 'r', 'user'), text: 'T', requestId, messageId: 'input:7',
+        selectedSkills: [{ id: 'user:a', name: 'a', scope: 'user' as const }] }
+    const ack = () => settle(response({ requestId, messageId: 'input:7', sequence: 7, runId: 'r', newlyStarted: false }))
+    if (order === '投影先到') {
+        wb.streams[0]!.frame('update', { messages: [projection] })
+        expect(wb.deliveries.value).toEqual([])
+        ack()
+        await retry
+    } else {
+        ack()
+        await retry
+        wb.streams[0]!.frame('update', { messages: [{ ...projection, seq: 7, role: 'pending' }] })
+        wb.streams[0]!.frame('update', { messages: [projection] })
+    }
+    expect(wb.draft.value).toBe('T')
+    expect(wb.selectedSkillIds.value).toEqual(['user:b'])
+    expect(wb.limit.value).toBe(33)
+    expect(wb.deliveries.value).toEqual([])
+    expect(wb.feed.value.messages.map(m => [m.role, m.messageId, m.selectedSkills?.[0]?.id]))
+        .toEqual([['user', 'input:7', 'user:a']])
+    expect(received).toHaveLength(2)
+})
+
+it('断线重连只关联已有 requestId，确认 A 时保留 B 的待交付记录', async () => {
+    const requests: string[] = []
+    const wb = await mount(async body => { requests.push(body.requestId); throw new Error('未取得确认') })
+    wb.draft.value = 'T'
+    wb.selectedSkillIds.value = ['user:a']
+    await wb.send()
+    wb.selectedSkillIds.value = ['user:b']
+    await wb.send()
+    expect(new Set(requests).size).toBe(2)
+    const [first, second] = requests
+    // 增量同步就地更新已有消息数组。
+    wb.streams[0]!.frame('update', { messages: [{ ...message(10, 'r', 'user'), requestId: first!, messageId: 'input:1' }] })
+    expect(wb.deliveries.value.map(item => item.requestId)).toEqual([second])
+    expect(wb.selectedSkillIds.value).toEqual(['user:b'])
+    expect(requests).toHaveLength(2)
+})
+
+it('恢复后的页面修改草稿并另行提交，旧实例的 ACK 只能删除旧交付', async () => {
+    let original = '', settle!: (value: Response) => void
+    const previous = await mount(body => {
+        original = body.requestId
+        return new Promise(resolve => { settle = resolve })
+    })
+    previous.draft.value = 'T'
+    previous.selectedSkillIds.value = ['user:a']
+    const inflight = previous.send()
+    cleanup!()
+    let newer = ''
+    const restored = await mount(async body => {
+        newer = body.requestId
+        throw new Error('未取得确认')
+    })
+    expect(restored.draft.value).toBe('T')
+    restored.selectedSkillIds.value = ['user:b']
+    restored.limit.value = 33
+    await restored.send()
+    expect(newer).not.toBe(original)
+    settle(response({ sequence: 11, requestId: original, messageId: 'input:11', newlyStarted: false }))
+    await inflight
+    cleanup!()
+    const latest = await mount(vi.fn())
+    expect(latest.draft.value).toBe('T')
+    expect(latest.limit.value).toBe(33)
+    expect(latest.selectedSkillIds.value).toEqual(['user:b'])
+    expect(latest.deliveries.value.map(item => item.requestId)).toEqual([newer])
+})
+
+it('不改草稿另行提交也分配新 requestId，显式重试才复用旧请求', async () => {
+    const received: string[] = []
+    const wb = await mount(async body => { received.push(body.requestId); throw new Error('未取得确认') })
+    wb.draft.value = 'T'
+    await wb.send()
+    await wb.send()
+    await wb.retry(received[0]!)
+    expect(new Set(received).size).toBe(2)
+    expect(received[2]).toBe(received[0])
+    expect(wb.deliveries.value).toHaveLength(2)
+})
+
+it('旧版无编辑版本的待交付记录可以原样重试，保留重名草稿', async () => {
+    sessionStorage.setItem('delveforge.workbench.draft.A1', 'T')
+    sessionStorage.setItem('delveforge.workbench.outgoing.A1', JSON.stringify({ id: 'old', text: 'T', requestLimit: 7 }))
+    const received = vi.fn(async () => response({ requestId: 'old', messageId: null, sequence: 4, runId: 'r', newlyStarted: false }))
+    const wb = await mount(received)
+    expect(received).not.toHaveBeenCalled()
+    await wb.retry('old')
+    expect(received).toHaveBeenCalledWith({ text: 'T', selectedSkillIds: [], requestId: 'old', requestLimit: 7 })
+    expect(wb.draft.value).toBe('T')
+    expect(wb.deliveries.value).toEqual([])
 })

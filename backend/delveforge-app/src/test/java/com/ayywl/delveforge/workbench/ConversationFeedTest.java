@@ -74,7 +74,10 @@ class ConversationFeedTest {
         };
         jdbc = new JdbcTemplate(counted);
         var models = mock(WorkbenchModels.class);
-        when(models.initialChoice()).thenReturn(new WorkbenchModels.Choice("fixture", "fake", "off"));
+        var choice = new WorkbenchModels.Choice("fixture", "fake", "off");
+        when(models.initialChoice()).thenReturn(choice);
+        when(models.freeze(choice)).thenReturn(new WorkbenchModels.Frozen(choice, "fixture", "", "", "",
+                new com.ayywl.delveforge.application.agent.AgentContextBudget(16000, 1024, .9), "test"));
         var agent = mock(ConversationAgent.class);
         when(agent.activePreviewRouteIds(any(), anyBoolean())).thenReturn(Optional.of(List.of()));
         store = spy(new SqliteWorkbench(counted, json, 2, models, streams));

@@ -22,12 +22,15 @@ final class ConversationRetention {
     private final Workbench store;
     private final AgentTokenCounter counter;
     private final AgentModelPort model;
+    private final List<com.ayywl.delveforge.application.agent.AgentProtocol.ToolSpec> tools;
     private final long base;
     final long target;
     final long originalBudget;
     final long suffixBudget;
 
-    ConversationRetention(Workbench store, AgentModelPort model, AgentTokenCounter counter, AgentContextBudget budget) {
+    ConversationRetention(Workbench store, AgentModelPort model, AgentTokenCounter counter, AgentContextBudget budget,
+            List<com.ayywl.delveforge.application.agent.AgentProtocol.ToolSpec> tools) {
+        this.tools = List.copyOf(tools);
         this.model = model;
         this.store = store;
         this.counter = counter;
@@ -38,7 +41,7 @@ final class ConversationRetention {
     }
 
     long count(List<Message> view) {
-        return counter.countPromptTokens(view, ConversationContext.TOOLS);
+        return counter.countPromptTokens(view, tools);
     }
 
     Originals originals(String conversation, long through) {
@@ -81,7 +84,14 @@ final class ConversationRetention {
         var messages = new ArrayList<Message>(1 + originals.size());
         messages.add(system);
         messages.addAll(originals);
-        return model.projectHistory(messages, suffix);
+        var projected = new ArrayList<Entry>();
+        for (Entry entry : suffix) {
+            projected.add(entry);
+            if (!entry.skillMaterial().isEmpty()) {
+                projected.add(new Entry(entry.seq(), Message.text("user", entry.skillMaterial())));
+            }
+        }
+        return model.projectHistory(messages, projected, tools);
     }
 
     /** 返回可切分的位置（含零和末尾）。缺少回执、孤立回执或批次 ID 不匹配时拒绝重放。 */

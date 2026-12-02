@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.domain.workbench.RunState;
@@ -15,6 +16,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.sqlite.SQLiteDataSource;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,10 +49,6 @@ class PublicMessageIdentityTest {
     void exactSourceAndPublicSelectionsSurviveConsumptionAndReopen(String path) {
         var source = database("latest");
         var jdbc = new JdbcTemplate(source);
-        // 可选 V11 公开字段夹具；V12 本身不安装 Skill 或处理选择。
-        if (!jdbc.queryForList("SELECT name FROM pragma_table_info('input')", String.class).contains("selected_skills")) {
-            jdbc.execute("ALTER TABLE input ADD COLUMN selected_skills TEXT");
-        }
         var store = new SqliteWorkbench(source, new ObjectMapper());
         String project = project(store);
         if ("cancel".equals(path)) {
@@ -95,11 +93,15 @@ class PublicMessageIdentityTest {
 
     @Test
     void oldConsumedInputHasNoInferredRecordAndOnlyPendingInputAcquiresLink() {
-        var old = new SqliteWorkbench(database("10"), new ObjectMapper());
-        String chat = old.conversation(project(old), "legacy");
-        var first = old.receive(chat, "old", "T", 4);
-        old.next(first.runId());
-        old.receive(chat, "pending", "T", 4);
+        var source = database("10");
+        var jdbc = new JdbcTemplate(source);
+        var old = new SqliteWorkbench(source, new ObjectMapper());
+        String project = project(old);
+        String chat = old.conversation(project, "legacy");
+        jdbc.update("INSERT INTO run(id,conversation_id,project_id,state,started_at,allowance) VALUES('r',?,?,'RUNNING','1',4)", chat, project);
+        jdbc.update("INSERT INTO record(conversation_id,run_id,role,text,recorded_at) VALUES(?,'r','user','T','1')", chat);
+        jdbc.update("INSERT INTO input(conversation_id,request_id,text,accepted_at,consumed,acknowledged_run)"
+                + " VALUES(?,'old','T','1',1,'r'),(?,'pending','T','2',0,'r')", chat, chat);
         var upgraded = new SqliteWorkbench(database("latest"), new ObjectMapper());
         assertNull(upgraded.receive(chat, "old", "T", 4).messageId());
         var pending = upgraded.receive(chat, "pending", "T", 4);
@@ -109,6 +111,41 @@ class PublicMessageIdentityTest {
         assertEquals("record:" + users.getFirst().get("seq"), users.getFirst().get("messageId"));
         assertNull(users.getFirst().get("requestId"));
         assertEquals(pending.messageId(), users.getLast().get("messageId"));
+    }
+
+    @Test
+    void hostReceiptAndCapturedOutputOnlyWakeSubscribersAfterTheirJointCommit() {
+        var source = database("latest");
+        var changes = new ArrayList<WorkbenchChanges.Part>();
+        var store = new SqliteWorkbench(source, new ObjectMapper(), 2, null,
+                (part, scope, key) -> changes.add(part));
+        String chat = store.conversation(project(store), "C");
+        String run = store.receive(chat, "R", "T", 4).runId();
+        store.next(run);
+        var proposal = new AgentProtocol.ToolCall("call", "Lookup", "{}");
+        store.assistant(run, new AgentProtocol.Reply("", List.of(proposal), 1L));
+        var call = store.pending(run).getFirst();
+        assertTrue(store.admitHost(call));
+        var sql = new JdbcTemplate(source);
+        var captured = "fixture".getBytes(StandardCharsets.UTF_8);
+        String receipt = "{\"operationStatus\":\"SUCCEEDED\"}";
+        changes.clear();
+        new TransactionTemplate(new DataSourceTransactionManager(source)).executeWithoutResult(tx -> {
+            store.hostResult(call, receipt, captured);
+            assertTrue(changes.isEmpty());
+            tx.setRollbackOnly();
+        });
+        assertTrue(changes.isEmpty());
+        assertEquals("ADMITTED", sql.queryForObject("SELECT state FROM invocation WHERE id=?", String.class, call.id()));
+        assertEquals(0, sql.queryForObject("SELECT count(*) FROM record WHERE role='tool'", Integer.class));
+        assertEquals(0, sql.queryForObject("SELECT count(*) FROM captured WHERE invocation_id=?", Integer.class, call.id()));
+        store.hostResult(call, receipt, captured);
+        assertTrue(changes.containsAll(List.of(WorkbenchChanges.Part.RECORDS, WorkbenchChanges.Part.TOOLS)));
+        changes.clear();
+        store.hostResult(call, receipt, captured);
+        assertTrue(changes.isEmpty());
+        assertEquals(1, sql.queryForObject("SELECT count(*) FROM record WHERE role='tool'", Integer.class));
+        assertEquals(1, sql.queryForObject("SELECT count(*) FROM captured WHERE invocation_id=?", Integer.class, call.id()));
     }
 
     @Test

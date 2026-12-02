@@ -1,11 +1,11 @@
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { reconcile, subscribe, type Snapshot, type Update } from './conversationStream'
-import { request, type Ack, type Conversation, type Feed, type Foreground, type Project, type RuntimeSettings } from './api'
+import { request, type Conversation, type Feed, type Foreground, type Project, type RuntimeSettings } from './api'
+import { useSubmission } from './submission'
 
 const selectionKey = 'delveforge.workbench.selection'
 const key = (kind: string, id: string) => 'delveforge.workbench.' + kind + '.' + id
 const blankFeed = (foregrounds: Foreground[] = []): Feed => ({ messages: [], runs: [], foregrounds })
-interface Delivery { id: string; text: string; requestLimit?: number }
 
 export function useWorkbench() {
     const projects = ref<Project[]>([])
@@ -20,19 +20,8 @@ export function useWorkbench() {
     const elsewhere = computed(() => foregrounds.value.find(owner => owner.projectId === projectId.value
         && owner.conversationId !== conversationId.value))
     const loading = ref(true), pending = ref(false), error = ref(''), notice = ref('')
-    const input = ref('')
-    const draft = computed({
-        get: () => input.value,
-        set(value: string) {
-            input.value = value
-            if (conversationId.value) {
-                const k = key('draft', conversationId.value)
-                if (value) sessionStorage.setItem(k, value)
-                else sessionStorage.removeItem(k)
-            }
-        },
-    })
-    const limit = ref<number | ''>('')
+    const submission = useSubmission(conversationId)
+    const { draft, selectedSkillIds, limit, deliveries, observeAccepted } = submission
     const exhausted = computed(() => run.value?.state === 'PAUSED' && run.value.requests >= run.value.allowance)
     const minLimit = computed(() => run.value?.state === 'PAUSED'
         ? Math.max(run.value.allowance, run.value.requests + (exhausted.value ? 1 : 0)) : 1)
@@ -65,12 +54,14 @@ export function useWorkbench() {
             navigationState(snapshot)
             feed.value = view
             apply = reconcile(feed.value)
+            for (const message of snapshot.messages) observeAccepted(id, message)
             loading.value = false
             reconnecting.value = false
             catalogRevision.value++
             environmentRevision.value++
         }, update => {
             apply(update)
+            for (const message of update.messages ?? []) observeAccepted(id, message)
             navigationState(update)
             if (update.catalogChanged) catalogRevision.value++
             if (update.environmentChanged) environmentRevision.value++
@@ -80,9 +71,8 @@ export function useWorkbench() {
         navigation++
         closeStream()
         conversationId.value = id
-        input.value = id ? sessionStorage.getItem(key('draft', id)) ?? '' : ''
         feed.value = blankFeed(id ? foregrounds.value : [])
-        notice.value = ''; error.value = ''; limit.value = ''; loading.value = !!id
+        notice.value = ''; error.value = ''; loading.value = !!id
         if (id) sessionStorage.setItem(key('last', projectId.value), id)
         remember()
         if (id) openStream(id)
@@ -91,7 +81,7 @@ export function useWorkbench() {
         closeStream()
         const turn = ++navigation
         projectId.value = id; conversationId.value = ''; conversations.value = []
-        input.value = ''; feed.value = blankFeed(id ? foregrounds.value : []); loading.value = !!id
+        feed.value = blankFeed(id ? foregrounds.value : []); loading.value = !!id
         notice.value = ''; error.value = ''; limit.value = ''
         if (!id) { remember(); return }
         try {
@@ -151,28 +141,41 @@ export function useWorkbench() {
             await selectProject(project, c.id)
         })
     }
+    const sending = new Set<string>()
+    const retrying = reactive(new Set<string>())
+    let latestAttempt: symbol | undefined
+    async function sendDelivery(id: string, frozen: ReturnType<typeof submission.freeze>, retry = false) {
+        const key = frozen.body.requestId, attempts = retry ? retrying : sending
+        if (attempts.has(key)) return false
+        const attempt = Symbol()
+        latestAttempt = attempt
+        attempts.add(key)
+        error.value = ''; notice.value = ''
+        try {
+            const ack = await submission.post(id, frozen)
+            if (!disposed && id === conversationId.value && latestAttempt === attempt) {
+                notice.value = ack.runId ? '消息已保存' : '消息已保存，等待此对话继续'
+            }
+            return true
+        } catch (failure) {
+            if (!disposed && id === conversationId.value && latestAttempt === attempt) tell(failure)
+            return false
+        } finally {
+            attempts.delete(key)
+        }
+    }
     async function send() {
-        const id = conversationId.value, text = draft.value.trim()
-        if (!id || !text || loading.value || (!active.value && run.value?.state !== 'PAUSED' && !validLimit.value)) return false
-        return action(async () => {
-            const out = key('outgoing', id)
-            let previous: Delivery | null = null
-            try { previous = JSON.parse(sessionStorage.getItem(out) ?? 'null') } catch { /* 重新生成请求标识。 */ }
-            const requestLimit = !active.value && run.value?.state !== 'PAUSED' && typeof limit.value === 'number'
-                ? limit.value : undefined
-            const delivery = previous?.text === text ? previous : { id: crypto.randomUUID(), text, requestLimit }
-            sessionStorage.setItem(out, JSON.stringify(delivery))
-            const ack = await request<Ack>('/conversations/' + id + '/messages', {
-                requestId: delivery.id, text, requestLimit: delivery.requestLimit,
-            })
-            sessionStorage.removeItem(out)
-            const draftKey = key('draft', id)
-            if (sessionStorage.getItem(draftKey)?.trim() === text) sessionStorage.removeItem(draftKey)
-            if (id !== conversationId.value) return
-            if (draft.value.trim() === text) draft.value = ''
-            if (delivery.requestLimit !== undefined) limit.value = ''
-            notice.value = ack.runId ? '消息已保存' : '消息已保存，等待此对话继续'
-        }, id)
+        const id = conversationId.value, owner = submission.owner.value
+        if (owner && (sending.has(owner) || retrying.has(owner))) return false
+        if (pending.value || !id || !draft.value.trim() || loading.value
+            || (!active.value && run.value?.state !== 'PAUSED' && !validLimit.value)) return false
+        const requestLimit = !active.value && run.value?.state !== 'PAUSED' && typeof limit.value === 'number' ? limit.value : undefined
+        return sendDelivery(id, submission.freeze(requestLimit))
+    }
+    async function retry(requestId: string) {
+        const id = conversationId.value, frozen = submission.delivery(requestId)
+        if (pending.value || !id || !frozen) return false
+        return sendDelivery(id, frozen, true)
     }
     function control(op: 'continue' | 'stop' | 'reconcile' | 'cancel-queue') {
         const id = conversationId.value, current = run.value
@@ -184,7 +187,7 @@ export function useWorkbench() {
         })
     }
     return { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings,
-        active, elsewhere, loading, pending, error, notice, draft, limit, exhausted, minLimit, validLimit,
+        active, elsewhere, loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit,
         reconnecting, catalogRevision, environmentRevision,
         selectProject, selectConversation, createProject, createConversation, send, control, action }
 }

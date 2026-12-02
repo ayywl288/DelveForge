@@ -18,6 +18,11 @@ const previewStates = {
     unknown: '暂时无法确认此预览的登记状态。',
 }
 const processReceipt = computed(() => props.row.result?.operationStatus ? undefined : props.row.result)
+const outputId = computed(() => {
+    const result = props.row.result
+    if (result?.operationStatus) return result.value?.displayTruncated ? result.invocation : undefined
+    return result?.capturedBytes ? result.invocation : undefined
+})
 const hostValue = computed(() => {
     const result = props.row.result
     if (!result?.operationStatus || result.value == null) return ''
@@ -29,7 +34,7 @@ const log = ref(''), next = ref(0), bytes = ref(0), loaded = ref(false), gap = r
 const busy = ref(false), error = ref('')
 const decoders = new Map<string, TextDecoder>()
 async function more() {
-    const id = processReceipt.value?.invocation
+    const id = outputId.value
     if (!id || busy.value) return
     busy.value = true; error.value = ''
     try {
@@ -71,16 +76,16 @@ async function more() {
                     <p v-if="processReceipt.stdout" class="log-label">stdout</p><pre v-if="processReceipt.stdout" aria-label="标准输出">{{ processReceipt.stdout }}</pre>
                     <p v-if="processReceipt.stderr" class="log-label">stderr</p><pre v-if="processReceipt.stderr" class="stderr" aria-label="标准错误">{{ processReceipt.stderr }}</pre>
                     <p v-if="processReceipt.displayTruncated">这里只显示部分已捕获输出。</p>
-                    <button v-if="processReceipt.capturedBytes && (!loaded || next < bytes)" :disabled="busy" @click="more">{{ loaded ? '加载下一页' : '查看已捕获输出' }}</button>
-                    <pre v-if="loaded">{{ log }}</pre>
                 </template>
                 <template v-else-if="hostValue">
                     <p class="log-label">返回值</p>
                     <pre aria-label="工具返回值">{{ hostValue }}</pre>
                 </template>
+                <button v-if="outputId && (!loaded || next < bytes)" :disabled="busy" @click="more">{{ loaded ? '加载下一页' : '查看已捕获输出' }}</button>
+                <pre v-if="loaded">{{ log }}</pre>
             </template>
             <pre v-else-if="row.live?.frames.length">{{ row.live.frames.map(f => '[' + f.channel + '] ' + f.text).join('') }}</pre>
-            <p v-else-if="row.live && row.name !== 'Lookup' && row.name !== 'Preview'">等待已捕获输出。</p>
+            <p v-else-if="row.live && ['Read', 'Bash', 'Edit', 'Write'].includes(row.name)">等待已捕获输出。</p>
             <p v-else>尚未收到执行回执。</p>
             <small v-if="error" role="alert">{{ error }}</small>
         </div></details>

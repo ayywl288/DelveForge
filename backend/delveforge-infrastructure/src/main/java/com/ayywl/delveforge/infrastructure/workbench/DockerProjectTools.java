@@ -108,6 +108,7 @@ public final class DockerProjectTools implements ProjectTools {
             output = Files.createTempFile(root, "tool-result-", ".json");
             var builder = new ProcessBuilder("node", helper.toString(), root.toString(), project, action, name, plan);
             builder.environment().remove("DEEPSEEK_API_KEY");
+            builder.environment().remove(GithubIssuesClient.TOKEN_VARIABLE);
             process = builder.redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(output.toFile()).start();
             if (!process.waitFor(12, TimeUnit.MINUTES) || Files.size(output) > 2_000_000) {
                 throw new IllegalStateException("工具镜像操作未在限时内完成");

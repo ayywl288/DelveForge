@@ -58,6 +58,8 @@ final class HistoryProjection {
         var hash = new Prefix(tools);
         var messages = new ArrayList<>(prefix);
         prefix.forEach(hash::append);
+        var enabled = new HashSet<String>();
+        tools.forEach(tool -> enabled.add(tool.name()));
         var used = new HashSet<String>();
         int latestUser = entries.size() - 1;
         while (latestUser >= 0 && !"user".equals(entries.get(latestUser).message().role())) {
@@ -77,7 +79,8 @@ final class HistoryProjection {
                     && SpringMessages.replayable(target, message)
                     && message.calls().stream().noneMatch(call -> used.contains(call.id()))) {
                 batch.forEach(entry -> messages.add(entry.message()));
-            } else if (!structured(target, batch, start > latestUser, used, messages)) {
+            } else if (message.calls().stream().anyMatch(call -> !enabled.contains(call.name()))
+                    || !structured(target, batch, start > latestUser, used, messages)) {
                 messages.add(evidence(batch));
             }
             for (Message projected : messages.subList(added, messages.size())) {
@@ -188,7 +191,8 @@ final class HistoryProjection {
             if (entry.receipt() != null) {
                 var receipt = entry.receipt();
                 text.append("\n调用 ").append(receipt.invocation()).append(" 状态 ").append(receipt.state());
-                if (!"Lookup".equals(message.toolName()) && !"Preview".equals(message.toolName())) {
+                if ("CONTAINER".equals(receipt.executor()) || receipt.executor() == null
+                        && !"Lookup".equals(message.toolName()) && !"Preview".equals(message.toolName())) {
                     text.append(" 退出码 ").append(receipt.exit() == null ? "未知" : receipt.exit())
                             .append(" 输出缺口 ").append(receipt.gap())
                             .append("\n查询输出：Lookup kind=output ref=").append(receipt.invocation());

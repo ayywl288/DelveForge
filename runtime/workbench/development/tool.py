@@ -1,4 +1,5 @@
 """同一 Linux 环境里的文件工具。文件内容版本是原始字节的 SHA-256。"""
+import codecs
 import hashlib
 import json
 import os
@@ -24,8 +25,12 @@ def read(path, args):
     count = args.get("count", 120)
     if type(start) is not int or type(count) is not int or start < 1 or not 1 <= count <= 500:
         raise ValueError("start 从 1 开始，count 范围为 1 到 500")
+    offset = args.get("byteOffset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("byteOffset 必须是非负整数")
     key = version(path)
     lines = []
+    next_offset = 0
     used = 0
     eof = True
     with path.open("rb") as stream:
@@ -36,6 +41,8 @@ def read(path, args):
                 break
             if part.endswith(b"\n"):
                 line += 1
+        if offset:
+            stream.seek(offset, os.SEEK_CUR)
         while True:
             part = stream.readline(MAX_PAGE + 1)
             if not part:
@@ -45,7 +52,12 @@ def read(path, args):
                 break
             if len(part) > MAX_PAGE:
                 if not lines:
-                    raise ValueError("该行超过单页字节上限，可用 Bash 处理")
+                    page = part[:MAX_PAGE]
+                    if b"\x00" in page:
+                        raise ValueError("二进制内容可用 Bash 处理")
+                    text = codecs.getincrementaldecoder("utf-8")().decode(page, final=False)
+                    lines.append(text)
+                    next_offset = offset + len(text.encode("utf-8"))
                 eof = False
                 break
             if used + len(part) > MAX_PAGE:
@@ -57,8 +69,11 @@ def read(path, args):
             used += len(part)
     if version(path) != key:
         raise ValueError("文件在读取期间已改变，请重新读取")
-    return {"version": key, "text": "".join(lines), "start": start,
-            "next": None if eof else start + len(lines), "eof": eof}
+    result = {"version": key, "text": "".join(lines), "start": start,
+              "next": None if eof else start + len(lines), "eof": eof}
+    if next_offset:
+        result.update(next=start, nextByteOffset=next_offset)
+    return result
 
 
 def existing(path):
