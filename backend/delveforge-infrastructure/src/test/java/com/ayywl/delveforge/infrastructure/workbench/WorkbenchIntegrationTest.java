@@ -148,21 +148,26 @@ class WorkbenchIntegrationTest {
         String owner = legacy.beginProject("legacy", null);
         legacy.projectResult(owner, temp.resolve("workcopy").toString(), null);
         String chat = legacy.conversation(owner, "四工具历史");
-        String run = legacy.receive(chat, "original", "原始请求", 4).runId();
-        legacy.next(run);
-        legacy.assistant(run, new AgentProtocol.Reply("", List.of(tool("original-bash")), 1L, null, ""));
-        var call = legacy.pending(run).getFirst();
-        assertTrue(legacy.prepare(call, new ExecutionEnvironment.Prepared("saved-container", "boot", "saved-exec")));
-        assertTrue(legacy.admit(call));
+        String run = "legacy-run", invocation = "legacy-invocation";
         var jdbc = new JdbcTemplate(source);
-        jdbc.update("UPDATE invocation SET token_hash='legacy-hash' WHERE id=?", call.id());
-        legacy.capture(call.id(), "stdout", "existing bytes".getBytes(StandardCharsets.UTF_8));
+        // 用 V9 的存储格式构造升级输入，避免让当前版本的写入器操作旧 schema。
+        jdbc.update("INSERT INTO run(id,conversation_id,project_id,state,started_at,allowance)"
+                + " VALUES(?,?,?,'RUNNING','1',4)", run, chat, owner);
+        jdbc.update("INSERT INTO input(conversation_id,request_id,text,accepted_at,acknowledged_run,consumed)"
+                + " VALUES(?,'original','原始请求','1',?,1)", chat, run);
+        jdbc.update("INSERT INTO record(conversation_id,run_id,role,text,recorded_at) VALUES(?,?,'user','原始请求','1')", chat, run);
+        jdbc.update("INSERT INTO record(conversation_id,run_id,role,calls,recorded_at) VALUES(?,?,'assistant',?,'2')",
+                chat, run, "[{\"id\":\"original-bash\",\"name\":\"Bash\",\"arguments\":\"{}\"}]");
+        jdbc.update("INSERT INTO invocation(id,run_id,assistant_seq,position,provider_id,name,arguments,state,"
+                + "generation,container,exec_id,token_hash) VALUES(?,?,2,0,'original-bash','Bash','{}','ADMITTED',"
+                + "'boot','saved-container','saved-exec','legacy-hash')", invocation, run);
+        legacy.capture(invocation, "stdout", "existing bytes".getBytes(StandardCharsets.UTF_8));
         var before = legacy.timeline(chat);
 
         Flyway.configure().dataSource(source).locations("classpath:db/workbench").load().migrate();
         var upgraded = new SqliteWorkbench(source, json);
         var active = upgraded.pending(run).getFirst();
-        assertEquals(call.id(), active.id());
+        assertEquals(invocation, active.id());
         assertEquals("ADMITTED", active.state());
         assertEquals("saved-container", active.container());
         assertEquals("boot", active.generation());

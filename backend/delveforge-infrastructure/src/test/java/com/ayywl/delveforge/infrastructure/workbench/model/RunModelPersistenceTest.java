@@ -5,6 +5,7 @@ import com.ayywl.delveforge.application.agent.AgentException;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.ConversationContext;
 import com.ayywl.delveforge.application.workbench.Workbench;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Choice;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
@@ -23,14 +24,21 @@ import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.messages.part.ToolCallPart;
 import org.springframework.ai.chat.messages.part.UnknownPart;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.sqlite.SQLiteDataSource;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -73,7 +81,7 @@ class RunModelPersistenceTest {
 
     @Test
     void queuePauseResumeAndTerminalSwitchUseTheFrozenConfigurationPerConversation() {
-        migrate("8");
+        migrate("latest");
         var store = open(2);
         String a = conversation(store), b = conversation(store), c = conversation(store);
         store.selectModel(b, claude);
@@ -104,6 +112,55 @@ class RunModelPersistenceTest {
         assertEquals(original, store.runModel(queued));
         assertThrows(org.springframework.dao.DataAccessException.class, () ->
                 new JdbcTemplate(database()).update("UPDATE run SET model_config='{}' WHERE id=?", queued));
+    }
+
+    @Test
+    void lateCatalogDownloadAfterCloseCannotOverwriteCacheOrWakeSubscribers() throws IOException {
+        var changes = new ArrayList<WorkbenchChanges.Part>();
+        var catalog = new WorkbenchCatalog(root, json, (part, scope, key) -> changes.add(part));
+        byte[] bundled;
+        try (var input = WorkbenchCatalog.class.getResourceAsStream("/workbench-models.json")) {
+            bundled = input.readAllBytes();
+        }
+        var updated = new String(bundled, StandardCharsets.UTF_8).replace("GPT-6.2 Sol", "Fixture model")
+                .getBytes(StandardCharsets.UTF_8);
+        catalog.publish(updated, catalog.parse(updated));
+        assertEquals(List.of(WorkbenchChanges.Part.CATALOG), changes);
+        catalog.close();
+        catalog.publish(bundled, catalog.parse(bundled));
+        assertArrayEquals(updated, Files.readAllBytes(root.resolve("models-dev.json")));
+        assertEquals(List.of(WorkbenchChanges.Part.CATALOG), changes);
+    }
+
+    @Test
+    void modelConfigurationPublishesOnlyChangesIncludingPersistedNegativeEvidence() {
+        migrate("latest");
+        var changes = new ArrayList<WorkbenchChanges.Change>();
+        var jdbc = new JdbcTemplate(database());
+        var models = models();
+        var credentials = new ProviderCredentials(jdbc, env::get,
+                (part, scope, key) -> changes.add(new WorkbenchChanges.Change(part, scope, key)));
+        var catalog = new WorkbenchChanges.Change(WorkbenchChanges.Part.CATALOG, null, null);
+        var config = models.freeze(deepseek);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        tx.executeWithoutResult(status -> {
+            credentials.recordValidation(config, false);
+            assertTrue(changes.isEmpty());
+            status.setRollbackOnly();
+        });
+        assertTrue(changes.isEmpty());
+        assertEquals(config, models.freeze(deepseek));
+        credentials.recordValidation(config, false);
+        assertEquals(List.of(catalog), changes);
+        assertThrows(WorkbenchRejection.class, () -> models.freeze(deepseek));
+        credentials.recordValidation(config, false);
+        assertEquals(List.of(catalog), changes);
+        changes.clear();
+        credentials.save(ProviderFamily.DEEPSEEK, "global", "", "fixture-only");
+        assertThrows(WorkbenchRejection.class, () -> credentials.recordValidation(config, true));
+        credentials.delete(ProviderFamily.DEEPSEEK);
+        credentials.delete(ProviderFamily.DEEPSEEK);
+        assertEquals(List.of(catalog, catalog), changes);
     }
 
     @Test
@@ -139,14 +196,18 @@ class RunModelPersistenceTest {
     }
 
     @Test
-    void upgradeKeepsPositiveEvidenceAndHistoricalRunsButReleasesAmbiguousV8Failures() {
+    void upgradeKeepsPositiveEvidenceAndHistoricalRunsButReleasesAmbiguousV8Failures() throws Exception {
         migrate("8");
         var models = models();
         models.save("deepseek", "global", "", "fixture");
         var store = open(2);
-        String run = store.receive(conversation(store), "1", "test", 3).runId();
-        var frozen = store.runModel(run);
+        String chat = conversation(store);
+        String run = "v8-run";
+        var frozen = models.freeze(deepseek);
         var jdbc = new JdbcTemplate(database());
+        jdbc.update("INSERT INTO run(id,conversation_id,project_id,state,started_at,allowance,model_config)"
+                + " SELECT ?,id,project_id,'COMPLETED','1',3,? FROM conversation WHERE id=?",
+                run, json.writeValueAsString(frozen), chat);
         for (String ref : List.of(frozen.credentialRef(), models.freeze(claude).credentialRef(), "orphan")) {
             jdbc.update("INSERT INTO model_validation VALUES(?,?,?,1)", ref, deepseek.model(), "off");
             jdbc.update("INSERT INTO model_validation VALUES(?,?,?,0)", ref, deepseek.model(), deepseek.effort());
@@ -191,7 +252,7 @@ class RunModelPersistenceTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void completePartsSurviveRestartAndCrossProviderHistoryUsesReceipts(boolean fromClaude) throws Exception {
-        migrate("8");
+        migrate("latest");
         var store = open(2);
         String conversation = conversation(store);
         var producer = fromClaude ? claude : deepseek;
@@ -244,6 +305,22 @@ class RunModelPersistenceTest {
         assertTrue(restarted.timeline(conversation).toString().contains("real receipt"));
     }
 
+
+    @Test
+    void disabledRemoteToolStillProjectsItsReceiptAndOriginalHistoryReference() {
+        var call = new AgentProtocol.ToolCall("call", "mcp_github_issues_issue_read", "{\"method\":\"get\"}");
+        var proposed = new Workbench.Entry(31, new AgentProtocol.Message("assistant", "", List.of(call), null, null));
+        var result = new Workbench.Entry(32, new AgentProtocol.Message("tool",
+                "{\"invocation\":\"inv-1\",\"operationStatus\":\"SUCCEEDED\",\"value\":{\"text\":\"saved fact\"}}",
+                List.of(), call.id(), call.name()), false, new Workbench.Receipt("inv-1", "FINISHED", null, false, "MCP"));
+        var replay = HistoryProjection.project(claude, List.of(), List.of(proposed, result), ConversationContext.TOOLS);
+        assertEquals(1, replay.size());
+        assertTrue(replay.getFirst().calls().isEmpty());
+        assertTrue(replay.getFirst().text().contains("saved fact"));
+        assertTrue(replay.getFirst().text().contains("inv-1") && replay.getFirst().text().contains("[#32]"));
+        assertFalse(replay.getFirst().text().contains("退出码"));
+    }
+
     @Test
     void inputReserveCoversMeasuredToolOverheadWithoutPenalizingPlainText() {
         var user = List.of(AgentProtocol.Message.text("user", "请调用一次无参数 Ping。收到工具结果后仅回复 receipt 字段的值。"));
@@ -260,7 +337,7 @@ class RunModelPersistenceTest {
 
     @Test
     void smallerContextPausesBeforeTruncatingNewUserRequirements() throws Exception {
-        migrate("8");
+        migrate("latest");
         var cache = json.readTree(getClass().getResourceAsStream("/workbench-models.json"));
         var limits = (com.fasterxml.jackson.databind.node.ObjectNode) cache.at("/alibaba/models/qwen3.5-plus/limit");
         limits.put("context", 4096).put("input", 4096).put("output", 512);
@@ -321,7 +398,7 @@ class RunModelPersistenceTest {
         jdbc.update("INSERT INTO run(id,conversation_id,project_id,state,started_at,allowance) VALUES('legacy',?,?,'PAUSED','1',8)", c, p);
         jdbc.update("INSERT INTO record(conversation_id,run_id,role,text,calls,reasoning,recorded_at)"
                 + " VALUES(?,'legacy','assistant','visible','[]','old-private','1')", c);
-        migrate("8");
+        migrate("latest");
         var upgraded = open(2);
         var frozen = upgraded.runModel("legacy");
         assertEquals("pre-V8", frozen.capabilityVersion());

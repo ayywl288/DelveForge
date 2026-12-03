@@ -103,7 +103,9 @@ public final class ProjectWorkcopies implements ProjectFiles {
             if (!directory.toRealPath().getParent().equals(parent)) {
                 throw new IOException("目录已移动");
             }
-            new ProcessBuilder("explorer.exe", directory.toString()).start();
+            var explorer = new ProcessBuilder("explorer.exe", directory.toString());
+            GithubIssuesClient.removeTokenFrom(explorer.environment());
+            explorer.start();
         } catch (IOException | IllegalArgumentException e) {
             throw new WorkbenchRejection(WorkbenchRejection.Kind.MISSING, "无法打开指定项目工作副本");
         }
@@ -257,7 +259,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
         }
     }
 
-    private static void rejectLink(Path p) throws IOException {
+    static void rejectLink(Path p) throws IOException {
         if (Files.isSymbolicLink(p)
                 || System.getProperty("os.name").startsWith("Windows")
                         && (((Number)
@@ -287,6 +289,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
                                 cwd.toString()));
         command.addAll(List.of(args));
         var builder = new ProcessBuilder(command);
+        GithubIssuesClient.removeTokenFrom(builder.environment());
         // 防止继承调用者的 Git 工作树、索引、外部 helper 或配置覆盖。
         builder.environment()
                 .keySet()

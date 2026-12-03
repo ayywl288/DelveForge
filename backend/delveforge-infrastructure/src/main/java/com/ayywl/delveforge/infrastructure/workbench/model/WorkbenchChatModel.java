@@ -60,7 +60,13 @@ final class WorkbenchChatModel implements AgentModelPort {
 
     @Override
     public List<AgentProtocol.Message> projectHistory(List<AgentProtocol.Message> prefix, List<Entry> entries) {
-        return HistoryProjection.project(config.choice(), prefix, entries, ConversationContext.TOOLS);
+        return projectHistory(prefix, entries, ConversationContext.TOOLS);
+    }
+
+    @Override
+    public List<AgentProtocol.Message> projectHistory(List<AgentProtocol.Message> prefix, List<Entry> entries,
+            List<AgentProtocol.ToolSpec> tools) {
+        return HistoryProjection.project(config.choice(), prefix, entries, tools);
     }
 
     @Override

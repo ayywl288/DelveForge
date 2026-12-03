@@ -139,6 +139,24 @@ function Set-DfEnvironment {
     [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
 }
 
+function Start-DfProcess {
+    param([string] $Root, [string] $Executable, [string[]] $Arguments, [hashtable] $Environment)
+
+    $previous = @{}
+    try {
+        # 密钥仅经进程环境继承；编码命令中只包含启动代码和非敏感路径。
+        foreach ($name in $Environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            Set-DfEnvironment $name $Environment[$name]
+        }
+        return Start-Process -FilePath $Executable -WorkingDirectory $Root -ArgumentList $Arguments -WindowStyle Normal -PassThru
+    } finally {
+        foreach ($name in $previous.Keys) {
+            Set-DfEnvironment $name $previous[$name]
+        }
+    }
+}
+
 function Start-DfTerminal {
     param([string] $Root, [string] $Command, [hashtable] $Environment)
 
@@ -147,20 +165,7 @@ function Start-DfTerminal {
         $shellName = 'pwsh.exe'
     }
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
-    $previous = @{}
-    try {
-        # 密钥仅经进程环境继承；编码命令中只包含启动代码和非敏感路径。
-        foreach ($name in $Environment.Keys) {
-            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-            Set-DfEnvironment $name $Environment[$name]
-        }
-        return Start-Process -FilePath (Join-Path $PSHOME $shellName) -WorkingDirectory $Root `
-            -ArgumentList @('-NoProfile', '-NoExit', '-EncodedCommand', $encoded) -WindowStyle Normal -PassThru
-    } finally {
-        foreach ($name in $previous.Keys) {
-            Set-DfEnvironment $name $previous[$name]
-        }
-    }
+    return Start-DfProcess $Root (Join-Path $PSHOME $shellName) @('-NoProfile', '-NoExit', '-EncodedCommand', $encoded) $Environment
 }
 
 function Get-DfListenerOwners {
@@ -226,18 +231,18 @@ function Invoke-DfSetup {
     param([string] $Root, [string] $DataDirectory, [int] $BackendPort, [string] $EnvironmentAction)
     $ErrorActionPreference = 'Stop'
     $dataPath = [IO.Path]::GetFullPath($DataDirectory)
-    $providerEnvironment = @{}
+    $backendEnvironment = @{}
     foreach ($name in @('OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY','GOOGLE_API_KEY',
             'DEEPSEEK_API_KEY','ZAI_API_KEY','DASHSCOPE_API_KEY','MOONSHOT_API_KEY','OPENROUTER_API_KEY',
-            'DELVEFORGE_CREDENTIAL_MASTER_KEY')) {
-        $providerEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            'DELVEFORGE_CREDENTIAL_MASTER_KEY','DELVEFORGE_GITHUB_MCP_TOKEN')) {
+        $backendEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
     $previousJava = [Environment]::GetEnvironmentVariable('JAVA_HOME','Process')
     Push-Location -LiteralPath $Root
     try {
+        foreach ($name in $backendEnvironment.Keys) { Set-DfEnvironment $name $null }
         $dependencies = Get-DfDependencies $Root
         Assert-DfPortsFree $BackendPort
-        foreach ($name in $providerEnvironment.Keys) { Set-DfEnvironment $name $null }
         Set-DfEnvironment 'JAVA_HOME' $dependencies.JavaHome
         $initializer = Join-Path $Root 'runtime/workbench/Initialize-Environment.ps1'
         & $initializer -DataDirectory $dataPath -Action $EnvironmentAction
@@ -245,13 +250,11 @@ function Invoke-DfSetup {
         Assert-DfPortsFree $BackendPort
         $pom = [xml](Get-Content -Raw -LiteralPath (Join-Path $Root 'pom.xml'))
         $jar = Join-Path $Root "backend/delveforge-app/target/delveforge-app-$($pom.project.version).jar"
-        $backendCommand = 'Set-Location -LiteralPath {0}; & {1} -jar {2}' -f (ConvertTo-DfLiteral $Root),
-            (ConvertTo-DfLiteral $dependencies.Java), (ConvertTo-DfLiteral $jar)
         $configuration = @{ SERVER_PORT = $BackendPort.ToString(); DELVEFORGE_WORKBENCH_DIRECTORY = $dataPath }
-        foreach ($name in $providerEnvironment.Keys) {
-            if ($providerEnvironment[$name]) { $configuration[$name] = $providerEnvironment[$name] }
+        foreach ($name in $backendEnvironment.Keys) {
+            if ($backendEnvironment[$name]) { $configuration[$name] = $backendEnvironment[$name] }
         }
-        $backend = Start-DfTerminal $Root $backendCommand $configuration
+        $backend = Start-DfProcess $Root $dependencies.Java @('-jar', ('"' + $jar + '"')) $configuration
         Wait-DfConnectivity $BackendPort $backend
         $frontendCommand = "Set-Location -LiteralPath {0}; & {1} dev --host 127.0.0.1 --port 5173 --strictPort" -f (
             ConvertTo-DfLiteral (Join-Path $Root 'frontend')), (ConvertTo-DfLiteral $dependencies.Pnpm)
@@ -260,7 +263,7 @@ function Invoke-DfSetup {
         Write-Host 'DelveForge: http://127.0.0.1:5173'
         Write-Host "Windows workcopies: $(Join-Path $dataPath 'projects')"
     } finally {
-        foreach ($name in $providerEnvironment.Keys) { Set-DfEnvironment $name $providerEnvironment[$name] }
+        foreach ($name in $backendEnvironment.Keys) { Set-DfEnvironment $name $backendEnvironment[$name] }
         Set-DfEnvironment 'JAVA_HOME' $previousJava
         Pop-Location
     }

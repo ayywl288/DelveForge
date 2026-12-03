@@ -1,23 +1,34 @@
 package com.ayywl.delveforge.workbench;
 
+import com.ayywl.delveforge.application.agent.AgentProtocol;
+import com.ayywl.delveforge.application.workbench.Workbench;
+
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class WorkbenchApplicationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -60,6 +71,67 @@ class WorkbenchApplicationTest {
             assertEquals("user file", Files.readString(file));
             assertArrayEquals(historical, Files.readAllBytes(retired));
         }
+    }
+
+    @Test
+    @Timeout(25)
+    void streamingThroughLocalMvcRestoresCommittedMessagesWithoutDispatch() throws Exception {
+        Path retired = directory.resolve("old.db");
+        String chat;
+        String messageId;
+        try (var client = HttpClient.newHttpClient(); var app = start(retired)) {
+            var store = app.getBean(Workbench.class);
+            String project = store.beginProject("P", null);
+            store.projectResult(project, Files.createDirectories(directory.resolve("workbench/projects").resolve(project)).toString(), null);
+            chat = store.conversation(project, "C");
+            URI events = base(app).resolve("/api/workbench/conversations/" + chat + "/events");
+            assertEquals(404, get(client, base(app), "/api/workbench/conversations/missing").statusCode());
+            var missing = HttpRequest.newBuilder(base(app).resolve("/api/workbench/conversations/missing/events"))
+                    .header("Accept", "text/event-stream").GET().build();
+            assertEquals(404, client.send(missing, HttpResponse.BodyHandlers.discarding()).statusCode());
+            var forbidden = HttpRequest.newBuilder(events).header("Origin", "http://p-123.localhost:5173").GET().build();
+            assertEquals(403, client.send(forbidden, HttpResponse.BodyHandlers.discarding()).statusCode());
+            try (var reader = openStream(client, events)) {
+                assertEquals(0, frame(reader, "snapshot").path("messages").size());
+                // 只持久化夹具，不经 Agent 分派，不调用提供方。
+                var accepted = store.receive(chat, "R1", "T", 4);
+                messageId = accepted.messageId();
+                assertEquals(messageId, frame(reader, "update").at("/messages/0/messageId").asText());
+                store.next(accepted.runId());
+                var user = frame(reader, "update").at("/messages/0");
+                assertEquals(messageId, user.path("messageId").asText());
+                assertEquals("R1", user.path("requestId").asText());
+                assertEquals("user", user.path("role").asText());
+                store.assistant(accepted.runId(), new AgentProtocol.Reply("done", List.of(), 0L, null, "private-reason"));
+                assertEquals("done", frame(reader, "update").at("/messages/0/text").asText());
+            }
+        }
+        try (var client = HttpClient.newHttpClient(); var app = start(retired);
+                var reader = openStream(client, base(app).resolve("/api/workbench/conversations/" + chat + "/events"))) {
+            var view = frame(reader, "snapshot");
+            assertEquals(2, view.path("messages").size());
+            assertEquals(messageId, view.at("/messages/0/messageId").asText());
+            assertEquals("COMPLETED", view.at("/runs/0/state").asText());
+            assertEquals(0, view.at("/runs/0/requests").asInt());
+            assertFalse(view.toString().contains("private-reason"));
+        }
+    }
+
+    private static BufferedReader openStream(HttpClient client, URI events) throws Exception {
+        var request = HttpRequest.newBuilder(events).header("Accept", "text/event-stream")
+                .timeout(Duration.ofSeconds(5)).GET().build();
+        var response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        assertEquals(200, response.statusCode());
+        assertEquals("text/event-stream", response.headers().firstValue("Content-Type").orElse("").split(";")[0]);
+        return new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8));
+    }
+
+    private static JsonNode frame(BufferedReader reader, String event) throws Exception {
+        assertEquals("event:" + event, reader.readLine());
+        String data = reader.readLine();
+        assertNotNull(data);
+        assertEquals("", reader.readLine());
+        return JSON.readTree(data.substring("data:".length()));
     }
 
     private ServletWebServerApplicationContext start(Path retired) {

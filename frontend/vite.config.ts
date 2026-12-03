@@ -19,6 +19,15 @@ export default defineConfig(({ mode }) => {
           // SSE 是长连接；代理不人为中断或重试。
           timeout: 0,
           proxyTimeout: 0,
+          configure(proxy) {
+            proxy.on("proxyRes", (upstream, _request, downstream) => {
+              if (!upstream.headers["content-type"]?.startsWith("text/event-stream")) return;
+              // 上游在分块响应中途断开时，浏览器也必须收到断流，才能重取快照。
+              upstream.once("close", () => {
+                if (!upstream.complete) downstream.destroy();
+              });
+            });
+          },
         },
       },
     },

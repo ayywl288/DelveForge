@@ -1,7 +1,9 @@
 package com.ayywl.delveforge.infrastructure.workbench.model;
 
 import com.ayywl.delveforge.application.agent.AgentException;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Frozen;
+import com.ayywl.delveforge.infrastructure.workbench.CommittedChanges;
 
 import com.sun.jna.Platform;
 import com.sun.jna.platform.win32.Crypt32Util;
@@ -29,12 +31,18 @@ final class ProviderCredentials {
     record Reference(String preset, String workspace, String id, boolean saved) {}
 
     private final JdbcTemplate jdbc;
+    private final CommittedChanges changes;
     private final TransactionTemplate transactions;
     private final Function<String, String> environment;
     private final SecureRandom random = new SecureRandom();
 
     ProviderCredentials(JdbcTemplate jdbc, Function<String, String> environment) {
+        this(jdbc, environment, WorkbenchChanges.NONE);
+    }
+
+    ProviderCredentials(JdbcTemplate jdbc, Function<String, String> environment, WorkbenchChanges sink) {
         this.jdbc = jdbc;
+        changes = new CommittedChanges(sink);
         this.transactions = new TransactionTemplate(new DataSourceTransactionManager(
                 Objects.requireNonNull(jdbc.getDataSource())));
         this.environment = environment;
@@ -126,18 +134,21 @@ final class ProviderCredentials {
                     ON CONFLICT(provider) DO UPDATE SET preset=excluded.preset,workspace=excluded.workspace,
                         credential_ref=excluded.credential_ref,ciphertext=excluded.ciphertext
                     """, family.id(), preset, workspace, ref.id(), encrypted);
+            changes.mark(WorkbenchChanges.Part.CATALOG, null);
         });
     }
 
     void delete(ProviderFamily family) {
         transactions.executeWithoutResult(status -> {
-            removeValidation(family, "");
-            jdbc.update("DELETE FROM workbench_provider WHERE provider=?", family.id());
+            int removed = removeValidation(family, "");
+            if (jdbc.update("DELETE FROM workbench_provider WHERE provider=?", family.id()) != 0 || removed != 0) {
+                changes.mark(WorkbenchChanges.Part.CATALOG, null);
+            }
         });
     }
 
-    private void removeValidation(ProviderFamily family, String shadowedEnvironmentRef) {
-        jdbc.update("""
+    private int removeValidation(ProviderFamily family, String shadowedEnvironmentRef) {
+        return jdbc.update("""
                 DELETE FROM model_validation WHERE credential_ref=?
                     OR credential_ref=(SELECT credential_ref FROM workbench_provider WHERE provider=?)
                 """, shadowedEnvironmentRef, family.id());
@@ -151,9 +162,12 @@ final class ProviderCredentials {
                 SELECT ?,?,?,? WHERE ?=COALESCE(
                     (SELECT credential_ref FROM workbench_provider WHERE provider=?), ?)
                 ON CONFLICT(credential_ref,model,effort) DO UPDATE SET compatible=excluded.compatible
+                WHERE compatible!=excluded.compatible
                 """, config.credentialRef(), config.choice().model(), config.choice().effort(), compatible,
                 config.credentialRef(), family.id(), environmentReference(family).id());
-        if (written == 0) {
+        if (written != 0) {
+            changes.mark(WorkbenchChanges.Part.CATALOG, null);
+        } else if (!reference(family).id().equals(config.credentialRef())) {
             throw ProviderFamily.invalid("凭据已变更，请重新验证");
         }
     }

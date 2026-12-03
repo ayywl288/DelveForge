@@ -4,6 +4,7 @@ import com.ayywl.delveforge.application.agent.AgentContextBudget;
 import com.ayywl.delveforge.application.agent.AgentException;
 import com.ayywl.delveforge.application.agent.AgentModelFailure;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -21,7 +22,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 /** 宿主的模型配置、能力与凭据解析。共享目录和连接池，模型选择由 Run 快照传入。 */
-public final class SpringWorkbenchModels implements WorkbenchModels {
+public final class SpringWorkbenchModels implements WorkbenchModels, AutoCloseable {
     private final WorkbenchCatalog metadata;
     private final ProviderCredentials credentials;
     private final JdbcTemplate jdbc;
@@ -35,16 +36,27 @@ public final class SpringWorkbenchModels implements WorkbenchModels {
     public SpringWorkbenchModels(DataSource source, ObjectMapper json, Path root, Choice initial,
             AgentContextBudget ceiling, Duration timeout, int requestBytes, int responseBytes,
             Function<String, String> environment) {
+        this(source, json, root, initial, ceiling, timeout, requestBytes, responseBytes, environment, WorkbenchChanges.NONE);
+    }
+
+    public SpringWorkbenchModels(DataSource source, ObjectMapper json, Path root, Choice initial,
+            AgentContextBudget ceiling, Duration timeout, int requestBytes, int responseBytes,
+            Function<String, String> environment, WorkbenchChanges changes) {
         jdbc = new JdbcTemplate(source);
-        credentials = new ProviderCredentials(jdbc, environment);
+        credentials = new ProviderCredentials(jdbc, environment, changes);
         credentials.removeInactiveEnvironmentChecks();
-        metadata = new WorkbenchCatalog(root, json);
+        metadata = new WorkbenchCatalog(root, json, changes);
         this.initial = initial;
         this.ceiling = ceiling;
         this.requestBytes = requestBytes;
         this.responseBytes = responseBytes;
         models = new ProviderChatModels(timeout);
         http = ModelTransport.client(timeout);
+    }
+
+    @Override
+    public void close() {
+        metadata.close();
     }
 
     @Override

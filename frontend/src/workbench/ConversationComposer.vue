@@ -2,17 +2,32 @@
 import { computed, nextTick, ref } from 'vue'
 import Icon from '../components/NavigationIcon.vue'
 import type { Run } from './api'
-const props = defineProps<{ run?: Run; active: boolean; pending: boolean; loading: boolean; exhausted: boolean;
+import SkillPicker from './SkillPicker.vue'
+const props = defineProps<{ conversation: string; retrying?: ReadonlySet<string>; deliveries: { requestId: string; text: string; selectedSkillIds: string[] }[]; run?: Run; active: boolean; pending: boolean; loading: boolean; exhausted: boolean;
     minLimit: number; validLimit: boolean; queued: boolean; away: boolean; defaultLimit?: number; notice: string }>()
+const selected = defineModel<string[]>('selected', { required: true })
 const draft = defineModel<string>({ required: true })
 const limit = defineModel<number | ''>('limit', { required: true })
-const emit = defineEmits<{ send: []; control: [op: 'stop' | 'continue' | 'reconcile' | 'cancel-queue']; returnToRun: [] }>()
+const emit = defineEmits<{ send: []; retry: [id: string]; control: [op: 'stop' | 'continue' | 'reconcile' | 'cancel-queue']; returnToRun: [] }>()
 const area = ref<HTMLTextAreaElement>()
 const steering = computed(() => props.run?.state === 'RUNNING')
 const canSend = computed(() => draft.value.trim() && !props.pending && !props.loading
     && (props.active || props.run?.state === 'PAUSED' || props.validLimit))
 const showContinue = computed(() => props.run?.state === 'PAUSED')
-function submit() { if (canSend.value) emit('send') }
+// 只在用户激活当前控件时交接焦点。稍后的 HTTP 与 SSE 确认可能属于更早的草稿。
+function focusEditorFrom(control?: EventTarget | null) {
+    if (control && control === document.activeElement) area.value?.focus({ preventScroll: true })
+}
+function submit(event?: SubmitEvent) {
+    if (!canSend.value) return
+    focusEditorFrom(event?.submitter)
+    emit('send')
+}
+function retry(id: string, event: MouseEvent) {
+    // 键盘或辅助技术激活按钮时，在它禁用或移除前移交焦点。
+    if (event.detail === 0) focusEditorFrom(event.currentTarget)
+    emit('retry', id)
+}
 function shortcut(e: KeyboardEvent) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); submit() }
 }
@@ -42,12 +57,17 @@ defineExpose({ focus })
                     <label>任务请求总上限<input v-model.number="limit" type="number" min="1" max="10000" :placeholder="String(defaultLimit ?? '')"><small>1 至 10,000 次请求</small></label>
                 </details>
                 <span v-else class="composer-context"><Icon name="conversation" />{{ steering ? '任务中可随时补充' : active ? '等待执行状态确认' : '继续当前任务' }}</span>
+                <SkillPicker :key="conversation" :conversation="conversation" v-model="selected" />
                 <span class="shortcut">Ctrl / ⌘ + Enter</span>
                 <button v-if="active && run?.state !== 'STOPPING'" class="stop-btn" type="button" title="停止任务" aria-label="停止任务" :disabled="pending" @click="emit('control','stop')"><Icon name="stop" /></button>
                 <slot name="models" />
                 <button class="send-btn" type="submit" :disabled="!canSend" :aria-label="active ? '发送补充' : '发送消息'" :title="active ? '发送补充' : '发送消息'"><Icon name="send" /></button>
             </div>
         </form>
+        <div v-for="item in deliveries" :key="item.requestId" class="ack delivery-recovery">
+            <span>等待确认 · {{ item.text.slice(0, 40) }} {{ item.selectedSkillIds.join('、') }}</span>
+            <button type="button" :disabled="pending || retrying?.has(item.requestId)" @click="retry(item.requestId, $event)">重试原消息</button>
+        </div>
         <div v-if="notice" class="ack" role="status"><Icon name="check" />{{ notice }}</div>
     </div>
 </template>

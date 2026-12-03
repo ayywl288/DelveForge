@@ -1,6 +1,7 @@
 import { createApp, nextTick } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
+import { mockStreams } from './streamFixture'
 
 const projects = [{ id: 'p', name: '本机项目', workcopy: 'D:\\projects\\p', state: 'READY', detail: null }]
 const conversations = [{ id: 'c1', title: '第一次调查', project_id: 'p' }, { id: 'c2', title: '后续调整', project_id: 'p' }]
@@ -19,6 +20,7 @@ function mount(post?: (url: string, body: Record<string, string>) => unknown, na
         if (options?.method === 'POST') return new Response(JSON.stringify(post?.(url, JSON.parse(String(options.body))) || {}))
         return new Response(JSON.stringify(url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
     })
+    mockStreams(() => currentFeed)
     vi.stubGlobal('fetch', fetcher)
     const root = document.createElement('div'); document.body.append(root)
     const app = createApp(App); app.mount(root); dispose.push(() => app.unmount())
@@ -143,7 +145,7 @@ it('活动 Run 中仍可发送纠正，网络应答丢失后用相同消息 ID �
     field.value = '保留现有接口'; field.dispatchEvent(new Event('input')); await nextTick()
     root.querySelector('.composer')!.dispatchEvent(new Event('submit')); await settle()
     expect(field.value).toBe('保留现有接口')
-    root.querySelector('.composer')!.dispatchEvent(new Event('submit')); await settle()
+    root.querySelector<HTMLButtonElement>('.ack button')!.click(); await settle()
     expect(ids.length).toBe(2); expect(ids[1]).toEqual(ids[0])
     expect(field.value).toBe(''); expect(root.textContent).toContain('消息已保存')
 })

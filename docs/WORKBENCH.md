@@ -12,6 +12,18 @@ Windows 在本机使用当前登录用户的 DPAPI。其他系统保存密钥前
 
 运行库与存储选择见 [ADR-0030](decisions/0030-workbench-model-configuration-and-replay.md)。提供方参数说明见 [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode/)、[Claude](https://platform.claude.com/docs/en/build-with-claude/effort)、[Gemini](https://ai.google.dev/gemini-api/docs/thinking)、[OpenAI](https://developers.openai.com/api/docs/models)、[智谱 Coding Plan](https://zcode.z.ai/en/docs/configuration)、[百炼区域](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/beijing-access-information)、[Kimi](https://platform.kimi.ai/docs/models) 和 [OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)。
 
+## 持久指令与 Skills
+
+工作台标题栏的「指令」可编辑所有项目共用的 `<工作台数据目录>/user/AGENTS.md`。项目专属指令写入已登记工作副本根目录的 `AGENTS.md`。两者在新任务开始时读取，当前消息的明确要求优先。
+
+将用户 Skill 的完整目录放入 `<工作台数据目录>/user/skills/<名称>/`，或将项目 Skill 放入工作副本的 `.agents/skills/<名称>/`。`SKILL.md` 顶部的 YAML 须含与目录相同的 `name` 和非空 `description`。同名时采用项目版本。发送框的「Skills」可为一条消息勾选多个条目，未勾选时助手也可从目录按需读取。[Agent Skills 格式](https://agentskills.io/specification)
+
+在容器里，用户 Skills 的路径为 `/opt/delveforge/user-skills`，以只读方式挂载。引用、脚本和资源相对各自 Skill 的目录解析。脚本使用容器已有的解释器和依赖，写入工作副本或可写缓存目录。已有环境如提示缺少挂载，在「工作副本 → 项目开发环境」显式重建。
+
+## GitHub Issues 连接
+
+启用时，在宿主为工作台进程提供单独的环境变量 `DELVEFORGE_GITHUB_MCP_TOKEN`，并设置 Spring 启动参数 `--delveforge.workbench.github-issues.enabled=true`。令牌应只授予需要的仓库和 Issues 读取权限，公共仓库工作流可选 Public repositories。可在「指令」中查看连接状态。连接默认关闭。已启用的连接在新任务准备时发现工具，随后可按仓库和编号读取 Issue 或分页读取评论。断线后可从历史查看已保存的回执和输出。[能力预算和恢复语义](decisions/0037-skills-and-host-tools.md)
+
 ## 外观
 
 工作台默认跟随系统。点右上角的月亮切换到深色，点太阳切换到浅色。旁边的小箭头打开「浅色」「深色」「跟随系统」菜单，勾号表示当前偏好。手动选择会保存在本浏览器中。恢复「跟随系统」后，系统配色变化会立即反映在工作台和代码高亮上。

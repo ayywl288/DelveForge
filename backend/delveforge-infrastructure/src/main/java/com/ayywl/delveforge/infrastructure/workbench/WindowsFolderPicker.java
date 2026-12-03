@@ -41,9 +41,11 @@ final class WindowsFolderPicker {
             }
             Path powershell = Path.of(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
             String script = Base64.getEncoder().encodeToString(DIALOG.getBytes(StandardCharsets.UTF_16LE));
-            Process dialog = new ProcessBuilder(powershell.toString(), "-NoProfile", "-NonInteractive", "-STA",
+            var builder = new ProcessBuilder(powershell.toString(), "-NoProfile", "-NonInteractive", "-STA",
                     "-WindowStyle", "Hidden", "-EncodedCommand", script)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                    .redirectError(ProcessBuilder.Redirect.DISCARD);
+            GithubIssuesClient.removeTokenFrom(builder.environment());
+            Process dialog = builder.start();
             try (var input = dialog.getInputStream()) {
                 String path = new String(input.readAllBytes(), StandardCharsets.UTF_8);
                 if (dialog.waitFor() != 0) {

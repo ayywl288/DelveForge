@@ -4,7 +4,7 @@ import ProjectEnvironment from './ProjectEnvironment.vue'
 import Icon from '../components/NavigationIcon.vue'
 import type { Project, RuntimeSettings, Run } from './api'
 import { projectRelativePath, type ToolActivity } from './activity'
-const props = defineProps<{ mode: 'workspace' | 'model'; project?: Project; changes: ToolActivity[];
+const props = defineProps<{ mode: 'workspace' | 'model'; project?: Project; environmentRevision?: number; changes: ToolActivity[];
     previews: string[]; settings?: RuntimeSettings; run?: Run; pending: boolean }>()
 const emit = defineEmits<{ open: [] }>()
 const copied = ref('')
@@ -23,7 +23,7 @@ async function copy() {
                 <button @click="copy"><Icon name="copy" />复制路径</button>
             </div><small role="status">{{ copied }}</small>
         </section>
-        <ProjectEnvironment :key="project.id" :project="project.id" />
+        <ProjectEnvironment :key="project.id" :project="project.id" :revision="environmentRevision" />
         <section class="detail-section"><h3>本对话的文件写入 <span class="count">{{ changes.length }}</span></h3>
             <p class="helper">来自成功的 Edit 和 Write 调用。工作副本中可查看文件当前内容。</p>
             <p v-if="!changes.length">尚无已确认的文件写入。</p>

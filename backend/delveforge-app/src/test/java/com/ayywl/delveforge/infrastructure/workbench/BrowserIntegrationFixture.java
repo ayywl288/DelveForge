@@ -1,0 +1,78 @@
+package com.ayywl.delveforge.infrastructure.workbench;
+
+import com.ayywl.delveforge.application.agent.AgentContextBudget;
+import com.ayywl.delveforge.application.agent.AgentModelPort;
+import com.ayywl.delveforge.application.agent.AgentProtocol;
+import com.ayywl.delveforge.application.workbench.WorkbenchModels;
+import com.ayywl.delveforge.workbench.WorkbenchApplication;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+
+import java.io.IOException;
+import java.net.URI;
+import java.util.List;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/** 浏览器联合验收入口。保留实际控制器、调度、持久化和 MCP 传输，替换模型和远端服务地址。 */
+@TestConfiguration(proxyBeanMethods = false)
+public class BrowserIntegrationFixture {
+    public static void main(String[] args) throws IOException {
+        var context = SpringApplication.run(new Class<?>[]{WorkbenchApplication.class, BrowserIntegrationFixture.class}, args);
+        // 仅供夹具父进程通过专用 stdin 请求正常关闭，复用 Spring 的实际生命周期。
+        if (System.in.read() == 'Q') {
+            context.close();
+        }
+    }
+
+    @Bean
+    @Primary
+    GithubIssuesClient fixtureGithub(@Value("${fixture.port}") int port, ObjectMapper json) {
+        return new GithubIssuesClient(URI.create("http://127.0.0.1:" + port + "/fixture/mcp"),
+                true, () -> "synthetic-browser-fixture", json);
+    }
+
+    @Bean
+    @Primary
+    WorkbenchModels fixtureModels(ObjectMapper json) {
+        var models = mock(WorkbenchModels.class);
+        var choice = new WorkbenchModels.Choice("fixture", "local", "off");
+        var frozen = new WorkbenchModels.Frozen(choice, "fixture", "", "", "",
+                new AgentContextBudget(32000, 2048, .9), "fixture");
+        var identity = new AgentModelPort.Identity("fixture", "loopback", "local", "off");
+        var view = new WorkbenchModels.View(identity, 32000, 2048);
+        AgentModelPort model = (history, tools) -> {
+            var last = history.getLast();
+            if ("user".equals(last.role())) {
+                if (last.text().contains("fixture-native-lookup!")) {
+                    var call = new AgentProtocol.ToolCall("same-provider-id", "Lookup", "{\"kind\":\"history\",\"limit\":2}");
+                    return new AgentProtocol.Reply("", List.of(call), 1L);
+                }
+                for (int issue : List.of(1, 2, 3, 4, 99)) {
+                    if (last.text().contains("fixture-issue-" + issue + "!")) {
+                        var arguments = json.createObjectNode().put("method", "get").put("owner", "fixture")
+                                .put("repo", "test").put("issue_number", issue);
+                        var call = new AgentProtocol.ToolCall("same-provider-id", "mcp_github_issues_issue_read", arguments.toString());
+                        return new AgentProtocol.Reply("", List.of(call), 1L);
+                    }
+                }
+            }
+            return new AgentProtocol.Reply("fixture completed", List.of(), 1L);
+        };
+        when(models.initialChoice()).thenReturn(choice);
+        when(models.freeze(choice)).thenReturn(frozen);
+        when(models.legacyConfiguration()).thenReturn(frozen);
+        when(models.describe(any())).thenReturn(view);
+        when(models.preview(any())).thenReturn(view);
+        when(models.catalog()).thenReturn(new WorkbenchModels.Catalog(List.of(), List.of()));
+        when(models.bind(frozen)).thenReturn(new WorkbenchModels.Binding(model, (messages, tools) -> 100));
+        return models;
+    }
+}

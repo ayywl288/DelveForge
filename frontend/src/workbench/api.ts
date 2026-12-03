@@ -1,7 +1,9 @@
 export interface Project { id: string; name: string; workcopy: string | null; state: string; detail: string | null }
 export interface Conversation { id: string; title: string; project_id: string }
-export interface Run { id: string; state: string; detail: string | null; requests: number; allowance: number; tokens: number }
-export interface Message { seq: number; run_id?: string | null; role: string; text: string | null; calls: string; tool_name: string | null; provider_id: string | null; recorded_at: string }
+export interface Run { id: string; started_at?: string; state: string; detail: string | null; requests: number; allowance: number; tokens: number }
+export interface SelectedSkill { id: string; name: string; scope: string }
+export interface CatalogSkill extends SelectedSkill { description: string; path: string }
+export interface Message { requestId?: string | null; messageId?: string; assistant_seq?: number | null; selectedSkills?: SelectedSkill[]; seq: number; run_id?: string | null; role: string; text: string | null; calls: string; tool_name: string | null; provider_id: string | null; recorded_at: string }
 export interface ActiveTool {
     id: string; run_id: string; assistant_seq: number; provider_id: string; name: string
     frames: { channel: string; text: string }[]
@@ -15,8 +17,8 @@ export interface Provider { id: string; name: string; presets: string[]; preset:
 export interface ModelCatalog { providers: Provider[]; models: CatalogModel[] }
 export const effortLabel: Record<string, string> = { default: '默认', off: '无额外推理', on: '开启', minimal: '最低',
     low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' }
-export interface Feed { model?: ModelChoice; modelInfo?: Pick<RuntimeSettings, 'model' | 'contextWindowTokens' | 'responseTokens'>; messages: Message[]; runs: Run[]; activePreviewRouteIds?: string[] | null; activeTools?: ActiveTool[]; foregrounds?: Foreground[] }
-export interface Ack { sequence: number; runId: string | null; newlyStarted: boolean }
+export interface Feed { model?: ModelChoice; modelInfo?: Pick<RuntimeSettings, 'model' | 'contextWindowTokens' | 'responseTokens'> | null; messages: Message[]; runs: Run[]; activePreviewRouteIds?: string[] | null; activeTools?: ActiveTool[]; foregrounds?: Foreground[] }
+export interface Ack { requestId?: string; messageId?: string | null; sequence: number; runId: string | null; newlyStarted: boolean }
 export interface RuntimeSettings {
     model: { adapter: string; endpoint: string; requestedModel: string; thinking: string }
     defaultRequestLimit: number
@@ -46,15 +48,37 @@ interface HostReceipt {
 }
 export type Receipt = ProcessReceipt | HostReceipt
 
+export class HttpError extends Error {
+    readonly status: number
+    constructor(status: number, message: string) {
+        super(message)
+        this.status = status
+    }
+}
+
+class TransportError extends Error {}
+
+export function isTransportError(failure: unknown): boolean {
+    return failure instanceof TransportError
+        || failure instanceof HttpError && (failure.status === 408 || failure.status >= 500)
+}
+
 export async function request<T>(path: string, body?: unknown): Promise<T> {
-    const response = await fetch('/api/workbench' + path, body === undefined ? { method: 'GET' } : {
+    const options = body === undefined ? { method: 'GET' } : {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    })
-    const text = await response.text()
+    }
+    let response: Response | undefined, text: string
+    try {
+        response = await fetch('/api/workbench' + path, options)
+        text = await response.text()
+    } catch (failure) {
+        if (response && !response.ok) throw new HttpError(response.status, '请求失败（' + response.status + '）')
+        throw new TransportError(failure instanceof Error ? failure.message : String(failure))
+    }
     if (!response.ok) {
         let reason = '请求失败（' + response.status + '）'
         try { reason = JSON.parse(text).message || reason } catch { /* 非 JSON 错误保留 HTTP 状态。 */ }
-        throw new Error(reason)
+        throw new HttpError(response.status, reason)
     }
     return text ? JSON.parse(text) as T : undefined as T
 }

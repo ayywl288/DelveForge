@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench.model;
 
+import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Model;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -24,12 +25,20 @@ import java.util.Map;
 final class WorkbenchCatalog {
     private static final int MAX_BYTES = 32 * 1024 * 1024;
     private final ObjectMapper json;
+    private final WorkbenchChanges changes;
     private final Path cache;
     private final Map<String, Model> builtin;
     private volatile Map<String, Model> current;
     private Instant nextRefresh = Instant.MIN;
+    private Thread refreshThread;
+    private boolean closed;
 
     WorkbenchCatalog(Path root, ObjectMapper json) {
+        this(root, json, WorkbenchChanges.NONE);
+    }
+
+    WorkbenchCatalog(Path root, ObjectMapper json, WorkbenchChanges changes) {
+        this.changes = changes;
         this.json = json;
         cache = root.resolve("models-dev.json");
         try (var input = WorkbenchCatalog.class.getResourceAsStream("/workbench-models.json")) {
@@ -53,11 +62,11 @@ final class WorkbenchCatalog {
     }
 
     synchronized void refreshIfDue() {
-        if (Instant.now().isBefore(nextRefresh)) {
+        if (closed || Instant.now().isBefore(nextRefresh) || refreshThread != null && refreshThread.isAlive()) {
             return;
         }
         nextRefresh = Instant.now().plus(Duration.ofHours(1));
-        Thread.startVirtualThread(this::refresh);
+        refreshThread = Thread.startVirtualThread(this::refresh);
     }
 
     private void refresh() {
@@ -70,26 +79,38 @@ final class WorkbenchCatalog {
                     return;
                 }
                 byte[] bytes = bounded(input);
-                var models = parse(bytes);
-                if (models.size() < builtin.size()) {
-                    return;
-                }
-                Path temp = Files.createTempFile(cache.getParent(), "models-", ".tmp");
-                try {
-                    Files.write(temp, bytes);
-                    Files.move(temp, cache, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                } finally {
-                    Files.deleteIfExists(temp);
-                }
-                current = models;
-                synchronized (this) {
-                    nextRefresh = Instant.now().plus(Duration.ofHours(24));
-                }
+                publish(bytes, parse(bytes));
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (IOException | RuntimeException offline) {
             // 目录是可选的发现服务；失败后保留上次内容并在下次到期时重试。
+        }
+    }
+
+    // 关闭与本机文件替换串行。下载和解析留在锁外，迟到的响应不能再写缓存或发通知。
+    synchronized void publish(byte[] bytes, Map<String, Model> models) throws IOException {
+        if (closed || models.size() < builtin.size()) {
+            return;
+        }
+        Path temp = Files.createTempFile(cache.getParent(), "models-", ".tmp");
+        try {
+            Files.write(temp, bytes);
+            Files.move(temp, cache, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+        if (!models.equals(current)) {
+            current = models;
+            changes.changed(WorkbenchChanges.Part.CATALOG, null);
+        }
+        nextRefresh = Instant.now().plus(Duration.ofHours(24));
+    }
+
+    synchronized void close() {
+        closed = true;
+        if (refreshThread != null) {
+            refreshThread.interrupt();
         }
     }
 
