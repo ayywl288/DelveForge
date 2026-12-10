@@ -1,0 +1,6 @@
+package com.ayywl.delveforge.infrastructure.workbench;
+
+public enum McpConnectionState {
+    DISABLED, NOT_AUTHORIZED, AUTHORIZING, READY, REAUTHORIZATION_REQUIRED,
+    INSUFFICIENT_PERMISSIONS, NETWORK_FAILURE, INVALID_CONFIGURATION
+}

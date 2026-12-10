@@ -53,7 +53,10 @@ const narrow = ref(media.matches), expanded = ref(true), mobileNav = ref(false)
 const setWidth = () => { narrow.value = media.matches; mobileNav.value = false }
 onMounted(() => media.addEventListener('change', setWidth))
 onUnmounted(() => media.removeEventListener('change', setWidth))
-const panel = ref<'' | 'project' | 'conversation' | 'workspace' | 'model' | 'instructions'>('')
+const returningFromMcp = new URLSearchParams(window.location.search).get('panel') === 'mcp'
+const panel = ref<'' | 'project' | 'conversation' | 'workspace' | 'model' | 'instructions'>(
+    returningFromMcp ? 'instructions' : '',
+)
 const formName = ref(''), importing = ref(false)
 const navToggle = ref<HTMLButtonElement>(), scroll = ref<HTMLElement>()
 const composer = ref<InstanceType<typeof ConversationComposer>>()
@@ -177,7 +180,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                 <div class="form-actions"><button type="button" @click="panel = ''">取消</button>
                     <button class="primary" :disabled="pending || !formName.trim()">{{ pending ? '正在创建…' : '创建对话' }}</button></div>
             </form>
-            <InstructionSettings v-if="panel === 'instructions'" />
+            <InstructionSettings v-if="panel === 'instructions'" :focus-mcp="returningFromMcp" />
             <ProviderSettings v-if="panel === 'model'" :catalog="catalog" :initial="settingsProvider"
                 :choice="feed.model" :refresh="refreshCatalog" />
             <WorkbenchDetails v-if="panel === 'model' || panel === 'workspace'" :mode="panel" :project="project" :environment-revision="environmentRevision" :changes="changes" :previews="links" :settings="conversationSettings" :run="run" :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />

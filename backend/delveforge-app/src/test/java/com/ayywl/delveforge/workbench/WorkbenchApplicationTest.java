@@ -117,6 +117,29 @@ class WorkbenchApplicationTest {
         }
     }
 
+    @Test
+    void crossSiteNavigationReachesOnlyTheOAuthReturnWithoutExposingCallbackMaterial() throws Exception {
+        try (var client = HttpClient.newHttpClient(); var app = start(directory.resolve("retired.db"))) {
+            URI base = base(app);
+            URI callback = base.resolve("/api/workbench/mcp/oauth/callback/fixture/" + "a".repeat(32)
+                    + "?code=private-fixture-code");
+            var request = HttpRequest.newBuilder(callback).header("Sec-Fetch-Site", "cross-site")
+                    .header("Sec-Fetch-Mode", "navigate").GET().build();
+            var rejected = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertEquals(303, rejected.statusCode());
+            assertEquals("/api/workbench/mcp/oauth/result/failed", rejected.headers().firstValue("Location").orElseThrow());
+            assertEquals("no-referrer", rejected.headers().firstValue("Referrer-Policy").orElseThrow());
+            assertFalse(rejected.body().contains("private-fixture-code"));
+
+            var crossSiteFetch = HttpRequest.newBuilder(callback).header("Sec-Fetch-Site", "cross-site")
+                    .header("Sec-Fetch-Mode", "cors").GET().build();
+            assertEquals(403, client.send(crossSiteFetch, HttpResponse.BodyHandlers.discarding()).statusCode());
+            var crossSiteEdit = HttpRequest.newBuilder(base.resolve("/api/workbench/mcp/connections"))
+                    .header("Sec-Fetch-Site", "cross-site").POST(HttpRequest.BodyPublishers.noBody()).build();
+            assertEquals(403, client.send(crossSiteEdit, HttpResponse.BodyHandlers.discarding()).statusCode());
+        }
+    }
+
     private static BufferedReader openStream(HttpClient client, URI events) throws Exception {
         var request = HttpRequest.newBuilder(events).header("Accept", "text/event-stream")
                 .timeout(Duration.ofSeconds(5)).GET().build();

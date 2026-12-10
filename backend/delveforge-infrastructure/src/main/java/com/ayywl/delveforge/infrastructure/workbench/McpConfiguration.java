@@ -2,6 +2,8 @@ package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.RunCapabilities.ExecutionPolicy;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.Authentication;
+import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.OAuth;
 
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -13,8 +15,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -43,7 +47,8 @@ final class McpConfiguration {
 
     record Entry(boolean enabled, String transport, URI url, boolean allowLoopbackHttp, String bearerTokenEnv,
             Map<String, String> credentialHeaders, List<String> allowedTools, Map<String, ExecutionPolicy> toolPolicies,
-            Map<String, Map<String, List<JsonNode>>> argumentConstraints, Map<String, McpApprovalPolicy> approvals) {}
+            Map<String, Map<String, List<JsonNode>>> argumentConstraints, Map<String, McpApprovalPolicy> approvals,
+            OAuth oauth) {}
 
     record Server(String id, Entry entry, String revision, boolean legacy) {
         URI endpoint() {
@@ -52,6 +57,18 @@ final class McpConfiguration {
 
         boolean enabled() {
             return entry.enabled();
+        }
+
+        OAuth oauth() {
+            return entry.oauth();
+        }
+
+        McpConnectionSettings settings() {
+            Authentication authentication = oauth() != null ? Authentication.OAUTH
+                    : entry.bearerTokenEnv() != null || !entry.credentialHeaders().isEmpty()
+                            ? Authentication.HOST_CREDENTIALS : Authentication.NONE;
+            return new McpConnectionSettings(id, enabled(), endpoint(), entry.allowLoopbackHttp(), authentication,
+                    entry.bearerTokenEnv(), entry.credentialHeaders(), oauth());
         }
 
         ExecutionPolicy policy(String name) {
@@ -69,7 +86,9 @@ final class McpConfiguration {
 
     record InvalidServer(String id, boolean enabled, String reason) {}
 
-    record Loaded(Map<String, Server> servers, List<InvalidServer> invalid, String problem) {}
+    record Loaded(Map<String, Server> servers, List<InvalidServer> invalid, String problem, String revision) {}
+
+    private record ConfigFile(ObjectNode root, String revision) {}
 
     private final Path file;
     private final SkillInputFiles files;
@@ -87,30 +106,18 @@ final class McpConfiguration {
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
         this.environment = environment;
         Entry legacy = new Entry(issuesEnabled, "streamable-http", issuesEndpoint, false, LEGACY_TOKEN,
-                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of());
+                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of(), null);
         this.preset = server(GITHUB_ID, legacy, true);
     }
 
     Loaded load() {
-        JsonNode root;
+        ConfigFile snapshot;
         try {
-            byte[] bytes = files.read(file, MAX_FILE_BYTES);
-            if (bytes.length > MAX_FILE_BYTES) {
-                return problem("宿主 mcp.json 超过 64 KiB，请减少配置项");
-            }
-            root = configJson.readTree(bytes);
-        } catch (NoSuchFileException absent) {
-            return new Loaded(Map.of(preset.id(), preset), List.of(), null);
-        } catch (IOException malformed) {
-            return problem("无法读取宿主 mcp.json，请检查 JSON、链接和读取权限");
+            snapshot = read();
+        } catch (WorkbenchRejection failure) {
+            return new Loaded(Map.of(), List.of(), failure.getMessage(), null);
         }
-        if (root == null || !root.isObject() || root.size() != 1 || !root.path("mcpServers").isObject()) {
-            return problem("宿主 mcp.json 必须包含 mcpServers 对象");
-        }
-        JsonNode sources = root.path("mcpServers");
-        if (sources.size() + (sources.has(GITHUB_ID) ? 0 : 1) > MAX_SERVERS) {
-            return problem("MCP 连接数量超过 " + MAX_SERVERS + "，请减少配置项");
-        }
+        JsonNode sources = snapshot.root().path("mcpServers");
         Map<String, Server> servers = new LinkedHashMap<>();
         var invalid = new ArrayList<InvalidServer>();
         for (var source : sources.properties()) {
@@ -122,11 +129,7 @@ final class McpConfiguration {
             }
             boolean enabled = source.getValue().path("enabled").asBoolean();
             try {
-                Entry entry = configJson.treeToValue(source.getValue(), Entry.class);
-                if (entry == null) {
-                    throw invalid("连接配置必须是对象");
-                }
-                servers.put(id, server(id, normalize(entry), false));
+                servers.put(id, server(id, parse(source.getValue()), false));
             } catch (WorkbenchRejection failure) {
                 invalid.add(new InvalidServer(id, enabled, failure.getMessage()));
             } catch (IOException | IllegalArgumentException malformed) {
@@ -136,11 +139,117 @@ final class McpConfiguration {
         if (!sources.has(preset.id())) {
             servers.put(preset.id(), preset);
         }
-        return new Loaded(Map.copyOf(servers), List.copyOf(invalid), null);
+        return new Loaded(Map.copyOf(servers), List.copyOf(invalid), null, snapshot.revision());
     }
 
-    private static Loaded problem(String reason) {
-        return new Loaded(Map.of(), List.of(), reason);
+    private ConfigFile read() {
+        try {
+            byte[] bytes = files.read(file, MAX_FILE_BYTES);
+            if (bytes.length > MAX_FILE_BYTES) {
+                throw invalid("宿主 mcp.json 超过 64 KiB，请减少配置项");
+            }
+            if (!(configJson.readTree(bytes) instanceof ObjectNode root)
+                    || root.size() != 1 || !root.path("mcpServers").isObject()) {
+                throw invalid("宿主 mcp.json 必须包含 mcpServers 对象");
+            }
+            checkCount(root.path("mcpServers"));
+            return new ConfigFile(root, digest(bytes));
+        } catch (NoSuchFileException absent) {
+            ObjectNode root = configJson.createObjectNode();
+            root.putObject("mcpServers");
+            return new ConfigFile(root, "absent");
+        } catch (IOException malformed) {
+            throw invalid("无法读取宿主 mcp.json，请检查 JSON、链接和读取权限");
+        }
+    }
+
+    private static void checkCount(JsonNode sources) {
+        if (sources.size() + (sources.has(GITHUB_ID) ? 0 : 1) > MAX_SERVERS) {
+            throw invalid("MCP 连接数量超过 " + MAX_SERVERS + "，请减少配置项");
+        }
+    }
+
+    private Entry parse(JsonNode input) throws IOException {
+        if (!input.isObject()) {
+            throw invalid("连接配置必须是对象");
+        }
+        try {
+            return normalize(configJson.treeToValue(input, Entry.class));
+        } catch (McpOAuthFailure failure) {
+            throw invalid(failure.getMessage());
+        }
+    }
+
+    /** 仅编辑连接字段。手工维护的工具权限和审阅约束按原 JSON 保留。 */
+    synchronized void save(McpConnectionSettings settings, String expectedRevision, boolean create) {
+        if (settings == null || settings.authentication() == null || settings.url() == null) {
+            throw invalid("请填写 MCP 端点和认证方式");
+        }
+        McpConnectionSettings.requireId(settings.id());
+        ConfigFile snapshot = read();
+        requireRevision(snapshot, expectedRevision);
+        ObjectNode sources = (ObjectNode) snapshot.root().path("mcpServers");
+        JsonNode existing = sources.get(settings.id());
+        if ((create && existing != null) || (!create && existing == null)
+                || existing == null && GITHUB_ID.equals(settings.id())) {
+            throw invalid("连接 ID 已存在或无法编辑，请刷新连接后重试");
+        }
+        if (existing != null && !(existing instanceof ObjectNode)) {
+            throw invalid("原连接格式无效，请在 mcp.json 中修复");
+        }
+        ObjectNode next = existing == null ? configJson.createObjectNode() : (ObjectNode) existing;
+        Authentication auth = settings.authentication();
+        if (auth == Authentication.OAUTH && settings.oauth() == null
+                || auth == Authentication.HOST_CREDENTIALS && settings.bearerTokenEnv() == null
+                        && (settings.credentialHeaders() == null || settings.credentialHeaders().isEmpty())) {
+            throw invalid("请填写所选认证方式的配置");
+        }
+        next.put("enabled", settings.enabled());
+        next.put("transport", "streamable-http");
+        next.put("url", settings.url().toString());
+        next.put("allowLoopbackHttp", settings.allowLoopbackHttp());
+        next.remove(List.of("bearerTokenEnv", "credentialHeaders", "oauth"));
+        if (auth == Authentication.OAUTH) {
+            next.set("oauth", configJson.valueToTree(settings.oauth()));
+        }
+        if (auth == Authentication.HOST_CREDENTIALS) {
+            if (settings.bearerTokenEnv() != null) {
+                next.put("bearerTokenEnv", settings.bearerTokenEnv());
+            }
+            if (settings.credentialHeaders() != null && !settings.credentialHeaders().isEmpty()) {
+                next.set("credentialHeaders", configJson.valueToTree(settings.credentialHeaders()));
+            }
+        }
+        sources.set(settings.id(), next);
+        checkCount(sources);
+        Path staged = null;
+        try {
+            parse(next);
+            byte[] bytes = configJson.writerWithDefaultPrettyPrinter().writeValueAsBytes(snapshot.root());
+            if (bytes.length > MAX_FILE_BYTES) {
+                throw invalid("MCP 配置超过 64 KiB，请减少配置项");
+            }
+            staged = Files.createTempFile(file.getParent(), "mcp-config-", ".tmp");
+            Files.write(staged, bytes);
+            requireRevision(read(), expectedRevision);
+            Files.move(staged, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException failure) {
+            throw invalid("无法保存 MCP 配置，请检查目录权限及文件系统的原子替换支持");
+        } finally {
+            if (staged != null) {
+                try {
+                    Files.deleteIfExists(staged);
+                } catch (IOException ignored) {
+                    // 暂存文件只含用户可读的非密钥配置。
+                }
+            }
+        }
+    }
+
+    private static void requireRevision(ConfigFile current, String expected) {
+        if (!current.revision().equals(expected)) {
+            throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "mcp.json 已更新，请刷新后重新编辑");
+        }
     }
 
     private static Entry normalize(Entry entry) {
@@ -201,9 +310,19 @@ final class McpConfiguration {
             }
             approval.validate(policies);
         });
+        OAuth oauth = entry.oauth();
+        if (oauth != null) {
+            if (bearer != null || !headers.isEmpty()) {
+                throw invalid("OAuth 连接不能同时使用宿主令牌或凭据请求头");
+            }
+            if (url == null) {
+                throw invalid("OAuth 连接必须配置端点");
+            }
+            oauth = oauth.normalized(url, entry.allowLoopbackHttp());
+        }
         return new Entry(entry.enabled(), entry.transport(), url, entry.allowLoopbackHttp(), bearer,
                 Map.copyOf(headers), allowed.stream().distinct().sorted().toList(), Map.copyOf(policies),
-                Map.copyOf(constraints), Map.copyOf(approvals));
+                Map.copyOf(constraints), Map.copyOf(approvals), oauth);
     }
 
     Map<String, String> credentials(Server server) {
@@ -230,13 +349,19 @@ final class McpConfiguration {
             // 没有审批规则的既有只读路由沿用一期的配置摘要。
             canonical.remove("approvals");
         }
+        if (entry.oauth() == null) {
+            canonical.remove("oauth");
+        }
         return new Server(id, entry, digest(id + "\n" + legacy + "\n" + canonical), legacy);
     }
 
     static String digest(String value) {
+        return digest(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String digest(byte[] value) {
         try {
-            return HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
         } catch (NoSuchAlgorithmException unavailable) {
             throw new IllegalStateException(unavailable);
         }
@@ -248,6 +373,7 @@ final class McpConfiguration {
 
     static void removeCredentialsFrom(Map<String, String> environment) {
         environment.keySet().removeIf(name -> LEGACY_TOKEN.equalsIgnoreCase(name)
+                || "DELVEFORGE_CREDENTIAL_MASTER_KEY".equalsIgnoreCase(name)
                 || name.toUpperCase(Locale.ROOT).startsWith("DELVEFORGE_MCP_"));
     }
 

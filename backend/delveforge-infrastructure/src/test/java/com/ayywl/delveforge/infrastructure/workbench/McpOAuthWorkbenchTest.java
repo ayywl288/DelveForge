@@ -1,0 +1,387 @@
+package com.ayywl.delveforge.infrastructure.workbench;
+
+import com.ayywl.delveforge.application.workbench.RunCapabilities;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
+import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.Authentication;
+import com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.Callback;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.logging.LogLevel;
+import org.springframework.boot.logging.LoggingSystem;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.sqlite.SQLiteConfig;
+import org.sqlite.SQLiteDataSource;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
+
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.MASTER;
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.READ;
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.UNKNOWN;
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.WRITE;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Timeout(30)
+class McpOAuthWorkbenchTest {
+    private static final int CALLBACK_PORT = 43876;
+
+    @TempDir Path root;
+    private McpOAuthFixture fixture;
+    private McpOAuthFixture.Tenant alpha;
+    private McpOAuthFixture.Tenant beta;
+    private MutableClock clock;
+    private SQLiteDataSource database;
+    private McpClientManager manager;
+
+    @BeforeEach
+    void start() throws IOException {
+        LoggingSystem.get(getClass().getClassLoader()).setLogLevel("io.modelcontextprotocol", LogLevel.OFF);
+        fixture = new McpOAuthFixture();
+        alpha = fixture.tenant("alpha", true);
+        beta = fixture.tenant("beta", false);
+        clock = new MutableClock();
+        var sqlite = new SQLiteConfig();
+        sqlite.setBusyTimeout(5000);
+        database = new SQLiteDataSource(sqlite);
+        database.setUrl("jdbc:sqlite:" + root.resolve("control.db"));
+        Flyway.configure().dataSource(database).locations("classpath:db/workbench").load().migrate();
+        fixture.json.writeValue(root.resolve("mcp.json").toFile(), Map.of("mcpServers", Map.of(
+                "alpha", alpha.connection(), "beta", beta.connection(), "public", Map.of(
+                        "url", fixture.url("/public"), "enabled", true, "transport", "streamable-http",
+                        "allowLoopbackHttp", true, "allowedTools", List.of(READ), "toolPolicies", Map.of(READ, "ALLOW")))));
+        manager = manager(Duration.ofSeconds(3));
+    }
+
+    @AfterEach
+    void stop() {
+        manager.close();
+        fixture.close();
+    }
+
+    @Test
+    void bothRegistrationsRemainIsolatedAndRestartWithEncryptedAuthorization() throws Exception {
+        beta.metadataMode = "fallback";
+        assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
+        assertEquals(Set.of("public"), manager.snapshot().tools().stream().map(RemoteTool::server)
+                .collect(java.util.stream.Collectors.toSet()));
+
+        Callback left;
+        Callback right;
+        try (var concurrent = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = concurrent.submit(() -> begin(alpha));
+            var second = concurrent.submit(() -> begin(beta));
+            left = first.get(10, TimeUnit.SECONDS);
+            right = second.get(10, TimeUnit.SECONDS);
+            assertNotEquals(left.redirect(), right.redirect());
+            assertEquals(McpConnectionState.AUTHORIZING, server("alpha").state());
+            assertFalse(left.finish(manager, "beta"));
+            assertFalse(right.finish(manager, "alpha"));
+            var one = concurrent.submit(() -> left.finish(manager, "alpha"));
+            var two = concurrent.submit(() -> right.finish(manager, "beta"));
+            assertTrue(one.get(10, TimeUnit.SECONDS));
+            assertTrue(two.get(10, TimeUnit.SECONDS));
+        }
+        assertFalse(left.finish(manager, "alpha"));
+        assertEquals(1, alpha.exchanges.get());
+        assertEquals(1, beta.exchanges.get());
+        assertEquals(1, alpha.registrations.get());
+        assertEquals(0, beta.registrations.get());
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        assertTrue(server("alpha").discoveredTools().contains(UNKNOWN));
+        assertTrue(manager.discover().stream().noneMatch(tool -> UNKNOWN.equals(tool.name())));
+
+        RemoteTool original = tool("alpha", READ);
+        var output = manager.execute(original, fixture.json.createObjectNode());
+        assertEquals("alpha", ((JsonNode) output.get("structuredContent")).path("item").asText());
+        assertEquals("[已隐藏]", ((JsonNode) output.get("structuredContent")).path("access").asText());
+        assertEquals("[已隐藏]", ((JsonNode) output.get("structuredContent")).path("refresh").asText());
+
+        String publicData = fixture.json.writeValueAsString(manager.status())
+                + fixture.json.writeValueAsString(manager.snapshot()) + fixture.json.writeValueAsString(output)
+                + Files.readString(root.resolve("mcp.json"));
+        byte[] encrypted = new JdbcTemplate(database).queryForObject(
+                "SELECT ciphertext FROM workbench_mcp_oauth WHERE connection='alpha'", byte[].class);
+        String rawStorage = new String(encrypted, StandardCharsets.ISO_8859_1);
+        for (String secret : List.of(alpha.accessToken, alpha.refreshToken, beta.accessToken, beta.refreshToken,
+                "discarded-management-secret", left.code(), right.code())) {
+            assertFalse(publicData.contains(secret));
+            assertFalse(rawStorage.contains(secret));
+        }
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        assertEquals(original, tool("alpha", READ));
+        assertEquals("beta", ((JsonNode) manager.execute(tool("beta", READ), fixture.json.createObjectNode())
+                .get("structuredContent")).path("item").asText());
+        assertEquals(0, alpha.refreshes.get());
+        assertEquals(1, alpha.exchanges.get());
+        var another = begin(alpha);
+        assertEquals(1, alpha.registrations.get());
+        assertTrue(another.finish(manager, "alpha"));
+        assertNotEquals(original.revision(), tool("alpha", READ).revision());
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(original, fixture.json.createObjectNode()));
+    }
+
+    @Test
+    void rejectsUnboundExpiredCancelledDuplicateAndObsoleteCallbacks() throws Exception {
+        Callback first = begin(alpha);
+        assertFalse(manager.finishAuthorization("alpha", first.redirect(), null, first.issuer(), first.code(), false));
+        assertFalse(manager.finishAuthorization("alpha", first.redirect(), "A".repeat(43), first.issuer(),
+                first.code(), false));
+        URI wrongCallback = URI.create(first.redirect().toString().replace("127.0.0.1", "localhost"));
+        assertFalse(manager.finishAuthorization("alpha", wrongCallback, first.state(), first.issuer(), first.code(), false));
+        assertEquals(0, alpha.exchanges.get());
+
+        assertFalse(manager.finishAuthorization("alpha", first.redirect(), first.state(), beta.issuer().toString(),
+                first.code(), false));
+        assertFalse(first.finish(manager, "alpha"));
+        Callback expired = begin(alpha);
+        clock.advance(301);
+        assertFalse(expired.finish(manager, "alpha"));
+        Callback cancelled = begin(alpha);
+        assertFalse(manager.finishAuthorization("alpha", cancelled.redirect(), cancelled.state(), cancelled.issuer(),
+                null, true));
+        assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
+        assertFalse(cancelled.finish(manager, "alpha"));
+
+        Callback previous = begin(alpha);
+        Callback later = begin(alpha);
+        assertFalse(previous.finish(manager, "alpha"));
+        assertFalse(manager.finishAuthorization("alpha", later.redirect(), later.state(), later.issuer(),
+                previous.code(), false));
+        assertEquals(1, alpha.exchanges.get());
+        assertFalse(later.finish(manager, "alpha"));
+
+        Callback obsolete = begin(alpha);
+        ObjectNode configuration = (ObjectNode) fixture.json.readTree(root.resolve("mcp.json").toFile());
+        ((ObjectNode) configuration.at("/mcpServers/alpha")).put("enabled", false);
+        fixture.json.writeValue(root.resolve("mcp.json").toFile(), configuration);
+        assertFalse(obsolete.finish(manager, "alpha"));
+        assertEquals(1, alpha.exchanges.get());
+        assertEquals(McpConnectionState.DISABLED, server("alpha").state());
+    }
+
+    @Test
+    void rejectsMalformedUntrustedOversizedMetadataAndDoesNotFollowTokenRedirects() throws Exception {
+        try (var anotherOrigin = new McpOAuthFixture()) {
+            alpha.foreign = anotherOrigin.url("/foreign");
+            for (String mode : List.of("malformed", "resource", "issuer", "pkce", "large",
+                    "foreign-metadata", "foreign-token")) {
+                alpha.metadataMode = mode;
+                assertThrows(WorkbenchRejection.class, () -> begin(alpha), mode);
+                assertEquals(McpConnectionState.INVALID_CONFIGURATION, server("alpha").state(), mode);
+                assertEquals(McpConnectionState.READY, server("public").state(), mode);
+            }
+            assertEquals(0, alpha.registrations.get());
+            assertEquals(0, anotherOrigin.foreignRequests.get());
+            alpha.metadataMode = "redirect";
+            assertFalse(begin(alpha).finish(manager, "alpha"));
+            assertEquals(0, alpha.exchanges.get());
+            assertEquals(0, anotherOrigin.foreignRequests.get());
+        }
+        manager.close();
+        manager = manager(Duration.ofMillis(700));
+        alpha.metadataMode = "slow";
+        assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
+    }
+
+    @Test
+    void refreshRotationIsSerializedAndPreservesFrozenRouteAndApproval() throws Exception {
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        RemoteTool read = tool("alpha", READ);
+        RemoteTool write = tool("alpha", WRITE);
+        JsonNode args = arguments();
+        var approval = manager.approval(write, args, new RunCapabilities("", List.of(), manager.discover()));
+        clock.advance(100);
+        try (var concurrent = Executors.newVirtualThreadPerTaskExecutor()) {
+            var calls = IntStream.range(0, 6).mapToObj(i -> concurrent.submit(
+                    () -> manager.execute(read, fixture.json.createObjectNode()))).toList();
+            for (var call : calls) {
+                assertTrue(call.get(10, TimeUnit.SECONDS).get("text").toString().contains("alpha"));
+            }
+        }
+        assertEquals(1, alpha.refreshes.get());
+        assertEquals(write, tool("alpha", WRITE));
+        manager.executeApproved(write, args, approval);
+        assertEquals(1, alpha.writes.get());
+
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        clock.advance(100);
+        manager.execute(read, fixture.json.createObjectNode());
+        assertEquals(2, alpha.refreshes.get());
+        assertEquals(write.revision(), tool("alpha", WRITE).revision());
+    }
+
+    @Test
+    void transientRefreshExpiryRevocationAndPermissionReductionHaveDistinctOutcomes() {
+        beta.issueRefresh = false;
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        clock.advance(100);
+        alpha.refreshMode = "transient";
+        assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
+        assertEquals(McpConnectionState.READY, server("beta").state());
+        assertEquals(1, alpha.refreshes.get());
+        clock.advance(6);
+        alpha.refreshMode = "";
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        assertEquals(2, alpha.refreshes.get());
+
+        alpha.forbidden = true;
+        assertEquals(McpConnectionState.INSUFFICIENT_PERMISSIONS, server("alpha").state());
+        alpha.forbidden = false;
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+
+        clock.advance(101);
+        alpha.refreshMode = "reduced";
+        assertEquals(McpConnectionState.INSUFFICIENT_PERMISSIONS, server("alpha").state());
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("beta").state());
+        assertEquals(0, beta.refreshes.get());
+        assertEquals(McpConnectionState.READY, server("public").state());
+
+        alpha.refreshMode = "";
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        clock.advance(100);
+        alpha.refreshMode = "invalid";
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+        alpha.refreshMode = "";
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        alpha.revoked = true;
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+        alpha.revoked = false;
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+    }
+
+    @Test
+    void replacementGrantCannotTakeOverAnApprovedDispatch() throws Exception {
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        RemoteTool frozen = tool("alpha", WRITE);
+        var approval = manager.approval(frozen, arguments(), new RunCapabilities("", List.of(), manager.discover()));
+        String revision = server("alpha").revision();
+
+        manager.close();
+        manager = manager(Duration.ofSeconds(4));
+        alpha.initializeEntered = new CountDownLatch(1);
+        alpha.initializeRelease = new CountDownLatch(1);
+        try (var call = Executors.newVirtualThreadPerTaskExecutor()) {
+            var old = call.submit(() -> manager.executeApproved(frozen, arguments(), approval));
+            try {
+                assertTrue(alpha.initializeEntered.await(5, TimeUnit.SECONDS));
+                assertTrue(begin(alpha, revision).finish(manager, "alpha"));
+            } finally {
+                alpha.initializeRelease.countDown();
+            }
+            var failure = assertThrows(ExecutionException.class, () -> old.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(WorkbenchRejection.class, failure.getCause());
+        }
+        assertEquals(0, alpha.writes.get());
+        RemoteTool replacement = tool("alpha", WRITE);
+        assertNotEquals(frozen.revision(), replacement.revision());
+        assertThrows(WorkbenchRejection.class, () -> manager.executeApproved(replacement, arguments(), approval));
+        manager.disconnect("alpha", revision);
+        assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
+        assertThrows(WorkbenchRejection.class, () -> manager.executeApproved(replacement, arguments(), approval));
+        assertEquals(0, alpha.writes.get());
+    }
+
+    @Test
+    void staleConfigurationEditsPreserveExternalChangesAndPolicies() throws IOException {
+        var before = manager.status();
+        var old = server("alpha").connection();
+        JsonNode policies = fixture.json.readTree(root.resolve("mcp.json").toFile()).at("/mcpServers/alpha/toolPolicies");
+        var updated = new McpConnectionSettings(old.id(), false, old.url(), true, Authentication.OAUTH,
+                null, Map.of(), old.oauth());
+        manager.saveConnection(updated, before.configRevision(), false);
+        byte[] saved = Files.readAllBytes(root.resolve("mcp.json"));
+        assertEquals(policies, fixture.json.readTree(saved).at("/mcpServers/alpha/toolPolicies"));
+        assertEquals(McpConnectionState.DISABLED, server("alpha").state());
+        assertThrows(WorkbenchRejection.class, () -> manager.saveConnection(old, before.configRevision(), false));
+
+        Files.writeString(root.resolve("mcp.json"), new String(saved, StandardCharsets.UTF_8) + "\n ");
+        var externallyEdited = Files.readString(root.resolve("mcp.json"));
+        String oldFile = McpConfiguration.digest(new String(saved, StandardCharsets.UTF_8));
+        assertThrows(WorkbenchRejection.class, () -> manager.saveConnection(old, oldFile, false));
+        assertEquals(externallyEdited, Files.readString(root.resolve("mcp.json")));
+    }
+
+    private McpClientManager manager(Duration timeout) {
+        return new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
+                name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? MASTER : null,
+                fixture.json, timeout, database, clock);
+    }
+
+    private Callback begin(McpOAuthFixture.Tenant tenant) {
+        return begin(tenant, server(tenant.id).revision());
+    }
+
+    private Callback begin(McpOAuthFixture.Tenant tenant, String revision) {
+        return tenant.consent(manager.authorize(tenant.id, revision, CALLBACK_PORT));
+    }
+
+    private RemoteTool tool(String id, String name) {
+        return manager.discover().stream().filter(tool -> tool.server().equals(id) && tool.name().equals(name))
+                .findFirst().orElseThrow();
+    }
+
+    private McpClientManager.ServerStatus server(String id) {
+        return manager.status().servers().stream().filter(server -> id.equals(server.id())).findFirst().orElseThrow();
+    }
+
+    private ObjectNode arguments() {
+        return fixture.json.createObjectNode().put("owner", "fixture").put("repo", "test").put("pullNumber", 7);
+    }
+
+    private static final class MutableClock extends Clock {
+        private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
+
+        void advance(long seconds) {
+            now.updateAndGet(value -> value.plusSeconds(seconds));
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return Clock.fixed(instant(), zone);
+        }
+
+        @Override
+        public Instant instant() {
+            return now.get();
+        }
+    }
+}

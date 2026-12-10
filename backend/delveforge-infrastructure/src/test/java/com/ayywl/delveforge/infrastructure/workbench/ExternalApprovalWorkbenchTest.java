@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -119,8 +120,9 @@ class ExternalApprovalWorkbenchTest {
             }
             return new AgentProtocol.Reply("Fixture recorded the result", List.of(), 1L);
         }, (messages, tools) -> 120));
-        mcp = new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES, ignored -> null, json,
-                Duration.ofSeconds(2));
+        mcp = new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
+                name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? McpOAuthFixture.MASTER : null,
+                json, Duration.ofSeconds(2), database, Clock.systemUTC());
         store = new SqliteWorkbench(database, json, 2, models, new WorkbenchSkills(root), mcp);
         agent = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")),
                 new WorkbenchIntegrationTest.Guest(), models, json, 12, mcp);
@@ -372,6 +374,60 @@ class ExternalApprovalWorkbenchTest {
         finished(submit());
         assertTrue(store.pendingApproval(chat).isEmpty());
         assertEquals(0, writes.get());
+    }
+
+    @Test
+    void oauthReauthorizationInvalidatesPendingApprovalAndPreservesUnknownWithoutReplay() throws Exception {
+        try (var oauth = new McpOAuthFixture()) {
+            var connection = oauth.tenant("fixture", true);
+            json.writeValue(root.resolve("mcp.json").toFile(), Map.of("mcpServers", Map.of("fixture", connection.connection())));
+            authorize(connection);
+            String pending = submit();
+            var obsolete = awaiting(pending);
+            String before = store.approval(obsolete).orElseThrow().action().revision();
+
+            authorize(connection);
+            agent.decideApproval(chat, obsolete.id(), true);
+            finished(pending);
+            assertEquals(ExternalAction.State.STALE, state(obsolete));
+            assertEquals(0, connection.writes.get());
+
+            String run = submit();
+            var write = awaiting(run);
+            assertNotEquals(before, store.approval(write).orElseThrow().action().revision());
+            connection.lostWrite = true;
+            agent.decideApproval(chat, write.id(), true);
+            finished(run);
+            assertEquals(1, connection.writes.get());
+            assertEquals(ExternalAction.State.UNKNOWN, state(write));
+            var original = store.approval(write).orElseThrow();
+            var jdbc = new JdbcTemplate(database);
+            String receipt = jdbc.queryForObject("SELECT result FROM invocation WHERE id=?", String.class, write.id());
+            assertFalse(receipt.contains(connection.accessToken));
+            assertFalse(receipt.contains(connection.refreshToken));
+
+            mcp.disconnect("fixture", oauthRevision());
+            authorize(connection);
+            agent.startup();
+            finished(submit());
+            assertEquals(List.of(original), store.unresolvedApprovals(chat));
+            assertEquals(1, connection.writes.get());
+            assertEquals(ExternalAction.Outcome.EXECUTED,
+                    store.resolveUnknownApproval(chat, write.id(), ExternalAction.Outcome.EXECUTED).outcome());
+            assertEquals(original, store.approval(write).orElseThrow());
+            assertEquals(receipt, jdbc.queryForObject("SELECT result FROM invocation WHERE id=?", String.class, write.id()));
+            assertEquals(1, connection.writes.get());
+        }
+    }
+
+    private void authorize(McpOAuthFixture.Tenant tenant) {
+        var callback = tenant.consent(mcp.authorize("fixture", oauthRevision(), 43876));
+        assertTrue(callback.finish(mcp, "fixture"));
+    }
+
+    private String oauthRevision() {
+        return mcp.status().servers().stream().filter(server -> "fixture".equals(server.id()))
+                .findFirst().orElseThrow().revision();
     }
 
     private String submit() {

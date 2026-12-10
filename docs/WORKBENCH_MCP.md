@@ -1,6 +1,53 @@
 # 工作台 MCP 连接
 
-在 [工作台数据目录](LOCAL_SETUP.md) 根目录创建 `mcp.json`，与 `control.db` 同级。项目工作副本与 Skills 无法登记 MCP。启动工作台后，打开「用户指令与 MCP」，点击「刷新状态」查看连接启用、凭据配置、就绪状态、可用工具数量及诊断。
+工作台通过数据目录中与 `control.db` 同级的 `mcp.json` 管理 MCP。打开「用户指令与 MCP」添加或编辑连接，查看状态、已发现工具及可供 Agent 使用的数量。手工维护工具策略后点击「刷新状态」。界面保存时核对文件版本，若文件已更新需刷新后重新编辑。 [数据目录设置](LOCAL_SETUP.md)
+
+
+## 通过浏览器授权
+
+在「用户指令与 MCP」选择「添加连接」，设置 ID、Streamable HTTP 端点和 OAuth。选择客户端注册方式，按服务要求填写 scope，保存后点击「连接并授权」。在浏览器登录并确认权限，随后点击「返回 DelveForge 工作台」。连接完成 MCP 初始化和工具发现后显示「已就绪」。展开「已发现工具」查看远端原始工具名。将需要的读取工具加入 `allowedTools`，在 `toolPolicies` 显式设为 `ALLOW`，刷新后为新 Run 使用。
+
+配置文件使用 `oauth.registration` 选择模式。以下两条连接都从空工具允许列表开始。
+
+```json
+{
+    "mcpServers": {
+        "linear-read": {
+            "enabled": true,
+            "transport": "streamable-http",
+            "url": "https://mcp.linear.app/mcp/readonly",
+            "oauth": {
+                "registration": "DYNAMIC",
+                "issuer": "https://mcp.linear.app",
+                "scopes": ["read"]
+            }
+        },
+        "gitlab-read": {
+            "enabled": true,
+            "transport": "streamable-http",
+            "url": "https://gitlab.com/api/v4/mcp",
+            "oauth": {
+                "registration": "PRE_REGISTERED",
+                "issuer": "https://gitlab.com",
+                "clientId": "<预注册应用的 Application ID>",
+                "scopes": ["mcp"],
+                "redirectHost": "127.0.0.1"
+            }
+        }
+    }
+}
+```
+
+- **动态注册**由服务端分配公有 Client ID。服务端需要公布动态注册端点及 `none` 客户端认证。授权角色与客户端注册分别保存，兼容的注册在后续授权时复用。Linear 示例需要能够读取测试 Issue 的工作空间账号，在同意页选择相应工作空间及团队。 [Linear MCP 文档](https://linear.app/docs/mcp)
+- **预注册公有客户端**先确定连接 ID、issuer 和回调主机。工作台编辑表单据此显示回调 URI。将其完整注册到服务端，复制 Application ID 到 Client ID。GitLab.com 使用支持 MCP 的测试项目，按需由顶级组 Owner 开启访问。可从个人资料的 **Access → Applications** 创建应用，清除 **Confidential**，选择 `mcp` scope。自托管与 Dedicated 实例需由实例启用 MCP，并支持预注册公有客户端。授权后可从已发现目录挑选 `get_project` 等可用读取工具。 [GitLab MCP 预注册](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#reuse-a-single-oauth-application) · [OAuth 应用登记](https://docs.gitlab.com/integration/oauth_provider/#create-a-user-owned-application) · [GitLab 读取工具](https://docs.gitlab.com/user/model_context_protocol/mcp_server_tools_core/#get_project)
+
+默认后端端口 8080 时，上例 GitLab 的回调 URI 为 `http://127.0.0.1:8080/api/workbench/mcp/oauth/callback/gitlab-read/e7be96a51bd0192a72840d2e5909f72b`。使用自定义后端端口或服务要求 `localhost` 时，复制表单中显示的地址。回调路径绑定连接 ID 和 issuer，同一预注册应用的回调必须与请求逐字一致。
+
+「重新授权」成功后产生新的授权身份，旧 Run 和旧审批随之失效。「断开」撤销 DelveForge 对此授权的本地使用并清除本机令牌，保留可复用的 DCR 注册。服务端的应用授权可在服务端账户设置中另行撤销。正常重启复用当前 Windows 用户已保存的授权。使用到期或临近到期的令牌时按需刷新，刷新不改变授权身份。令牌失效或无法继续刷新时按状态提示重新授权。
+
+切换到「宿主令牌或 API Key」需要配置宿主凭据引用。Bearer 可用 `"bearerTokenEnv": "DELVEFORGE_MCP_EXAMPLE_TOKEN"`，自定义请求头可用 `"credentialHeaders": {"X-API-Key": "DELVEFORGE_MCP_EXAMPLE_KEY"}`。继续使用 GitHub Issues 内置 PAT 预设时，沿用下文步骤。
+
+支持范围为公开的 Protected Resource Metadata、OAuth 或 OIDC 授权服务器元数据、Authorization Code 与 PKCE `S256`，配合本地 HTTP 回环回调。资源元数据与 MCP 端点同源，跨来源授权服务器需通过 `issuer` 显式指定并由资源元数据确认，授权、注册和令牌端点与 issuer 同源且使用无查询参数的 URL。需要机密客户端、云端回调或专有协议的服务需要额外适配。CIMD 留待存在适用的公开客户端元数据文档时接入。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 
 ## GitHub Issues 与 Context7
 
@@ -45,7 +92,7 @@
 
 ## 审批外部写入
 
-对需要人工确认的操作使用 `REQUIRE_APPROVAL`。一个审批关联一个 Run、一个调用、该连接的配置版本及规范化参数。工作台进入暂停状态后，可以在当前对话中查看参数并批准或拒绝。批准只恢复这个调用。用户纠正、取消、连接配置变化或审阅依据变化会使原审批失效。
+对需要人工确认的操作使用 `REQUIRE_APPROVAL`。一个审批关联一个 Run、一个调用、该连接的配置版本、OAuth 授权身份（如有）及规范化参数。工作台进入暂停状态后，可以在当前对话中查看参数并批准或拒绝。批准只恢复这个调用。用户纠正、取消、连接配置变化或审阅依据变化会使原审批失效。
 
 以下是 `mcpServers` 内的一项示例。启用前，将仓库和分支换成自己有权操作的测试目标，并从后端进程环境提供细粒度 PAT。创建分支和发布文件需要 Contents 读写权限，开 Draft PR 需要 Pull requests 读写权限。查看远端检查需要相应的 Checks 读取权限。
 

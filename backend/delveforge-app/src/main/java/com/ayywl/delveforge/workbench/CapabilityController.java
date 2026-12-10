@@ -9,6 +9,7 @@ import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.infrastructure.workbench.McpClientManager;
 import com.ayywl.delveforge.infrastructure.workbench.WorkbenchSkills;
 
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -67,8 +68,8 @@ public final class CapabilityController {
     }
 
     @GetMapping("/mcp")
-    public McpClientManager.Status mcp() {
-        return mcp.status();
+    public McpClientManager.Status mcp(HttpServletRequest request) {
+        return mcp.status(request.getLocalPort());
     }
 
     @GetMapping("/conversations/{id}/external-approval")
