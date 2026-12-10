@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.URI;
@@ -42,7 +43,7 @@ final class McpConfiguration {
 
     record Entry(boolean enabled, String transport, URI url, boolean allowLoopbackHttp, String bearerTokenEnv,
             Map<String, String> credentialHeaders, List<String> allowedTools, Map<String, ExecutionPolicy> toolPolicies,
-            Map<String, Map<String, List<JsonNode>>> argumentConstraints) {}
+            Map<String, Map<String, List<JsonNode>>> argumentConstraints, Map<String, McpApprovalPolicy> approvals) {}
 
     record Server(String id, Entry entry, String revision, boolean legacy) {
         URI endpoint() {
@@ -59,6 +60,10 @@ final class McpConfiguration {
 
         Map<String, List<JsonNode>> constraints(String name) {
             return entry.argumentConstraints().getOrDefault(name, Map.of());
+        }
+
+        McpApprovalPolicy approval(String name) {
+            return entry.approvals().getOrDefault(name, McpApprovalPolicy.ARGUMENTS_ONLY);
         }
     }
 
@@ -82,7 +87,7 @@ final class McpConfiguration {
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
         this.environment = environment;
         Entry legacy = new Entry(issuesEnabled, "streamable-http", issuesEndpoint, false, LEGACY_TOKEN,
-                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of());
+                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of());
         this.preset = server(GITHUB_ID, legacy, true);
     }
 
@@ -189,9 +194,16 @@ final class McpConfiguration {
                 throw invalid("参数约束必须是非空的标量允许值列表");
             }
         }
+        Map<String, McpApprovalPolicy> approvals = entry.approvals() == null ? Map.of() : entry.approvals();
+        approvals.forEach((name, approval) -> {
+            if (approval == null || policies.get(name) != ExecutionPolicy.REQUIRE_APPROVAL) {
+                throw invalid("approvals 只能配置需要审批的工具");
+            }
+            approval.validate(policies);
+        });
         return new Entry(entry.enabled(), entry.transport(), url, entry.allowLoopbackHttp(), bearer,
                 Map.copyOf(headers), allowed.stream().distinct().sorted().toList(), Map.copyOf(policies),
-                Map.copyOf(constraints));
+                Map.copyOf(constraints), Map.copyOf(approvals));
     }
 
     Map<String, String> credentials(Server server) {
@@ -213,7 +225,12 @@ final class McpConfiguration {
     }
 
     private Server server(String id, Entry entry, boolean legacy) {
-        return new Server(id, entry, digest(id + "\n" + legacy + "\n" + configJson.valueToTree(entry)), legacy);
+        ObjectNode canonical = configJson.valueToTree(entry);
+        if (entry.approvals().isEmpty()) {
+            // 没有审批规则的既有只读路由沿用一期的配置摘要。
+            canonical.remove("approvals");
+        }
+        return new Server(id, entry, digest(id + "\n" + legacy + "\n" + canonical), legacy);
     }
 
     static String digest(String value) {

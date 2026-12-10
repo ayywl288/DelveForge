@@ -165,6 +165,16 @@ public interface Workbench {
     /** 在当前决定下只准入排在首位、归属宿主的调用。 */
     boolean admitHost(Call call);
 
+    Optional<ExternalAction.Approval> approval(Call call);
+
+    Optional<ExternalAction.Approval> pendingApproval(String conversation);
+
+    boolean requestApproval(Call call, ExternalAction action);
+
+    ExternalAction.State decideApproval(String conversation, String invocation, boolean approve);
+
+    boolean admitApproved(Call call, ExternalAction checked);
+
     Optional<PreviewChange> previewChange(Call call);
 
     /** 原网关已确认退役后，原子失效原登记并写入这次调用的唯一失败回执。 */

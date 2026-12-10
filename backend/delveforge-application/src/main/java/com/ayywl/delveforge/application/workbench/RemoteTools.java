@@ -27,6 +27,15 @@ public interface RemoteTools {
 
     Map<String, Object> execute(RemoteTool tool, JsonNode arguments);
 
+    /** 在准入事务外读取审批依据。所有可能产生外部写入的调用仍由 Agent 调度。 */
+    default ExternalAction approval(RemoteTool tool, JsonNode arguments, RunCapabilities capabilities) {
+        throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "连接不支持动作审批");
+    }
+
+    default Map<String, Object> executeApproved(RemoteTool tool, JsonNode arguments, ExternalAction approved) {
+        throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "连接不支持已审批操作");
+    }
+
     RemoteTools NONE = new RemoteTools() {
         public List<RunCapabilities.RemoteTool> discover() {
             return List.of();

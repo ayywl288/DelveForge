@@ -53,6 +53,22 @@ public class BrowserIntegrationFixture {
         AgentModelPort model = (history, tools) -> {
             var last = history.getLast();
             if ("user".equals(last.role())) {
+                if (last.text().contains("fixture-multi!")) {
+                    String search = tools.stream().map(AgentProtocol.ToolSpec::name)
+                            .filter(name -> name.startsWith("mcp_fixture_second_search_docs_")).findFirst().orElseThrow();
+                    return new AgentProtocol.Reply("", List.of(
+                            new AgentProtocol.ToolCall("issues", "mcp_github_issues_issue_read",
+                                    "{\"method\":\"get\",\"owner\":\"fixture\",\"repo\":\"test\",\"issue_number\":6}"),
+                            new AgentProtocol.ToolCall("docs", search, "{\"query\":\"fixture docs\"}"),
+                            new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")
+                    ), 1L);
+                }
+                if (last.text().contains("fixture-approval!")) {
+                    String publish = tools.stream().map(AgentProtocol.ToolSpec::name)
+                            .filter(name -> name.startsWith("mcp_fixture_second_publish_artifact_")).findFirst().orElseThrow();
+                    return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("publish", publish,
+                            "{\"target\":\"isolated-fixture\",\"label\":\"reviewable value\"}")), 1L);
+                }
                 if (last.text().contains("fixture-native-lookup!")) {
                     var call = new AgentProtocol.ToolCall("same-provider-id", "Lookup", "{\"kind\":\"history\",\"limit\":2}");
                     return new AgentProtocol.Reply("", List.of(call), 1L);

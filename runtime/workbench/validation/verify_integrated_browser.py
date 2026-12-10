@@ -51,6 +51,7 @@ class Loopback:
         self.gate = None
         self.frames = {}
         self.calls = []
+        self.other_calls = []
         self.waits = {}
         self.authorized = []
         self.stopping = False
@@ -59,16 +60,26 @@ class Loopback:
         self.authorized.append(request.headers.get("Authorization") == "Bearer " + SECRET)
         body = await request.json()
         method = body["method"]
+        second = request.path == "/fixture/mcp-second"
         if method.startswith("notifications/"):
             return web.Response(status=202)
         if method == "initialize":
             result = {"protocolVersion": body["params"]["protocolVersion"], "capabilities": {"tools": {}},
                       "serverInfo": {"name": "loopback", "version": "1"}}
         elif method == "tools/list":
-            args = {"method": {"type": "string", "enum": ["get", "get_comments"]},
-                    "repo": {"type": "string"}, "owner": {"type": "string"}, "issue_number": {"type": "integer"}}
-            result = {"tools": [{"name": "issue_read", "inputSchema": {
-                "type": "object", "properties": args, "required": list(args)}}]}
+            if second:
+                tools = {"search_docs": {"query": {"type": "string"}},
+                         "publish_artifact": {"target": {"type": "string"}, "label": {"type": "string"}}}
+            else:
+                tools = {"issue_read": {"method": {"type": "string", "enum": ["get", "get_comments"]},
+                         "repo": {"type": "string"}, "owner": {"type": "string"}, "issue_number": {"type": "integer"}}}
+            result = {"tools": [{"name": name, "inputSchema": {"type": "object", "properties": args,
+                                                             "required": list(args)}} for name, args in tools.items()]}
+        elif method == "tools/call" and second:
+            name = body["params"]["name"]
+            args = body["params"]["arguments"]
+            self.other_calls.append((name, args))
+            result = {"content": [{"type": "text", "text": f"fixture {name} completed"}]}
         elif method == "tools/call":
             assert body["params"]["name"] == "issue_read"
             number = body["params"]["arguments"]["issue_number"]
@@ -382,6 +393,60 @@ async def tools_in_browser(browser, url, session, loop, db):
     return chat, page
 
 
+async def mcp_settings_and_approval(browser, url, session, loop, db):
+    project = (await api(session, url, "/projects", {"name": "configured MCP"}))["id"]
+    chat = (await api(session, url, f"/projects/{project}/conversations", {"title": "configured MCP"}))["id"]
+    context, page = await browser_page(browser, url, project, chat)
+    try:
+        await page.get_by_role("button", name="用户指令与 MCP").click()
+        panel = page.get_by_role("region", name="MCP 连接")
+        await expect(panel.get_by_text("github-issues", exact=True)).to_be_visible()
+        await expect(panel.get_by_text("fixture-second", exact=True)).to_be_visible()
+        await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()
+        await panel.get_by_role("button", name="刷新状态").click()
+        await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()
+        await page.keyboard.press("Escape")
+        picker = page.locator(".skill-picker summary")
+        await picker.click()
+        await expect(page.get_by_text("user:broken", exact=False)).to_be_visible()
+        await expect(page.get_by_role("checkbox", name="a · 用户", exact=False)).to_be_visible()
+        await picker.click()
+
+        await page.locator("#task").fill("fixture-multi!")
+        await page.locator(".send-btn").click()
+        await expect(page.locator(".state-chip")).to_have_text("已完成")
+        outcomes = dbrows(db, """SELECT i.run_id,i.name,i.result FROM invocation i JOIN run r ON r.id=i.run_id
+                                WHERE r.conversation_id=? ORDER BY i.position""", chat)
+        assert len(outcomes) == 3 and len({row[0] for row in outcomes}) == 1
+        assert outcomes[0][1] == "mcp_github_issues_issue_read"
+        assert outcomes[1][1].startswith("mcp_fixture_second_search_docs_") and outcomes[2][1] == "Lookup"
+        assert all(json.loads(row[2])["operationStatus"] == "SUCCEEDED" for row in outcomes)
+        print("PASS Chromium settings, broken Skill diagnosis, and one fixture Run with two MCP routes and Lookup",
+              outcomes[0][0], flush=True)
+
+        for decision, state in (("拒绝操作", "REJECTED"), ("批准这一次操作", "SUCCEEDED")):
+            await page.locator("#task").fill("fixture-approval!")
+            await page.locator(".send-btn").click()
+            approval = page.get_by_role("region", name="外部操作审批")
+            await expect(approval).to_contain_text("isolated-fixture")
+            await expect(approval).to_contain_text("reviewable value")
+            assert not any(name == "publish_artifact" for name, _ in loop.other_calls)
+            if state == "SUCCEEDED":
+                await page.reload()
+                await expect(approval).to_contain_text("isolated-fixture")
+            await approval.get_by_role("button", name=decision).click()
+            await expect(page.locator(".state-chip")).to_have_text("已完成")
+            states = dbrows(db, """SELECT a.state FROM external_approval a JOIN run r ON r.id=a.run_id
+                                    WHERE r.conversation_id=? ORDER BY a.rowid DESC LIMIT 1""", chat)
+            assert states == [(state,)]
+        assert [args for name, args in loop.other_calls if name == "publish_artifact"] == [
+            {"target": "isolated-fixture", "label": "reviewable value"}]
+        print("PASS Chromium approval inspection, rejection, persisted pending state after reload, and single dispatch",
+              flush=True)
+    finally:
+        await context.close()
+
+
 def child_environment():
     names = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP"]
     if os.name == "nt":
@@ -484,17 +549,28 @@ async def main(chromium):
             path = workbench / "user/skills" / name / "SKILL.md"
             path.parent.mkdir(parents=True)
             path.write_text(f"---\nname: {name}\ndescription: browser fixture\n---\nprivate skill {name}", encoding="utf-8")
+        broken = workbench / "user/skills/broken/SKILL.md"
+        broken.parent.mkdir()
+        broken.write_text("---\nname: broken\ndescription: [\n---\n", encoding="utf-8")
         db = workbench / "control.db"
         async with ClientSession() as session:
             loop = Loopback(f"http://127.0.0.1:{backend}", session)
             server = web.Application()
             server.router.add_post("/fixture/mcp", loop.mcp)
+            server.router.add_post("/fixture/mcp-second", loop.mcp)
             server.router.add_route("*", "/api/{tail:.*}", loop.proxy)
             runner = web.AppRunner(server, shutdown_timeout=1)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
             port = runner.addresses[0][1]
+            (workbench / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture-second": {
+                "enabled": True, "transport": "streamable-http", "url": f"http://127.0.0.1:{port}/fixture/mcp-second",
+                "allowLoopbackHttp": True, "bearerTokenEnv": "DELVEFORGE_MCP_FIXTURE_TOKEN",
+                "allowedTools": ["search_docs", "publish_artifact"],
+                "toolPolicies": {"search_docs": "ALLOW", "publish_artifact": "REQUIRE_APPROVAL"},
+                "approvals": {"publish_artifact": {"targetArguments": ["target"]}}
+            }}}), encoding="utf-8")
             java_log = files.enter_context((Path(root) / "java.log").open("w+b"))
             vite_log = files.enter_context((Path(root) / "vite.log").open("w+b"))
             env = child_environment()
@@ -513,7 +589,7 @@ async def main(chromium):
                 if vite.returncode is not None:
                     raise RuntimeError(f"Vite exited during startup (code {vite.returncode})")
                 versions = dbrows(db, "SELECT version FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank")
-                assert [v for (v,) in versions] == [str(v) for v in range(1, 13)]
+                assert [v for (v,) in versions] == [str(v) for v in range(1, 14)]
                 await direct_vite(session, loop.backend, env, vite_log)
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)
@@ -521,6 +597,7 @@ async def main(chromium):
                         await recovery_layout(browser, origin, session, workbench)
                         for order in ("ack-first", "sse-first", "sse-then-504", "504-then-sse"):
                             await joint(browser, origin, session, loop, db, order)
+                        await mcp_settings_and_approval(browser, origin, session, loop, db)
                         chat, page = await tools_in_browser(browser, origin, session, loop, db)
                         inputs = "SELECT request_id,seq,record_seq FROM input WHERE conversation_id=? ORDER BY seq"
                         accepted = dbrows(db, inputs, chat)

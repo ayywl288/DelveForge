@@ -4,6 +4,7 @@ import BrandSymbol from '../components/BrandSymbol.vue'
 import Icon from '../components/NavigationIcon.vue'
 import AppearanceSwitcher from './AppearanceSwitcher.vue'
 import ConversationComposer from './ConversationComposer.vue'
+import ExternalApproval from './ExternalApproval.vue'
 import ProjectForm from './ProjectForm.vue'
 import ModelPicker from './ModelPicker.vue'
 import InstructionSettings from './InstructionSettings.vue'
@@ -45,6 +46,7 @@ const entries = computed(() => timeline(feed.value, previews.value))
 const changes = computed(() => recordedChanges(entries.value))
 const links = computed(() => previews.value.links)
 const queued = computed(() => run.value?.state === 'QUEUED')
+const approvalPending = ref(false)
 const starting = computed(() => !!conversation.value && !loading.value && !entries.value.length && !run.value)
 const media = window.matchMedia('(max-width: 860px)')
 const narrow = ref(media.matches), expanded = ref(true), mobileNav = ref(false)
@@ -141,10 +143,13 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         <div v-if="starting" class="greeting"><span class="welcome-mark"><BrandSymbol /></span>
                             <h2>想在这个项目里做什么？</h2></div>
                         <button v-if="!following && !starting" class="jump" @click="latest"><Icon name="down" />回到最新</button>
+                        <ExternalApproval v-if="run?.state === 'PAUSED'" :key="conversationId + ':' + run.id + ':' + run.detail"
+                            :conversation="conversationId" :run="run.id" @waiting="approvalPending = $event" />
                         <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" v-model:selected="selectedSkillIds"
                             :deliveries="deliveries" :retrying="retrying" :conversation="conversationId" @retry="retry" :run="run" :active="active"
                             :pending="pending" :loading="loading" :exhausted="exhausted" :min-limit="minLimit" :valid-limit="validLimit"
                             :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice"
+                            :approval-pending="approvalPending"
                             @send="send" @control="control" @return-to-run="backToRun">
                             <template #models>
                                 <ModelPicker v-if="feed.model" :key="conversationId" :choice="feed.model" :catalog="catalog"

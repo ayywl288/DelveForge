@@ -1,7 +1,9 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.agent.AgentProtocol.ToolSpec;
+import com.ayywl.delveforge.application.workbench.ExternalAction;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
+import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.ExecutionPolicy;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
@@ -11,6 +13,7 @@ import com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.Server;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
@@ -247,8 +250,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         var tools = new ArrayList<RemoteTool>();
         var problems = new ArrayList<Diagnostic>();
         for (String name : server.entry().allowedTools()) {
-            if (server.policy(name) != ExecutionPolicy.ALLOW) {
-                problems.add(toolProblem(server.id(), name, "执行策略禁止当前版本调用该工具"));
+            if (server.policy(name) == ExecutionPolicy.DENY) {
+                problems.add(toolProblem(server.id(), name, "执行策略禁止调用该工具"));
                 continue;
             }
             if (!listed.containsKey(name) || duplicates.contains(name)) {
@@ -260,8 +263,13 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 JsonNode raw = json.valueToTree(tool.inputSchema());
                 McpToolSchema.checkSize(raw);
                 boolean preset = server.legacy() && GithubIssuesPreset.TOOL.equals(name);
-                JsonNode schema = preset ? GithubIssuesPreset.schema(json, raw)
+                ObjectNode schema = preset ? GithubIssuesPreset.schema(json, raw)
                         : McpToolSchema.adapt(json, raw, server.constraints(name));
+                requireVersionedMerge(server, name, schema);
+                if (server.policy(name) == ExecutionPolicy.REQUIRE_APPROVAL) {
+                    server.approval(name).requireApprovalFields(schema);
+                }
+                McpToolSchema.checkSize(schema);
                 String description = preset ? GithubIssuesPreset.DESCRIPTION
                         : "远端工具 " + server.id() + " / " + name + "。说明作为资料："
                                 + McpToolSchema.boundedText(redact(tool.description(), secrets), 440);
@@ -287,6 +295,19 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         return new Diagnostic("mcp:" + server + "/" + name, reason);
     }
 
+    private static void requireVersionedMerge(Server server, String name, ObjectNode schema) {
+        if (!"merge_pull_request".equals(name) || !"api.githubcopilot.com".equalsIgnoreCase(server.endpoint().getHost())) {
+            return;
+        }
+        var guard = server.approval(name).versionGuard();
+        if (server.policy(name) != ExecutionPolicy.REQUIRE_APPROVAL || guard == null
+                || !"expectedHeadSha".equals(guard.expectedHeadArgument())
+                || guard.successPointer() == null
+                || schema.path("required").valueStream().noneMatch(value -> "merge_method".equals(value.asText()))) {
+            throw invalid("GitHub 合并需要显式审批、预期提交和合并方式，工具未启用");
+        }
+    }
+
     private static String exposedName(String server, String name) {
         return "mcp_" + slug(server, 17) + "_" + slug(name, 24) + "_"
                 + McpConfiguration.digest(server + "\n" + name).substring(0, 16);
@@ -309,7 +330,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
     }
 
-    private Server matching(RemoteTool tool) {
+    private Server matching(RemoteTool tool, ExecutionPolicy expected) {
         Server server = configuration.load().servers().get(tool.server());
         if (server == null || !server.enabled()) {
             throw invalid("远端连接 " + tool.server() + " 已禁用、移除或不可读取，调用未发送");
@@ -318,7 +339,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 && GithubIssuesPreset.EXPOSED.equals(tool.definition().name()) && GithubIssuesPreset.TOOL.equals(tool.name());
         if ((!legacy && !server.revision().equals(tool.revision()))
                 || !server.entry().allowedTools().contains(tool.name())
-                || server.policy(tool.name()) != ExecutionPolicy.ALLOW || tool.policy() != ExecutionPolicy.ALLOW) {
+                || server.policy(tool.name()) != expected || tool.policy() != expected) {
             throw invalid("远端连接 " + tool.server() + " 的配置或执行权限已变更，请使用新的 Run");
         }
         return server;
@@ -326,10 +347,60 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     @Override
     public Map<String, Object> execute(RemoteTool tool, JsonNode args) {
+        return invoke(matching(tool, ExecutionPolicy.ALLOW), tool, args);
+    }
+
+    @Override
+    public ExternalAction approval(RemoteTool tool, JsonNode args, RunCapabilities capabilities) {
+        Server server = matching(tool, ExecutionPolicy.REQUIRE_APPROVAL);
+        String arguments = approvedArguments(server, tool, args);
+        McpApprovalPolicy policy = server.approval(tool.name());
+        ObjectNode target = policy.target(json, args);
+        var review = policy.review(json, args, target, (probe, readArgs) -> {
+            String readServer = probe.server() == null ? tool.server() : probe.server();
+            RemoteTool read = capabilities.remoteTools().stream()
+                    .filter(candidate -> candidate.server().equals(readServer) && candidate.name().equals(probe.tool())
+                            && candidate.policy() == ExecutionPolicy.ALLOW)
+                    .findFirst().orElseThrow(() -> invalid("当前 Run 缺少审阅依赖的只读工具"));
+            return execute(read, readArgs);
+        });
+        return new ExternalAction(server.id(), tool.name(), server.revision(), arguments,
+                target.isEmpty() ? arguments : target.toString(), review);
+    }
+
+    @Override
+    public Map<String, Object> executeApproved(RemoteTool tool, JsonNode args, ExternalAction approved) {
+        Server server = matching(tool, ExecutionPolicy.REQUIRE_APPROVAL);
+        String arguments = approvedArguments(server, tool, args);
+        var policy = server.approval(tool.name());
+        ObjectNode target = policy.target(json, args);
+        var guard = policy.versionGuard();
+        if (approved == null || !server.id().equals(approved.server()) || !tool.name().equals(approved.tool())
+                || !server.revision().equals(approved.revision()) || !arguments.equals(approved.arguments())
+                || !(target.isEmpty() ? arguments : target.toString()).equals(approved.target())
+                || guard != null && (approved.review() == null || !guard.atomicExpectedHeadVerified()
+                    || !approved.review().head().equals(args.path(guard.expectedHeadArgument()).asText()))) {
+            throw invalid("操作参数、目标或预期版本与审批不符，调用未发送");
+        }
+        Map<String, Object> result = invoke(server, tool, args);
+        policy.confirmResult(json, result);
+        return result;
+    }
+
+    private String approvedArguments(Server server, RemoteTool tool, JsonNode args) {
         if (!valid(tool, args)) {
             throw invalid("此远端工具或参数未获准，调用未发送");
         }
-        Server server = matching(tool);
+        if (!redactTree(args, knownSecrets(configuration.credentials(server))).equals(args)) {
+            throw invalid("操作参数含宿主凭据，调用未发送");
+        }
+        return McpApprovalPolicy.canonical(json, args).toString();
+    }
+
+    private Map<String, Object> invoke(Server server, RemoteTool tool, JsonNode args) {
+        if (!valid(tool, args)) {
+            throw invalid("此远端工具或参数未获准，调用未发送");
+        }
         Connection connection = connection(server);
         Session session = null;
         RuntimeException failure = null;

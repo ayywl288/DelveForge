@@ -13,7 +13,9 @@ import java.util.Set;
 /** 将外部 schema 限定到模型适配器通用的子集。执行时以同一冻结定义校验实际参数。 */
 final class McpToolSchema {
     private static final Set<String> TYPES = Set.of("object", "array", "string", "integer", "number", "boolean");
-    private static final Set<String> ANNOTATIONS = Set.of("title", "default", "examples", "$schema", "$comment");
+    // x-mcp-header 是远端的提示。这里仍以 JSON arguments 传输参数，HTTP 头只来自宿主配置。
+    private static final Set<String> ANNOTATIONS = Set.of("title", "default", "examples", "$schema", "$comment",
+            "x-mcp-header");
     private static final Set<String> COMMON = Set.of("type", "description", "enum");
     private static final Map<String, Set<String>> KEYWORDS = Map.of(
             "object", Set.of("properties", "required", "additionalProperties"),

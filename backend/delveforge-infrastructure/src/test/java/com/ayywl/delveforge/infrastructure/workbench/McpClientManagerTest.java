@@ -35,7 +35,8 @@ class McpClientManagerTest {
     private static final String TOKEN = "fixture-value-only-in-http";
     private static final String LONG_NAME = "library-reference-documentation-search-with-a-long-original-name";
     private static final Map<String, Object> SEARCH = Map.of("type", "object",
-            "properties", Map.of("query", Map.of("type", "string")), "required", List.of("query"));
+            "properties", Map.of("query", Map.of("type", "string", "x-mcp-header", "query")),
+            "required", List.of("query"));
     private static final JsonNode ARGUMENTS = new ObjectMapper().createObjectNode().put("query", "documentation");
 
     @TempDir Path root;

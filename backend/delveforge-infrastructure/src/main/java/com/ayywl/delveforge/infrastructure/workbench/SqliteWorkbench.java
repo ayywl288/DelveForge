@@ -2,10 +2,14 @@ package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.agent.AgentTokenCounter;
+import com.ayywl.delveforge.application.workbench.ExternalAction;
+import com.ayywl.delveforge.application.workbench.ExternalAction.Approval;
+import com.ayywl.delveforge.application.workbench.ExternalAction.State;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.ExecutionPolicy;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Selection;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.SkillCatalog;
@@ -45,6 +49,8 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 public final class SqliteWorkbench implements Workbench {
+    private static final String APPROVAL_PENDING = "等待批准外部操作";
+    private static final String APPROVAL_CORRECTED = "新输入已使外部操作审批失效，可以继续任务";
     private static final String OWNS = "state IN ('RUNNING','STOPPING','RECONCILING','BLOCKED')";
     private static final TypeReference<List<AgentProtocol.ToolCall>> CALLS =
             new TypeReference<>() {};
@@ -552,6 +558,9 @@ public final class SqliteWorkbench implements Workbench {
                         selection.material());
                 long seq = count("SELECT last_insert_rowid()");
                 changes.mark(Part.INPUTS, conversation);
+                if (target != null) {
+                    invalidateApprovalForCorrection(run(target));
+                }
                 String run = target == null ? enqueue(conversation, prepared, pendingLimit(conversation, defaultLimit)) : target;
                 String messageId = jdbc.queryForObject("SELECT " + publicTimeline.ackIdentityColumn()
                         + " FROM input WHERE seq=?", String.class, seq);
@@ -639,10 +648,13 @@ public final class SqliteWorkbench implements Workbench {
                 return waiting.getFirst();
             }
             var paused = jdbc.queryForList(
-                    "SELECT id,requests,allowance FROM run WHERE conversation_id=? AND state='PAUSED'", conversation);
+                    "SELECT id,requests,allowance,detail FROM run WHERE conversation_id=? AND state='PAUSED'", conversation);
             if (!paused.isEmpty()) {
                 var row = paused.getFirst();
                 String id = (String) row.get("id");
+                if (APPROVAL_PENDING.equals(row.get("detail"))) {
+                    throw new WorkbenchRejection(Kind.BUSY, "请在审批面板批准或拒绝此操作");
+                }
                 int used = ((Number) row.get("requests")).intValue();
                 int previous = ((Number) row.get("allowance")).intValue();
                 int limit = newLimit == null ? previous : newLimit;
@@ -678,6 +690,8 @@ public final class SqliteWorkbench implements Workbench {
             }
             Run run = run(id);
             changedState(run.conversationId(), id, false);
+            pending(id).stream().filter(call -> call.state().equals("PROPOSED"))
+                    .forEach(call -> skipApproval(call, "用户已取消排队，调用未发送"));
             archivePendingInputs(run);
             record(run, "assistant", "用户已取消排队，本轮任务未执行。", "[]", null, null, null);
             return null;
@@ -969,17 +983,143 @@ public final class SqliteWorkbench implements Workbench {
     public boolean admitHost(Call call) {
         return tx(() -> {
             Run run = run(call.runId());
-            boolean admitted = currentDecision(run) && jdbc.update("""
+            return currentDecision(run) && (!call.executor().equals("MCP") || approvalRoute(call).isEmpty())
+                    && admitHostInTransaction(call, run);
+        });
+    }
+
+    private boolean admitHostInTransaction(Call call, Run run) {
+        boolean admitted = jdbc.update("""
                 UPDATE invocation SET state='ADMITTED'
                 WHERE id=? AND run_id=? AND executor IN ('HOST','MCP') AND state='PROPOSED' AND id=(
                     SELECT id FROM invocation WHERE run_id=? AND state!='FINISHED'
                     ORDER BY assistant_seq,position LIMIT 1)
-                """, call.id(), call.runId(), call.runId()) == 1;
-            if (admitted) {
-                changes.mark(Part.TOOLS, run.conversationId(), call.id());
+                """, call.id(), run.id(), run.id()) == 1;
+        if (admitted) {
+            changes.mark(Part.TOOLS, run.conversationId(), call.id());
+        }
+        return admitted;
+    }
+
+    private Optional<RemoteTool> approvalRoute(Call call) {
+        return capabilities(call.runId()).remoteTools().stream().filter(route ->
+                route.definition().name().equals(call.name()) && route.policy() == ExecutionPolicy.REQUIRE_APPROVAL)
+                .findFirst();
+    }
+
+    @Override
+    public Optional<Approval> approval(Call call) {
+        return approvals("SELECT a.* FROM external_approval a WHERE a.invocation_id=? AND a.run_id=?",
+                call.id(), call.runId());
+    }
+
+    @Override
+    public Optional<Approval> pendingApproval(String conversation) {
+        projectOf(conversation);
+        return approvals("""
+                SELECT a.* FROM external_approval a JOIN run r ON r.id=a.run_id
+                WHERE r.conversation_id=? AND r.state='PAUSED' AND a.state='PENDING'
+                """, conversation);
+    }
+
+    private Optional<Approval> approvals(String sql, Object... parameters) {
+        return jdbc.query(sql, (rs, row) -> new Approval(rs.getString("invocation_id"), rs.getString("run_id"),
+                new ExternalAction(rs.getString("server"), rs.getString("remote_tool"),
+                        rs.getString("connection_revision"), rs.getString("normalized_args"), rs.getString("target"),
+                        read(rs.getString("review"), ExternalAction.Review.class)),
+                State.valueOf(rs.getString("state"))), parameters).stream().findFirst();
+    }
+
+    @Override
+    public boolean requestApproval(Call call, ExternalAction action) {
+        return tx(() -> {
+            Run run = run(call.runId());
+            if (!currentDecision(run) || pending(run.id()).stream().findFirst().filter(call::equals).isEmpty()
+                    || !call.state().equals("PROPOSED") || !call.executor().equals("MCP")
+                    || approvalRoute(call).filter(route -> route.server().equals(action.server())
+                        && route.name().equals(action.tool()) && Objects.equals(route.revision(), action.revision())).isEmpty()) {
+                return false;
             }
-            return admitted;
+            checkUnknownAction(action);
+            int saved = jdbc.update("""
+                    INSERT INTO external_approval(invocation_id,run_id,server,remote_tool,connection_revision,
+                        normalized_args,target,review,state,requested_at)
+                    VALUES(?,?,?,?,?,?,?,?,'PENDING',?) ON CONFLICT(invocation_id) DO NOTHING
+                    """, call.id(), run.id(), action.server(), action.tool(), action.revision(), action.arguments(),
+                    action.target(), action.review() == null ? null : encode(action.review()), now());
+            if (saved == 0) {
+                return false;
+            }
+            jdbc.update("UPDATE run SET state='PAUSED',detail=? WHERE id=?", APPROVAL_PENDING, run.id());
+            changedState(run.conversationId(), run.id(), true);
+            return true;
         });
+    }
+
+    @Override
+    public State decideApproval(String conversation, String invocation, boolean approve) {
+        return tx(() -> {
+            var approval = pendingApproval(conversation).filter(candidate -> candidate.callId().equals(invocation))
+                    .orElseThrow(() -> new WorkbenchRejection(Kind.BUSY, "审批已处理、已失效或不属于当前对话"));
+            Run run = run(approval.runId());
+            var call = pending(run.id()).stream().findFirst()
+                    .filter(candidate -> candidate.id().equals(invocation) && candidate.state().equals("PROPOSED"))
+                    .orElseThrow(() -> new WorkbenchRejection(Kind.BUSY, "审批对应的原调用已不可执行"));
+            State state = corrected(run) || run.stop() ? State.STALE : approve ? State.APPROVED : State.REJECTED;
+            jdbc.update("UPDATE external_approval SET state=?,decided_at=? WHERE invocation_id=? AND state='PENDING'",
+                    state.name(), now(), invocation);
+            if (state != State.APPROVED) {
+                skipApproval(call, state == State.REJECTED ? "用户拒绝了外部操作" : "审批对应的任务已改变");
+            }
+            jdbc.update("UPDATE run SET state='QUEUED',detail=NULL,queue_order=? WHERE id=? AND state='PAUSED'",
+                    nextOrder(), run.id());
+            changedState(conversation, run.id(), false);
+            return state;
+        });
+    }
+
+    @Override
+    public boolean admitApproved(Call call, ExternalAction checked) {
+        return tx(() -> {
+            Run run = run(call.runId());
+            if (!currentDecision(run) || approval(call).filter(approval -> approval.state() == State.APPROVED
+                    && approval.action().equals(checked)).isEmpty()) {
+                return false;
+            }
+            checkUnknownAction(checked);
+            if (!admitHostInTransaction(call, run)) {
+                return false;
+            }
+            jdbc.update("UPDATE external_approval SET state='EXECUTING' WHERE invocation_id=?", call.id());
+            return true;
+        });
+    }
+
+    private void checkUnknownAction(ExternalAction action) {
+        if (count("""
+                SELECT count(*) FROM external_approval WHERE server=? AND remote_tool=? AND target=?
+                AND state IN ('EXECUTING','UNKNOWN')
+                """, action.server(), action.tool(), action.target()) != 0) {
+            throw new WorkbenchRejection(Kind.BUSY, "同一目标已有在途或结果未知的外部操作，请通过只读工具核对远端状态");
+        }
+    }
+
+    private void invalidateApprovalForCorrection(Run run) {
+        var first = pending(run.id()).stream().findFirst();
+        if (first.isPresent() && first.get().executor().equals("MCP") && approvalRoute(first.get()).isPresent()
+                && approval(first.get()).filter(approval ->
+                approval.state() == State.PENDING || approval.state() == State.APPROVED).isPresent()) {
+            skipApproval(first.get(), "用户新输入先到，原外部操作审批已失效");
+            if (run.state() == RunState.PAUSED) {
+                jdbc.update("UPDATE run SET detail=? WHERE id=?", APPROVAL_CORRECTED, run.id());
+                changedState(run.conversationId(), run.id(), false);
+            }
+        }
+    }
+
+    private void skipApproval(Call call, String detail) {
+        writeResult(call, encode(Map.of("invocation", call.id(), "operationStatus", "SKIPPED", "detail", detail)),
+                null, false);
     }
 
     @Override
@@ -1150,8 +1290,10 @@ public final class SqliteWorkbench implements Workbench {
     @Override
     public void hostResult(Call call, String receipt, byte[] captured) {
         tx(() -> {
-            if (writeResult(call, receipt, null, false) && captured != null) {
-                jdbc.update("INSERT INTO captured(invocation_id,channel,bytes) VALUES(?,'result',?)", call.id(), captured);
+            if (writeResult(call, receipt, null, false, true)) {
+                if (captured != null) {
+                    jdbc.update("INSERT INTO captured(invocation_id,channel,bytes) VALUES(?,'result',?)", call.id(), captured);
+                }
             }
             return null;
         });
@@ -1177,11 +1319,21 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     private boolean writeResult(Call call, String text, Integer exit, boolean gap) {
+        return writeResult(call, text, exit, gap, false);
+    }
+
+    private boolean writeResult(Call call, String text, Integer exit, boolean gap, boolean hostSuccess) {
         int changed = jdbc.update("""
                 UPDATE invocation SET state='FINISHED',result=?,exit_code=?,gap=?
                 WHERE id=? AND run_id=? AND state!='FINISHED'
                 """, text, exit, gap, call.id(), call.runId());
         if (changed != 0) {
+            if (call.executor().equals("MCP") && approvalRoute(call).isPresent()) {
+                jdbc.update("""
+                        UPDATE external_approval SET state=CASE WHEN state='EXECUTING' THEN ? ELSE 'STALE' END
+                        WHERE invocation_id=? AND state IN ('PENDING','APPROVED','EXECUTING')
+                        """, hostSuccess ? State.SUCCEEDED.name() : State.UNKNOWN.name(), call.id());
+            }
             Run run = run(call.runId());
             record(run, "tool", text, "[]", call.providerId(), call.name(), null);
             changes.mark(Part.TOOLS, run.conversationId(), call.id());
@@ -1198,7 +1350,12 @@ public final class SqliteWorkbench implements Workbench {
                 () -> {
                     Run current = run(run);
                     if (current.state() == RunState.PAUSED) {
-                        if (!pending(run).isEmpty()) {
+                        List<Call> waiting = pending(run);
+                        if (!waiting.isEmpty() && count("SELECT count(*) FROM run WHERE id=? AND detail IN (?,?)",
+                                run, APPROVAL_PENDING, APPROVAL_CORRECTED) == 1
+                                && waiting.stream().allMatch(call -> call.state().equals("PROPOSED"))) {
+                            waiting.forEach(call -> skipApproval(call, "用户已结束任务，操作未发送"));
+                        } else if (!waiting.isEmpty()) {
                             throw new WorkbenchRejection(Kind.BUSY, "工具回执尚未配对，请先继续并核对任务。");
                         }
                         archivePendingInputs(current);

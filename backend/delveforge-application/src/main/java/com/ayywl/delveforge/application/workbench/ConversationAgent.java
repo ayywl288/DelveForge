@@ -156,6 +156,12 @@ public final class ConversationAgent implements AutoCloseable {
         return id;
     }
 
+    public ExternalAction.State decideApproval(String conversation, String invocation, boolean approve) {
+        ExternalAction.State state = store.decideApproval(conversation, invocation, approve);
+        dispatch();
+        return state;
+    }
+
     public void stop(String id) {
         store.stop(id);
         var state = store.run(id).state();
@@ -173,7 +179,7 @@ public final class ConversationAgent implements AutoCloseable {
         workers.execute(
                 () -> {
                     for (var call : store.pending(id)) {
-                        if (call.state().equals("ADMITTED") && call.executor().equals("MCP")) {
+                        if (call.executor().equals("MCP")) {
                             Thread request = remoteCalls.get(call.id());
                             if (request != null) {
                                 request.interrupt();
@@ -390,8 +396,7 @@ public final class ConversationAgent implements AutoCloseable {
         try {
             var a = json.readTree(call.arguments());
             if (call.executor().equals("MCP")) {
-                remoteTool(run, call, a, capabilities);
-                return true;
+                return remoteTool(run, call, a, capabilities);
             }
             if (a != null && a.isObject() && call.name().equals("Lookup")) {
                 lookup(call, a);
@@ -435,25 +440,60 @@ public final class ConversationAgent implements AutoCloseable {
         return finish(active, gap, timeout);
     }
 
-    private void remoteTool(Workbench.Run run, Workbench.Call call, JsonNode arguments, RunCapabilities capabilities) {
+    private boolean remoteTool(Workbench.Run run, Workbench.Call call, JsonNode arguments, RunCapabilities capabilities) {
         var tool = capabilities.remoteTools().stream()
                 .filter(route -> route.definition().name().equals(call.name())).findFirst();
-        if (tool.isEmpty() || !remote.valid(tool.get(), arguments)) {
+        if (tool.isEmpty() || tool.get().policy() == RunCapabilities.ExecutionPolicy.DENY
+                || !remote.valid(tool.get(), arguments)) {
             skip(call, "此远端工具或参数未获准，调用未开始");
-            return;
+            return true;
         }
-        if (!store.admitHost(call)) {
+        var route = tool.get();
+        if (route.policy() == RunCapabilities.ExecutionPolicy.REQUIRE_APPROVAL) {
+            return approvedTool(run, call, arguments, capabilities, route);
+        }
+        if (store.admitHost(call)) {
+            completeRemote(call, () -> remote.execute(route, arguments), false);
+        } else {
             skip(call, "新输入或停止请求先到，此调用未开始");
-            return;
         }
+        return true;
+    }
+
+    private boolean approvedTool(Workbench.Run run, Workbench.Call call, JsonNode arguments,
+            RunCapabilities capabilities, RunCapabilities.RemoteTool route) {
+        if (!store.currentDecision(run.id())) {
+            skip(call, "新输入或停止请求先到，外部操作未发送");
+            return true;
+        }
+        ExternalAction checked;
+        var approval = store.approval(call);
+        try {
+            checked = awaitRemote(call, () -> remote.approval(route, arguments, capabilities));
+            if (approval.isEmpty() && store.requestApproval(call, checked)) {
+                return false;
+            }
+            if (approval.isEmpty() || !store.admitApproved(call, checked)) {
+                skip(call, "审批已失效或远端审阅版本发生变化，外部操作未发送");
+                return true;
+            }
+        } catch (RuntimeException failure) {
+            skip(call, remoteDetail(failure, "无法确认外部操作的审批依据，操作未发送"));
+            return true;
+        }
+        completeRemote(call, () -> remote.executeApproved(route, arguments, checked), true);
+        return true;
+    }
+
+    private <T> T awaitRemote(Workbench.Call call, java.util.function.Supplier<T> operation) {
         // 只中断请求线程。即使停止和结果同时到达，工作线程也能写入真实的配对回执。
-        var completed = new java.util.concurrent.CompletableFuture<Map<String, Object>>();
+        var completed = new java.util.concurrent.CompletableFuture<T>();
         Thread request = Thread.ofVirtual().unstarted(() -> {
             try {
-                if (workers.isShutdown() || store.run(run.id()).stop()) {
+                if (workers.isShutdown() || store.run(call.runId()).stop()) {
                     throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "发送前任务已停止");
                 }
-                completed.complete(remote.execute(tool.get(), arguments));
+                completed.complete(operation.get());
             } catch (Throwable failure) {
                 completed.completeExceptionally(failure);
             }
@@ -461,7 +501,16 @@ public final class ConversationAgent implements AutoCloseable {
         remoteCalls.put(call.id(), request);
         try {
             request.start();
-            Map<String, Object> value = completed.join();
+            return completed.join();
+        } finally {
+            remoteCalls.remove(call.id(), request);
+        }
+    }
+
+    private void completeRemote(Workbench.Call call, java.util.function.Supplier<Map<String, Object>> operation,
+            boolean externalWrite) {
+        try {
+            Map<String, Object> value = awaitRemote(call, operation);
             byte[] payload = serialize(value).getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] captured = null;
             if (payload.length > 24_000) {
@@ -473,11 +522,14 @@ public final class ConversationAgent implements AutoCloseable {
             }
             store.hostResult(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED", "value", value)), captured);
         } catch (java.util.concurrent.CompletionException failure) {
-            hostFailure(call, failure.getCause() instanceof WorkbenchRejection safe
-                    ? safe.getMessage() : "远端请求中断，结果未知");
-        } finally {
-            remoteCalls.remove(call.id(), request);
+            String detail = remoteDetail(failure, "远端请求中断，结果未知");
+            hostFailure(call, externalWrite ? detail + "；外部状态待核对，请先使用只读工具查询结果。" : detail);
         }
+    }
+
+    private static String remoteDetail(RuntimeException failure, String fallback) {
+        Throwable cause = failure instanceof java.util.concurrent.CompletionException ? failure.getCause() : failure;
+        return cause instanceof WorkbenchRejection safe ? safe.getMessage() : fallback;
     }
 
     private void lookup(Workbench.Call call, JsonNode arguments) {

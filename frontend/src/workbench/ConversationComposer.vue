@@ -4,7 +4,8 @@ import Icon from '../components/NavigationIcon.vue'
 import type { Run } from './api'
 import SkillPicker from './SkillPicker.vue'
 const props = defineProps<{ conversation: string; retrying?: ReadonlySet<string>; deliveries: { requestId: string; text: string; selectedSkillIds: string[] }[]; run?: Run; active: boolean; pending: boolean; loading: boolean; exhausted: boolean;
-    minLimit: number; validLimit: boolean; queued: boolean; away: boolean; defaultLimit?: number; notice: string }>()
+    minLimit: number; validLimit: boolean; queued: boolean; away: boolean; defaultLimit?: number; notice: string;
+    approvalPending?: boolean }>()
 const selected = defineModel<string[]>('selected', { required: true })
 const draft = defineModel<string>({ required: true })
 const limit = defineModel<number | ''>('limit', { required: true })
@@ -41,10 +42,10 @@ defineExpose({ focus })
         <div v-if="queued || showContinue || run?.state === 'BLOCKED' || run?.state === 'RECONCILING' || run?.state === 'STOPPING' || run?.state === 'FAILED'" class="run-action" :data-state="run?.state">
             <div class="run-reason"><strong>{{ exhausted ? '提高请求上限后可继续' : run?.state === 'BLOCKED' ? '前台执行待核对' : queued ? (away ? '等待本项目的前一项任务' : '等待空闲执行名额') : '任务状态' }}</strong>
                 <span v-if="run?.detail">{{ run.detail }}</span></div>
-            <label v-if="run?.state === 'PAUSED'" class="resume-limit">总上限<input v-model.number="limit" type="number" :min="minLimit" max="10000" :placeholder="String(run.allowance)"></label>
+            <label v-if="showContinue && !approvalPending" class="resume-limit">总上限<input v-model.number="limit" type="number" :min="minLimit" max="10000" :placeholder="String(run?.allowance)"></label>
             <button v-if="queued" type="button" :disabled="pending" @click="emit('control','cancel-queue')">取消排队</button>
             <button v-if="showContinue" type="button" :disabled="pending" @click="emit('control','stop')">结束此任务</button>
-            <button v-if="showContinue" type="button" :disabled="pending || !validLimit" @click="emit('control','continue')">继续此对话</button>
+            <button v-if="showContinue && !approvalPending" type="button" :disabled="pending || !validLimit" @click="emit('control','continue')">继续此对话</button>
             <button v-if="run?.state === 'BLOCKED'" type="button" :disabled="pending" @click="emit('control','reconcile')">重新核对执行</button>
         </div>
         <form class="composer" novalidate @submit.prevent="submit">

@@ -1,5 +1,7 @@
 package com.ayywl.delveforge.workbench;
 
+import com.ayywl.delveforge.application.workbench.ConversationAgent;
+import com.ayywl.delveforge.application.workbench.ExternalAction;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Skill;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.SkillCatalog;
 import com.ayywl.delveforge.application.workbench.Workbench;
@@ -23,15 +25,19 @@ import java.util.Map;
 @RequestMapping("/api/workbench")
 public final class CapabilityController {
     public record Instructions(String text) {}
+    public record PendingApproval(ExternalAction.Approval approval) {}
+    public record Decision(Boolean approve) {}
 
     private final Workbench store;
     private final WorkbenchSkills skills;
     private final McpClientManager mcp;
+    private final ConversationAgent agent;
 
-    public CapabilityController(Workbench store, WorkbenchSkills skills, McpClientManager mcp) {
+    public CapabilityController(Workbench store, WorkbenchSkills skills, McpClientManager mcp, ConversationAgent agent) {
         this.store = store;
         this.skills = skills;
         this.mcp = mcp;
+        this.agent = agent;
     }
 
     @GetMapping("/conversations/{id}/skills")
@@ -62,6 +68,20 @@ public final class CapabilityController {
     @GetMapping("/mcp")
     public McpClientManager.Status mcp() {
         return mcp.status();
+    }
+
+    @GetMapping("/conversations/{id}/external-approval")
+    public PendingApproval pendingApproval(@PathVariable String id) {
+        return new PendingApproval(store.pendingApproval(id).orElse(null));
+    }
+
+    @PostMapping("/conversations/{id}/external-approval/{invocation}")
+    public Map<String, String> decide(@PathVariable String id, @PathVariable String invocation,
+            @RequestBody Decision decision) {
+        if (decision.approve() == null) {
+            throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "请选择批准或拒绝");
+        }
+        return Map.of("state", agent.decideApproval(id, invocation, decision.approve()).name());
     }
 
     @ExceptionHandler(WorkbenchRejection.class)

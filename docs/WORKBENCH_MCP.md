@@ -43,4 +43,53 @@
 - 修改 `mcp.json` 后刷新状态，新 Run 取得新路由。修改、禁用或移除连接会停止其旧路由的后续调用。变更启动进程的凭据值时需重启后端。
 - 每次发现最多处理 8 条连接、每连接 8 页和 256 项工具。公开工具限制为每连接 16 项、每次发现 32 项。工具 schema 采用可校验的基本 JSON Schema 子集，单项上限为 8 KiB。
 
+## 审批外部写入
+
+对需要人工确认的操作使用 `REQUIRE_APPROVAL`。一个审批关联一个 Run、一个调用、该连接的配置版本及规范化参数。工作台进入暂停状态后，可以在当前对话中查看参数并批准或拒绝。批准只恢复这个调用。用户纠正、取消、连接配置变化或审阅依据变化会使原审批失效。
+
+以下是 `mcpServers` 内的一项示例。启用前，将仓库和分支换成自己有权操作的测试目标，并从后端进程环境提供细粒度 PAT。创建分支和发布文件需要 Contents 读写权限，开 Draft PR 需要 Pull requests 读写权限。查看远端检查需要相应的 Checks 读取权限。
+
+```json
+{
+    "github-test-write": {
+        "enabled": false,
+        "transport": "streamable-http",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "bearerTokenEnv": "DELVEFORGE_MCP_GITHUB_WRITE_TOKEN",
+        "allowedTools": ["create_branch", "push_files", "create_pull_request", "pull_request_read"],
+        "toolPolicies": {
+            "create_branch": "REQUIRE_APPROVAL",
+            "push_files": "REQUIRE_APPROVAL",
+            "create_pull_request": "REQUIRE_APPROVAL",
+            "pull_request_read": "ALLOW"
+        },
+        "argumentConstraints": {
+            "create_branch": {
+                "owner": ["owner"], "repo": ["test-repo"], "from_branch": ["main"], "branch": ["test/mcp-review"]
+            },
+            "push_files": {"owner": ["owner"], "repo": ["test-repo"], "branch": ["test/mcp-review"]},
+            "create_pull_request": {
+                "owner": ["owner"], "repo": ["test-repo"], "base": ["main"], "head": ["test/mcp-review"], "draft": [true]
+            },
+            "pull_request_read": {
+                "owner": ["owner"], "repo": ["test-repo"], "method": ["get", "get_diff", "get_files", "get_check_runs"]
+            }
+        },
+        "approvals": {
+            "create_branch": {"targetArguments": ["owner", "repo", "branch"]},
+            "push_files": {"targetArguments": ["owner", "repo", "branch"]},
+            "create_pull_request": {"targetArguments": ["owner", "repo", "base", "head"]}
+        }
+    }
+}
+```
+
+`targetArguments` 选择用于识别同一外部目标的参数。若写入未返回可确认的结果，回执保留未知结果，后续对同一目标的同类操作会被拦下。此时可用独立的只读工具核对远端状态。
+
+### 审阅特定提交
+
+可为需要版本保护的操作配置 `approvals.<工具名>.versionGuard`。`revision`、`diff` 和 `checks` 指向已许可的只读探测，并从 `targetArguments` 取得目标。探测可以用 `server` 指明另一条只读连接，用 `targetFields` 传递该探测需要的目标字段。`headPointer`、`baselinePointer`、`checkFields` 和 `successPointer` 从其 JSON 结果中提取审阅依据及执行确认。
+
+版本保护要求当前与审批时的 Head、基线、差异摘要及必需检查一致，每项检查必须关联审阅的 Head。GitHub 合并还要求显式的合并方式、`expectedHeadSha` 和可核验的成功字段。只在已验证实际端点能原子拒绝过期提交后，才设置 `atomicExpectedHeadVerified`。当前托管 GitHub 合并的实际拒绝行为尚待验证，上方示例因此只开放 Draft PR 和读取能力。
+
 外部文档：[GitHub MCP 只读端点](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md) · [Context7 安装与工具](https://github.com/upstash/context7#installation)
