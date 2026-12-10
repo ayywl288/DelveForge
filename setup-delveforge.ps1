@@ -237,6 +237,11 @@ function Invoke-DfSetup {
             'DELVEFORGE_CREDENTIAL_MASTER_KEY','DELVEFORGE_GITHUB_MCP_TOKEN')) {
         $backendEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
+    foreach ($name in [Environment]::GetEnvironmentVariables('Process').Keys) {
+        if ($name -match '^DELVEFORGE_MCP_') {
+            $backendEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+    }
     $previousJava = [Environment]::GetEnvironmentVariable('JAVA_HOME','Process')
     Push-Location -LiteralPath $Root
     try {

@@ -113,7 +113,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             <div class="top-actions">
                 <span v-if="run" class="state-chip" :data-state="run.state" role="status"><i aria-hidden="true" />{{ stateText[run.state] || run.state }}</span>
                 <button v-if="project?.workcopy" class="workspace-btn" aria-label="查看工作副本" title="查看工作副本" @click="panel = 'workspace'"><Icon name="layers" /><span>工作副本</span></button>
-                <button class="workspace-btn" title="用户指令与 GitHub Issues" aria-label="用户指令与 GitHub Issues" @click="panel = 'instructions'">
+                <button class="workspace-btn" title="用户指令与 MCP" aria-label="用户指令与 MCP" @click="panel = 'instructions'">
                     <Icon name="sliders" /><span>指令</span></button>
                 <AppearanceSwitcher />
             </div></header>
@@ -162,7 +162,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             <WorkbenchNavigation v-bind="navProps" mobile v-on="navEvents" />
         </WorkbenchDialog>
         <WorkbenchDialog v-if="panel" :key="panel" :drawer="panel === 'workspace' || panel === 'model'"
-            :title="panel === 'instructions' ? '用户指令与 GitHub Issues' : panel === 'project' ? '新建或导入项目' : panel === 'conversation' ? '新建对话' : panel === 'workspace' ? '工作副本' : '模型与用量'" @close="panel = ''">
+            :title="panel === 'instructions' ? '用户指令与 MCP' : panel === 'project' ? '新建或导入项目' : panel === 'conversation' ? '新建对话' : panel === 'workspace' ? '工作副本' : '模型与用量'" @close="panel = ''">
             <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
             <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"
                 @submit="(name, path) => finishForm(createProject(name, path))" />

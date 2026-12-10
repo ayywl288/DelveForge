@@ -15,6 +15,8 @@ import org.springframework.context.annotation.Primary;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -34,9 +36,9 @@ public class BrowserIntegrationFixture {
 
     @Bean
     @Primary
-    GithubIssuesClient fixtureGithub(@Value("${fixture.port}") int port, ObjectMapper json) {
-        return new GithubIssuesClient(URI.create("http://127.0.0.1:" + port + "/fixture/mcp"),
-                true, () -> "synthetic-browser-fixture", json);
+    McpClientManager fixtureGithub(@Value("${fixture.port}") int port, Path root, ObjectMapper json) {
+        return new McpClientManager(root, true, URI.create("http://127.0.0.1:" + port + "/fixture/mcp"),
+                ignored -> "synthetic-browser-fixture", json, Duration.ofSeconds(15));
     }
 
     @Bean

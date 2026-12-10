@@ -122,7 +122,7 @@ final class ProjectRuntime {
             }
             var start = new ProcessBuilder(command).redirectErrorStream(true);
             start.environment().remove("DEEPSEEK_API_KEY");
-            GithubIssuesClient.removeTokenFrom(start.environment());
+            McpConfiguration.removeCredentialsFrom(start.environment());
             child = start.redirectOutput(control.resolve("provision.log").toFile()).start();
             if (!child.waitFor(180, TimeUnit.SECONDS) || child.exitValue() != 0) {
                 throw new IllegalStateException("项目环境未就绪，请检查本机 Docker 和该项目的环境登记");

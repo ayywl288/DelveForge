@@ -105,6 +105,10 @@ public interface Workbench {
 
     List<RunCapabilities.Skill> skillCatalog(String conversation);
 
+    default RunCapabilities.SkillCatalog skillStatus(String conversation) {
+        return new RunCapabilities.SkillCatalog(skillCatalog(conversation), List.of());
+    }
+
     default String start(String conversation, int allowance) {
         return start(conversation, allowance, null);
     }

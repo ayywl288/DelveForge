@@ -5,7 +5,10 @@ import com.ayywl.delveforge.application.agent.AgentTokenCounter;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Selection;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.SkillCatalog;
 import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchChanges.Part;
@@ -379,12 +382,19 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public List<RunCapabilities.Skill> skillCatalog(String conversation) {
+        return skillStatus(conversation).skills();
+    }
+
+    @Override
+    public SkillCatalog skillStatus(String conversation) {
         String project = projectOf(conversation);
         String run = activeRun(conversation);
         if (run != null) {
-            return capabilities(run).catalog();
+            RunCapabilities frozen = capabilities(run);
+            return new SkillCatalog(frozen.catalog(), frozen.diagnostics().stream()
+                    .filter(diagnostic -> !diagnostic.id().startsWith("mcp:")).toList());
         }
-        return skills == null ? List.of() : skills.catalog(project, workcopy(project));
+        return skills == null ? new SkillCatalog(List.of(), List.of()) : skills.inspectCatalog(project, workcopy(project));
     }
 
     private record PreparedRun(String project, WorkbenchModels.Frozen model, RunCapabilities capabilities) {}
@@ -395,18 +405,44 @@ public final class SqliteWorkbench implements Workbench {
             return new PreparedRun(project, runModel(run), capabilities(run));
         }
         var model = currentModel(conversation);
-        if (skills == null) {
-            return new PreparedRun(project, model, RunCapabilities.LEGACY);
-        }
         String directory = workcopy(project);
-        var caps = new RunCapabilities(skills.instructions(project, directory), skills.catalog(project, directory),
-                remote.discover());
+        SkillCatalog catalog = skills == null ? new SkillCatalog(List.of(), List.of())
+                : skills.inspectCatalog(project, directory);
+        RemoteTools.Discovery discovery = remote.snapshot();
+        if (model != null && !discovery.tools().isEmpty()) {
+            AgentTokenCounter counter = models.bind(model).counter();
+            long allowance = Math.min(12_000, model.budget().usableInputTokens() / 6);
+            discovery = boundRemoteSchemas(discovery, counter, allowance);
+        }
+        var caps = RunCapabilities.freeze(skills == null ? "" : skills.instructions(project, directory),
+                catalog, discovery);
+        if (catalog.skills().isEmpty()) {
+            return new PreparedRun(project, model, caps);
+        }
         AgentTokenCounter counter = models.bind(model).counter();
         long catalogLimit = Math.min(model.budget().usableInputTokens() / 50, 4000);
         if (RunCapabilities.materialTokens(counter, caps.catalogText()) > catalogLimit) {
             throw new WorkbenchRejection(Kind.INVALID, "启用的 Skills 目录超过 " + catalogLimit + " tokens，请减少启用项");
         }
         return new PreparedRun(project, model, caps);
+    }
+
+    private static RemoteTools.Discovery boundRemoteSchemas(RemoteTools.Discovery discovery,
+            AgentTokenCounter counter, long allowance) {
+        var definitions = new ArrayList<RemoteTool>();
+        var diagnostics = new ArrayList<>(discovery.diagnostics());
+        long baseline = counter.countPromptTokens(List.of(), List.of());
+        for (RemoteTool tool : discovery.tools()) {
+            long cost = Math.max(0, counter.countPromptTokens(List.of(), List.of(tool.definition())) - baseline);
+            if (cost <= allowance) {
+                definitions.add(tool);
+                allowance -= cost;
+            } else if (diagnostics.size() < 24) {
+                diagnostics.add(new Diagnostic("mcp:" + tool.server() + "/" + tool.name(),
+                        "工具定义超过当前模型的 MCP 容量"));
+            }
+        }
+        return new RemoteTools.Discovery(definitions, diagnostics);
     }
 
     private WorkbenchModels.Frozen currentModel(String conversation) {
@@ -461,6 +497,11 @@ public final class SqliteWorkbench implements Workbench {
         }
         if (skills == null) {
             throw new WorkbenchRejection(Kind.INVALID, "当前任务没有启用 Skills");
+        }
+        for (var diagnostic : prepared.capabilities().diagnostics()) {
+            if (ids.contains(diagnostic.id())) {
+                throw new WorkbenchRejection(Kind.INVALID, diagnostic.detail());
+            }
         }
         return skills.select(prepared.project(), workcopy(prepared.project()), ids, prepared.capabilities().catalog(),
                 models.bind(prepared.model()).counter(), prepared.model().budget().usableInputTokens());

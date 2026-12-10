@@ -1,9 +1,10 @@
 package com.ayywl.delveforge.workbench;
 
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Skill;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.SkillCatalog;
 import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
-import com.ayywl.delveforge.infrastructure.workbench.GithubIssuesClient;
+import com.ayywl.delveforge.infrastructure.workbench.McpClientManager;
 import com.ayywl.delveforge.infrastructure.workbench.WorkbenchSkills;
 
 import org.springframework.http.ResponseEntity;
@@ -25,17 +26,22 @@ public final class CapabilityController {
 
     private final Workbench store;
     private final WorkbenchSkills skills;
-    private final GithubIssuesClient github;
+    private final McpClientManager mcp;
 
-    public CapabilityController(Workbench store, WorkbenchSkills skills, GithubIssuesClient github) {
+    public CapabilityController(Workbench store, WorkbenchSkills skills, McpClientManager mcp) {
         this.store = store;
         this.skills = skills;
-        this.github = github;
+        this.mcp = mcp;
     }
 
     @GetMapping("/conversations/{id}/skills")
     public List<Skill> catalog(@PathVariable String id) {
         return store.skillCatalog(id);
+    }
+
+    @GetMapping("/conversations/{id}/skills/status")
+    public SkillCatalog skillStatus(@PathVariable String id) {
+        return store.skillStatus(id);
     }
 
     @GetMapping("/instructions")
@@ -49,8 +55,13 @@ public final class CapabilityController {
     }
 
     @GetMapping("/github-issues")
-    public GithubIssuesClient.Status githubIssues() {
-        return github.status();
+    public McpClientManager.GithubStatus githubIssues() {
+        return mcp.githubStatus();
+    }
+
+    @GetMapping("/mcp")
+    public McpClientManager.Status mcp() {
+        return mcp.status();
     }
 
     @ExceptionHandler(WorkbenchRejection.class)

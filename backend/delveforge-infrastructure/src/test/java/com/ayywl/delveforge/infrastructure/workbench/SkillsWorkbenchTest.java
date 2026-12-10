@@ -84,6 +84,23 @@ class SkillsWorkbenchTest {
     }
 
     @Test
+    void brokenSkillKeepsHealthyCatalogAndUnrelatedSubmissionAvailable() throws IOException {
+        skill(false, "healthy", "healthy instructions");
+        Path broken = skill(true, "broken", "invalid instructions");
+        String brokenId = "project:" + project + ":broken";
+        Files.writeString(broken, "---\nname: broken\ndescription: [\n---\n");
+
+        assertEquals(List.of("healthy"), store.skillCatalog(chat).stream().map(RunCapabilities.Skill::name).toList());
+        var accepted = store.receive(chat, "clean", "Unrelated task", 8, null, List.of("user:healthy"));
+        assertTrue(accepted.newlyStarted());
+        assertThrows(WorkbenchRejection.class,
+                () -> store.receive(chat, "blocked", "Use my broken skill", 8, null, List.of(brokenId)));
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM input", Integer.class));
+        assertEquals(accepted.runId(),
+                store.receive(chat, "clean", "Unrelated task", 8, null, List.of("user:healthy")).runId());
+    }
+
+    @Test
     void credentialRotationDuringDiscoveryRepreparesBeforeAcceptingInput() throws Exception {
         var fixtureChoice = new WorkbenchModels.Choice("deepseek", "deepseek-flash", "high");
         var environment = Map.of("DEEPSEEK_API_KEY", "synthetic-before",
@@ -91,10 +108,10 @@ class SkillsWorkbenchTest {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var remote = mock(RemoteTools.class);
-        when(remote.discover()).thenAnswer(ignored -> {
+        when(remote.snapshot()).thenAnswer(ignored -> {
             entered.countDown();
             assertTrue(release.await(5, TimeUnit.SECONDS));
-            return List.of();
+            return new RemoteTools.Discovery(List.of(), List.of());
         });
         try (var persisted = new SpringWorkbenchModels(source, json, root, fixtureChoice, budget,
                 Duration.ofSeconds(1), 100000, 100000, environment::get);
@@ -109,7 +126,7 @@ class SkillsWorkbenchTest {
                 release.countDown();
             }
             var ack = sending.get(5, TimeUnit.SECONDS);
-            verify(remote, times(2)).discover();
+            verify(remote, times(2)).snapshot();
             var rotated = persisted.freeze(fixtureChoice);
             assertNotEquals(previous.credentialRef(), rotated.credentialRef());
             assertEquals(rotated, store.runModel(ack.runId()));
@@ -383,7 +400,7 @@ class SkillsWorkbenchTest {
     void restartClosesAdmittedRemoteCallWithUnknownOutcomeWithoutDispatchOrDocker() throws Exception {
         var spec = new RunCapabilities.RemoteTool("fixture", "read", new AgentProtocol.ToolSpec("mcp_fixture_read", "read", "{}"));
         var firstHost = mock(RemoteTools.class);
-        when(firstHost.discover()).thenReturn(List.of(spec));
+        when(firstHost.snapshot()).thenReturn(new RemoteTools.Discovery(List.of(spec), List.of()));
         store = open(firstHost);
         String run = store.receive(chat, "q", "read", 8).runId();
         store.next(run);
@@ -416,7 +433,7 @@ class SkillsWorkbenchTest {
     void stopInterruptsAdmittedHostRequestAndRetainsFailureReceipt() throws Exception {
         var spec = new RunCapabilities.RemoteTool("fixture", "read", new AgentProtocol.ToolSpec("mcp_fixture_read", "read", "{}"));
         var remote = mock(RemoteTools.class);
-        when(remote.discover()).thenReturn(List.of(spec));
+        when(remote.snapshot()).thenReturn(new RemoteTools.Discovery(List.of(spec), List.of()));
         when(remote.valid(eq(spec), any())).thenReturn(true);
         var entered = new CountDownLatch(1);
         var interrupted = new CountDownLatch(1);

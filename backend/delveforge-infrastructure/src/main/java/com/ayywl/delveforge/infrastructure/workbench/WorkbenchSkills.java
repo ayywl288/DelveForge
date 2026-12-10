@@ -2,8 +2,10 @@ package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.agent.AgentTokenCounter;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Selection;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Skill;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.SkillCatalog;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import org.yaml.snakeyaml.LoaderOptions;
@@ -29,6 +31,7 @@ public final class WorkbenchSkills {
     private static final int INSTRUCTION_BYTES = 32 * 1024;
     private static final int METADATA_BYTES = 16 * 1024;
     private static final int DIRECTORY_ENTRIES = 256;
+    private static final int DIAGNOSTICS_LIMIT = 12;
     private static final Pattern NAME = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
     private static final Pattern HEADER = Pattern.compile("\\A---\\r?\\n(.*?)\\r?\\n---(?:\\r?\\n|\\z)", Pattern.DOTALL);
     static final String USER_MOUNT = "/opt/delveforge/user-skills";
@@ -129,67 +132,91 @@ public final class WorkbenchSkills {
     }
 
     public List<Skill> catalog(String project, String registered) {
-        var catalog = new TreeMap<String, Skill>();
-        long started = System.nanoTime();
-        discover(user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, started);
-        discover(project(project, registered).resolve(".agents/skills"), "project", "project:" + project + ":",
-                "/projects/" + project + "/.agents/skills", catalog, started);
-        return List.copyOf(catalog.values());
+        return inspectCatalog(project, registered).skills();
     }
 
-    private void discover(Path base, String scope, String prefix, String mount, Map<String, Skill> catalog, long started) {
+    public SkillCatalog inspectCatalog(String project, String registered) {
+        var catalog = new TreeMap<String, Skill>();
+        var diagnostics = new ArrayList<Diagnostic>();
+        long started = System.nanoTime();
+        discover(user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, diagnostics, started);
+        discover(project(project, registered).resolve(".agents/skills"), "project", "project:" + project + ":",
+                "/projects/" + project + "/.agents/skills", catalog, diagnostics, started);
+        return new SkillCatalog(List.copyOf(catalog.values()), diagnostics);
+    }
+
+    private void discover(Path base, String scope, String prefix, String mount, Map<String, Skill> catalog,
+            List<Diagnostic> diagnostics, long started) {
+        List<String> names = new ArrayList<>();
         try {
-            List<String> names = new ArrayList<>();
+            files.names(base, name -> {
+                checkDiscovery(scope, names.size() + 1, started);
+                names.add(name);
+            });
+        } catch (NoSuchFileException optional) {
+            return;
+        } catch (IOException failure) {
+            diagnose(diagnostics, prefix + "skills", "无法安全读取目录，请检查路径、链接和权限");
+            return;
+        }
+        for (String name : names) {
+            checkDiscovery(scope, names.size(), started);
+            Path path = base.resolve(name);
+            String safeName = name.substring(0, Math.min(64, name.length())).replaceAll("[^\\p{L}\\p{N}._-]", "?");
+            String id = prefix + safeName;
+            String label = scope + "/" + safeName + "/SKILL.md";
             try {
-                files.names(base, name -> {
-                    checkDiscovery(scope, names.size() + 1, started);
-                    names.add(name);
-                });
-            } catch (NoSuchFileException optional) {
-                return;
-            }
-            for (String name : names) {
-                checkDiscovery(scope, names.size(), started);
-                Path path = base.resolve(name);
                 if (!files.directory(path)) {
                     continue;
                 }
-                String label = scope + "/" + name + "/SKILL.md";
-                byte[] bytes;
-                try {
-                    bytes = files.read(path.resolve("SKILL.md"), METADATA_BYTES);
-                } catch (NoSuchFileException absent) {
-                    continue;
-                }
-                // 只解码 frontmatter，正文的 UTF-8 字符可能恰好跨过发现窗口。
-                String prefixBytes = new String(bytes, StandardCharsets.ISO_8859_1);
-                boolean bom = bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb && bytes[2] == (byte) 0xbf;
-                var header = HEADER.matcher(prefixBytes).region(bom ? 3 : 0, prefixBytes.length());
-                if (!header.find() || header.end() > METADATA_BYTES) {
-                    throw invalid(label + " 缺少有界的 YAML frontmatter（上限 16 KiB）");
-                }
-                var options = new LoaderOptions();
-                options.setAllowDuplicateKeys(false);
-                options.setMaxAliasesForCollections(0);
-                options.setNestingDepthLimit(8);
-                options.setCodePointLimit(METADATA_BYTES);
-                String yaml = utf8(header.group(1).getBytes(StandardCharsets.ISO_8859_1), label);
-                Object metadata;
-                try {
-                    metadata = new Yaml(new SafeConstructor(options)).load(yaml);
-                } catch (RuntimeException malformed) {
-                    throw invalid(label + " 的 YAML 元数据无效");
-                }
-                if (!(metadata instanceof Map<?, ?> fields) || name.length() > 64 || !NAME.matcher(name).matches()
-                        || !name.equals(fields.get("name")) || !(fields.get("description") instanceof String description)
-                        || description.isBlank() || description.codePointCount(0, description.length()) > 1024) {
-                    throw invalid(label + " 的 name 必须匹配目录，description 必须为 1 到 1024 个字符");
-                }
+                byte[] bytes = files.read(path.resolve("SKILL.md"), METADATA_BYTES);
+                String description = description(name, bytes, label);
                 catalog.put(name, new Skill(prefix + name, name, scope, description, mount + "/" + name + "/SKILL.md"));
+            } catch (NoSuchFileException optional) {
+                // 没有 SKILL.md 的目录不属于目录项。
+            } catch (IOException failure) {
+                diagnose(diagnostics, id, "无法安全读取 " + label + "，请检查文件、链接和权限");
+            } catch (WorkbenchRejection malformed) {
+                diagnose(diagnostics, id, malformed.getMessage());
             }
-        } catch (IOException failure) {
-            throw invalid(scope + " Skills 目录无法安全读取，请检查路径、链接和权限");
         }
+    }
+
+    private static void diagnose(List<Diagnostic> diagnostics, String id, String detail) {
+        if (diagnostics.size() < DIAGNOSTICS_LIMIT) {
+            diagnostics.add(new Diagnostic(id, detail));
+        } else if (diagnostics.size() == DIAGNOSTICS_LIMIT) {
+            diagnostics.add(new Diagnostic("skills", "另有不可用的 Skill，请检查两处 Skills 目录"));
+        }
+    }
+
+    private static String description(String name, byte[] bytes, String label) {
+        // 只解码 frontmatter，正文的 UTF-8 字符可能恰好跨过发现窗口。
+        String prefixBytes = new String(bytes, 0, Math.min(bytes.length, METADATA_BYTES), StandardCharsets.ISO_8859_1);
+        boolean bom = bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb
+                && bytes[2] == (byte) 0xbf;
+        var header = HEADER.matcher(prefixBytes).region(bom ? 3 : 0, prefixBytes.length());
+        if (!header.find()) {
+            throw invalid(label + " 缺少有界的 YAML frontmatter（上限 16 KiB）");
+        }
+        var options = new LoaderOptions();
+        options.setAllowDuplicateKeys(false);
+        options.setMaxAliasesForCollections(0);
+        options.setNestingDepthLimit(8);
+        options.setCodePointLimit(METADATA_BYTES);
+        String yaml = utf8(header.group(1).getBytes(StandardCharsets.ISO_8859_1), label);
+        Object metadata;
+        try {
+            metadata = new Yaml(new SafeConstructor(options)).load(yaml);
+        } catch (RuntimeException malformed) {
+            throw invalid(label + " 的 YAML 元数据无效");
+        }
+        if (!(metadata instanceof Map<?, ?> fields) || name.length() > 64 || !NAME.matcher(name).matches()
+                || !name.equals(fields.get("name")) || !(fields.get("description") instanceof String description)
+                || description.isBlank() || description.codePointCount(0, description.length()) > 1024) {
+            throw invalid(label + " 的 name 必须匹配目录，description 必须为 1 到 1024 个字符");
+        }
+        return description;
     }
 
     private static void checkDiscovery(String scope, int count, long started) {
@@ -222,7 +249,8 @@ public final class WorkbenchSkills {
             Path base = skill.scope().equals("user") ? user().resolve("skills")
                     : project(project, registered).resolve(".agents/skills");
             Path file = base.resolve(skill.name()).resolve("SKILL.md");
-            byte[] bytes = read(file, byReference ? 0 : bytesLeft, false, id);
+            byte[] bytes = read(file, byReference ? METADATA_BYTES : Math.max(bytesLeft, METADATA_BYTES), false, id);
+            description(skill.name(), bytes, id);
             if (!byReference && bytes.length <= bytesLeft) {
                 bytesLeft -= bytes.length;
                 bodies.append("\n[").append(id).append(" ").append(skill.path()).append("]\n").append(utf8(bytes, id));

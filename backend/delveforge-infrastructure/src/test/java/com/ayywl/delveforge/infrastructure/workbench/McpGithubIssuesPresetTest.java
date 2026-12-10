@@ -26,7 +26,8 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-class GithubIssuesClientTest {
+class McpGithubIssuesPresetTest {
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path root;
     final ObjectMapper json = new ObjectMapper();
     final String token = "synthetic-transport-only-fixture";
     final List<String> methods = new CopyOnWriteArrayList<>();
@@ -37,7 +38,7 @@ class GithubIssuesClientTest {
     final CountDownLatch unanswered = new CountDownLatch(1);
     final ExecutorService httpWorkers = Executors.newVirtualThreadPerTaskExecutor();
     HttpServer server;
-    GithubIssuesClient client;
+    McpClientManager client;
     URI endpoint;
     volatile String mode = "ok";
 
@@ -51,7 +52,11 @@ class GithubIssuesClientTest {
         server.setExecutor(httpWorkers);
         server.start();
         endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/test/issues");
-        client = new GithubIssuesClient(endpoint, true, () -> token, json);
+        client = client(Duration.ofSeconds(15));
+    }
+
+    private McpClientManager client(Duration timeout) {
+        return new McpClientManager(root, true, endpoint, ignored -> token, json, timeout);
     }
 
     @AfterEach
@@ -150,7 +155,7 @@ class GithubIssuesClientTest {
         assertEquals("mcp_github_issues_issue_read", tool.definition().name());
         assertEquals(List.of("get", "get_comments"), json.convertValue(
                 json.readTree(tool.definition().schema()).at("/properties/method/enum"), List.class));
-        assertTrue(client.status().ready());
+        assertTrue(client.githubStatus().ready());
         var args = json.readTree("{\"method\":\"get_comments\",\"owner\":\"sample\",\"repo\":\"test\",\"issue_number\":42,\"perPage\":10}");
         assertTrue(client.valid(tool, args));
         assertEquals("issue [已隐藏]", client.execute(tool, args).get("text"));
@@ -164,15 +169,16 @@ class GithubIssuesClientTest {
         assertTrue(authHeaders.stream().allMatch(("Bearer " + token)::equals));
         assertTrue(bodies.stream().noneMatch(body -> body.contains(token)));
         assertFalse(json.writeValueAsString(allowed).contains(token));
-        assertFalse(json.writeValueAsString(client.status()).contains(token));
+        assertFalse(json.writeValueAsString(client.githubStatus()).contains(token));
     }
 
     @Test
     void childEnvironmentsDropAllTokenSpellings() {
         var environment = new HashMap<>(Map.of("DELVEFORGE_GITHUB_MCP_TOKEN", "synthetic-1",
                 "DelveForge_GitHub_MCP_Token", "synthetic-2", "delveforge_github_mcp_token", "synthetic-3",
+                "DelveForge_Mcp_Context7_Key", "synthetic-4", "DELVEFORGE_MCP_GITHUB_WRITE_TOKEN", "synthetic-5",
                 "Path", "keep"));
-        GithubIssuesClient.removeTokenFrom(environment);
+        McpConfiguration.removeCredentialsFrom(environment);
         assertEquals(Map.of("Path", "keep"), environment);
     }
 
@@ -192,12 +198,12 @@ class GithubIssuesClientTest {
     @Test
     void unansweredCallTimesOutAndNextExplicitOperationGetsFreshSessionWithoutReplay() throws Exception {
         client.close();
-        client = new GithubIssuesClient(endpoint, true, () -> token, json, Duration.ofSeconds(1));
+        client = client(Duration.ofSeconds(1));
         var tool = client.discover().getFirst();
         var args = json.readTree("{\"method\":\"get\",\"owner\":\"o\",\"repo\":\"r\",\"issue_number\":1}");
         mode = "acceptedWithoutResult";
         assertThrows(WorkbenchRejection.class, () -> client.execute(tool, args));
-        assertFalse(client.status().ready());
+        assertFalse(client.githubStatus().ready());
         assertEquals(1, methods.stream().filter("tools/call"::equals).count());
         mode = "ok";
         assertEquals("issue [已隐藏]", client.execute(tool, args).get("text"));

@@ -10,10 +10,10 @@ import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.infrastructure.agent.AgentInstanceLock;
 import com.ayywl.delveforge.infrastructure.workbench.DockerDevelopmentEnvironment;
 import com.ayywl.delveforge.infrastructure.workbench.DockerProjectTools;
-import com.ayywl.delveforge.infrastructure.workbench.GithubIssuesClient;
-import com.ayywl.delveforge.infrastructure.workbench.WorkbenchSkills;
+import com.ayywl.delveforge.infrastructure.workbench.McpClientManager;
 import com.ayywl.delveforge.infrastructure.workbench.ProjectWorkcopies;
 import com.ayywl.delveforge.infrastructure.workbench.SqliteWorkbench;
+import com.ayywl.delveforge.infrastructure.workbench.WorkbenchSkills;
 import com.ayywl.delveforge.infrastructure.workbench.model.SpringWorkbenchModels;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -86,20 +86,18 @@ public class WorkbenchConfiguration {
     }
 
     @Bean
-    GithubIssuesClient githubIssues(ObjectMapper json,
+    McpClientManager mcp(Path root, ObjectMapper json,
             @Value("${delveforge.workbench.github-issues.enabled:false}") boolean enabled) {
-        if (enabled) {
-            // SDK 协议日志可含远端错误和请求数据，适配器仅向工作台返回去敏诊断。
-            LoggingSystem.get(getClass().getClassLoader()).setLogLevel("io.modelcontextprotocol", LogLevel.OFF);
-        }
-        return new GithubIssuesClient(enabled, () -> System.getenv(GithubIssuesClient.TOKEN_VARIABLE), json);
+        // SDK 协议日志可含远端错误和请求数据，适配器仅向工作台返回去敏诊断。
+        LoggingSystem.get(getClass().getClassLoader()).setLogLevel("io.modelcontextprotocol", LogLevel.OFF);
+        return new McpClientManager(root, enabled, json);
     }
 
     @Bean
     SqliteWorkbench workbench(DataSource database, ObjectMapper json, WorkbenchModels models,
-            WorkbenchSkills skills, GithubIssuesClient github, WorkbenchChanges changes,
+            WorkbenchSkills skills, McpClientManager mcp, WorkbenchChanges changes,
             @Value("${delveforge.workbench.max-concurrent-runs:2}") int capacity) {
-        return new SqliteWorkbench(database, json, capacity, models, skills, github, changes);
+        return new SqliteWorkbench(database, json, capacity, models, skills, mcp, changes);
     }
 
     @Bean
@@ -156,10 +154,10 @@ public class WorkbenchConfiguration {
 
     @Bean
     ConversationAgent conversationAgent(Workbench store, ProjectFiles files, DockerDevelopmentEnvironment environment,
-            WorkbenchModels models, ObjectMapper json, GithubIssuesClient github,
+            WorkbenchModels models, ObjectMapper json, McpClientManager mcp,
             @Value("${delveforge.workbench.requests-per-run:${delveforge.workbench.requests-per-continuation:96}}")
             int allowance) {
-        return new ConversationAgent(store, files, environment, models, json, allowance, github);
+        return new ConversationAgent(store, files, environment, models, json, allowance, mcp);
     }
 
     @Bean
