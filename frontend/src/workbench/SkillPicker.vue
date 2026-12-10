@@ -6,11 +6,18 @@ import { request, type CatalogSkill } from './api'
 const props = defineProps<{ conversation: string }>()
 const selected = defineModel<string[]>({ required: true })
 const catalog = ref<CatalogSkill[]>([]), busy = ref(false), error = ref('')
+const diagnostics = ref<{ id: string; detail: string }[]>([])
 async function open(event: Event) {
     if (!(event.currentTarget as HTMLDetailsElement).open) return
     busy.value = true
     error.value = ''
-    try { catalog.value = await request<CatalogSkill[]>('/conversations/' + encodeURIComponent(props.conversation) + '/skills') }
+    try {
+        const status = await request<{ skills: CatalogSkill[]; diagnostics: { id: string; detail: string }[] }>(
+            '/conversations/' + encodeURIComponent(props.conversation) + '/skills/status',
+        )
+        catalog.value = status.skills
+        diagnostics.value = status.diagnostics
+    }
     catch (failure) { error.value = failure instanceof Error ? failure.message : '无法加载 Skills' }
     finally { busy.value = false }
 }
@@ -25,6 +32,7 @@ function toggle(id: string) {
             <p v-if="busy" role="status">正在读取 Skills…</p>
             <p v-else-if="error" role="alert">{{ error }}</p>
             <p v-else-if="!catalog.length">此项目没有可用的 Skills。</p>
+            <small v-for="item in diagnostics" :key="item.id">{{ item.id }} · {{ item.detail }}</small>
             <label v-for="item in catalog" :key="item.id" :title="item.path">
                 <input type="checkbox" :checked="selected.includes(item.id)" @change="toggle(item.id)">
                 <span>{{ item.name }} · {{ item.scope === 'project' ? '项目' : '用户' }}<small>{{ item.description }}</small></span>

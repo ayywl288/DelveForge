@@ -22,7 +22,7 @@ Windows 在本机使用当前登录用户的 DPAPI。其他系统保存密钥前
 
 ## GitHub Issues 连接
 
-启用时，在宿主为工作台进程提供单独的环境变量 `DELVEFORGE_GITHUB_MCP_TOKEN`，并设置 Spring 启动参数 `--delveforge.workbench.github-issues.enabled=true`。令牌应只授予需要的仓库和 Issues 读取权限，公共仓库工作流可选 Public repositories。可在「指令」中查看连接状态。连接默认关闭。已启用的连接在新任务准备时发现工具，随后可按仓库和编号读取 Issue 或分页读取评论。断线后可从历史查看已保存的回执和输出。[能力预算和恢复语义](decisions/0037-skills-and-host-tools.md)
+在工作台数据目录配置 MCP 服务后，从「用户指令与 MCP」查看连接和发现状态。GitHub Issues 预设默认关闭，启用后可读取 Issue 或分页读取评论。也可添加 Context7 等兼容服务器。已保存的回执和输出通过原对话历史查询。[配置与用法](WORKBENCH_MCP.md) · [能力预算和恢复语义](decisions/0037-skills-and-host-tools.md)
 
 ## 外观
 

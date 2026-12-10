@@ -104,7 +104,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
                 throw new IOException("目录已移动");
             }
             var explorer = new ProcessBuilder("explorer.exe", directory.toString());
-            GithubIssuesClient.removeTokenFrom(explorer.environment());
+            McpConfiguration.removeCredentialsFrom(explorer.environment());
             explorer.start();
         } catch (IOException | IllegalArgumentException e) {
             throw new WorkbenchRejection(WorkbenchRejection.Kind.MISSING, "无法打开指定项目工作副本");
@@ -289,7 +289,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
                                 cwd.toString()));
         command.addAll(List.of(args));
         var builder = new ProcessBuilder(command);
-        GithubIssuesClient.removeTokenFrom(builder.environment());
+        McpConfiguration.removeCredentialsFrom(builder.environment());
         // 防止继承调用者的 Git 工作树、索引、外部 helper 或配置覆盖。
         builder.environment()
                 .keySet()

@@ -105,6 +105,10 @@ public interface Workbench {
 
     List<RunCapabilities.Skill> skillCatalog(String conversation);
 
+    default RunCapabilities.SkillCatalog skillStatus(String conversation) {
+        return new RunCapabilities.SkillCatalog(skillCatalog(conversation), List.of());
+    }
+
     default String start(String conversation, int allowance) {
         return start(conversation, allowance, null);
     }
@@ -160,6 +164,22 @@ public interface Workbench {
 
     /** 在当前决定下只准入排在首位、归属宿主的调用。 */
     boolean admitHost(Call call);
+
+    Optional<ExternalAction.Approval> approval(Call call);
+
+    Optional<ExternalAction.Approval> pendingApproval(String conversation);
+
+    List<ExternalAction.Approval> unresolvedApprovals(String conversation);
+
+    /** 仅供本地用户确认原对话中已结束的未知操作，记录一次且不调度执行。 */
+    ExternalAction.Resolution resolveUnknownApproval(String conversation, String invocation,
+            ExternalAction.Outcome outcome);
+
+    boolean requestApproval(Call call, ExternalAction action);
+
+    ExternalAction.State decideApproval(String conversation, String invocation, boolean approve);
+
+    boolean admitApproved(Call call, ExternalAction checked);
 
     Optional<PreviewChange> previewChange(Call call);
 

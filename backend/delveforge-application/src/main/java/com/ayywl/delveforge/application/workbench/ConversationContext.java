@@ -125,7 +125,8 @@ public final class ConversationContext {
         不向外发布项目。模型选择行动，平台负责授权、预算与执行事实。
         """
                 .formatted(identity.adapter(), identity.endpoint(), identity.requestedModel(),
-                        identity.thinking(), run.projectId()) + capabilities.instructions() + capabilities.catalogText();
+                        identity.thinking(), run.projectId()) + capabilities.instructions() + capabilities.catalogText()
+                + capabilities.diagnosticText();
     }
 
     private Message system(Run run, String summary, long through, Originals originals, List<String> refs) {

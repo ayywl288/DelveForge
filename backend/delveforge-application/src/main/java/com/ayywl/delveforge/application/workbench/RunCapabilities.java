@@ -10,7 +10,7 @@ import java.util.TreeSet;
 
 /** 入队时冻结的宿主资料与有效工具。只持有容器路径和公开定义，凭据不属于快照。 */
 public record RunCapabilities(String instructions, List<Skill> catalog, List<RemoteTool> remoteTools,
-        List<ToolSpec> tools) {
+        List<ToolSpec> tools, List<Diagnostic> diagnostics) {
     public static final RunCapabilities LEGACY = new RunCapabilities("", List.of(), List.of());
 
     public record Skill(String id, String name, String scope, String description, String path) {
@@ -21,7 +21,29 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
 
     public record Selected(String id, String name, String scope) {}
 
-    public record RemoteTool(String server, String name, ToolSpec definition) {}
+    public record Diagnostic(String id, String detail) {}
+
+    public record SkillCatalog(List<Skill> skills, List<Diagnostic> diagnostics) {
+        public SkillCatalog {
+            skills = List.copyOf(skills);
+            diagnostics = List.copyOf(diagnostics);
+        }
+    }
+
+    public enum ExecutionPolicy {
+        ALLOW, REQUIRE_APPROVAL, DENY
+    }
+
+    public record RemoteTool(String server, String name, ToolSpec definition, String revision, ExecutionPolicy policy) {
+        public RemoteTool(String server, String name, ToolSpec definition) {
+            this(server, name, definition, null, ExecutionPolicy.ALLOW);
+        }
+
+        public RemoteTool {
+            // V11 的固定 GitHub 路由没有配置版本和策略字段。
+            policy = policy == null ? ExecutionPolicy.ALLOW : policy;
+        }
+    }
 
     public record Selection(List<Selected> selected, String material) {
         public static final Selection EMPTY = new Selection(List.of(), "");
@@ -31,10 +53,18 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
         catalog = List.copyOf(catalog);
         remoteTools = List.copyOf(remoteTools);
         tools = List.copyOf(tools);
+        diagnostics = diagnostics == null ? List.of() : List.copyOf(diagnostics);
     }
 
     public RunCapabilities(String instructions, List<Skill> catalog, List<RemoteTool> remoteTools) {
-        this(instructions, catalog, remoteTools, effectiveTools(remoteTools));
+        this(instructions, catalog, remoteTools, effectiveTools(remoteTools), List.of());
+    }
+
+    public static RunCapabilities freeze(String instructions, SkillCatalog skills, RemoteTools.Discovery remote) {
+        var diagnostics = new ArrayList<>(remote.diagnostics());
+        diagnostics.addAll(skills.diagnostics());
+        return new RunCapabilities(instructions, skills.skills(), remote.tools(), effectiveTools(remote.tools()),
+                diagnostics);
     }
 
     private static List<ToolSpec> effectiveTools(List<RemoteTool> remoteTools) {
@@ -51,6 +81,18 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
         for (Skill skill : catalog) {
             text.append(skill.id()).append(" | ").append(skill.description())
                     .append(" | ").append(skill.path()).append('\n');
+        }
+        return text.toString();
+    }
+
+    public String diagnosticText() {
+        if (diagnostics.isEmpty()) {
+            return "";
+        }
+        var text = new StringBuilder("\n能力不可用记录。若用户明确要求其中的能力，请如实说明受阻部分，"
+                + "不要自行替换能力或声称已完成。\n");
+        for (Diagnostic diagnostic : diagnostics) {
+            text.append(diagnostic.id()).append(" | ").append(diagnostic.detail()).append('\n');
         }
         return text.toString();
     }
