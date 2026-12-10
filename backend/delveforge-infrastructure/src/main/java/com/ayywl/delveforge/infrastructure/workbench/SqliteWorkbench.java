@@ -4,6 +4,8 @@ import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.agent.AgentTokenCounter;
 import com.ayywl.delveforge.application.workbench.ExternalAction;
 import com.ayywl.delveforge.application.workbench.ExternalAction.Approval;
+import com.ayywl.delveforge.application.workbench.ExternalAction.Outcome;
+import com.ayywl.delveforge.application.workbench.ExternalAction.Resolution;
 import com.ayywl.delveforge.application.workbench.ExternalAction.State;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
@@ -1010,7 +1012,7 @@ public final class SqliteWorkbench implements Workbench {
     @Override
     public Optional<Approval> approval(Call call) {
         return approvals("SELECT a.* FROM external_approval a WHERE a.invocation_id=? AND a.run_id=?",
-                call.id(), call.runId());
+                call.id(), call.runId()).stream().findFirst();
     }
 
     @Override
@@ -1019,15 +1021,61 @@ public final class SqliteWorkbench implements Workbench {
         return approvals("""
                 SELECT a.* FROM external_approval a JOIN run r ON r.id=a.run_id
                 WHERE r.conversation_id=? AND r.state='PAUSED' AND a.state='PENDING'
+                """, conversation).stream().findFirst();
+    }
+
+    @Override
+    public List<Approval> unresolvedApprovals(String conversation) {
+        projectOf(conversation);
+        return approvals("""
+                SELECT a.* FROM external_approval a JOIN run r ON r.id=a.run_id
+                WHERE r.conversation_id=? AND a.state='UNKNOWN'
+                AND NOT EXISTS (SELECT 1 FROM external_action_resolution x WHERE x.invocation_id=a.invocation_id)
+                ORDER BY a.requested_at DESC, a.invocation_id
                 """, conversation);
     }
 
-    private Optional<Approval> approvals(String sql, Object... parameters) {
+    @Override
+    public Resolution resolveUnknownApproval(String conversation, String invocation, Outcome outcome) {
+        if (outcome == null) {
+            throw new WorkbenchRejection(Kind.INVALID, "请选择已核实的远端操作结果");
+        }
+        return tx(() -> {
+            projectOf(conversation);
+            if (count("""
+                    SELECT count(*) FROM external_approval a JOIN run r ON r.id=a.run_id
+                    JOIN invocation i ON i.id=a.invocation_id AND i.run_id=r.id
+                    WHERE r.conversation_id=? AND a.invocation_id=? AND a.state='UNKNOWN'
+                    AND i.state='FINISHED' AND i.result IS NOT NULL
+                    """, conversation, invocation) != 1) {
+                throw new WorkbenchRejection(Kind.BUSY, "只有当前对话中结果未知且已结束的外部操作可记录核对结果");
+            }
+
+            List<Resolution> recorded = jdbc.query("""
+                    SELECT outcome,resolved_at FROM external_action_resolution WHERE invocation_id=?
+                    """, (rs, row) -> new Resolution(Outcome.valueOf(rs.getString("outcome")),
+                    rs.getString("resolved_at")), invocation);
+            if (!recorded.isEmpty()) {
+                Resolution existing = recorded.getFirst();
+                if (existing.outcome() != outcome) {
+                    throw new WorkbenchRejection(Kind.BUSY, "此操作已记录另一种核对结果");
+                }
+                return existing;
+            }
+
+            Resolution resolution = new Resolution(outcome, now());
+            jdbc.update("INSERT INTO external_action_resolution(invocation_id,outcome,resolved_at) VALUES(?,?,?)",
+                    invocation, resolution.outcome().name(), resolution.resolvedAt());
+            return resolution;
+        });
+    }
+
+    private List<Approval> approvals(String sql, Object... parameters) {
         return jdbc.query(sql, (rs, row) -> new Approval(rs.getString("invocation_id"), rs.getString("run_id"),
                 new ExternalAction(rs.getString("server"), rs.getString("remote_tool"),
                         rs.getString("connection_revision"), rs.getString("normalized_args"), rs.getString("target"),
                         read(rs.getString("review"), ExternalAction.Review.class)),
-                State.valueOf(rs.getString("state"))), parameters).stream().findFirst();
+                State.valueOf(rs.getString("state"))), parameters);
     }
 
     @Override
@@ -1097,8 +1145,9 @@ public final class SqliteWorkbench implements Workbench {
 
     private void checkUnknownAction(ExternalAction action) {
         if (count("""
-                SELECT count(*) FROM external_approval WHERE server=? AND remote_tool=? AND target=?
-                AND state IN ('EXECUTING','UNKNOWN')
+                SELECT count(*) FROM external_approval a WHERE a.server=? AND a.remote_tool=? AND a.target=?
+                AND a.state IN ('EXECUTING','UNKNOWN') AND (a.state='EXECUTING' OR NOT EXISTS (
+                    SELECT 1 FROM external_action_resolution x WHERE x.invocation_id=a.invocation_id))
                 """, action.server(), action.tool(), action.target()) != 0) {
             throw new WorkbenchRejection(Kind.BUSY, "同一目标已有在途或结果未知的外部操作，请通过只读工具核对远端状态");
         }

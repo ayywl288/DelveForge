@@ -25,8 +25,9 @@ import java.util.Map;
 @RequestMapping("/api/workbench")
 public final class CapabilityController {
     public record Instructions(String text) {}
-    public record PendingApproval(ExternalAction.Approval approval) {}
+    public record ExternalApprovals(ExternalAction.Approval approval, List<ExternalAction.Approval> unresolved) {}
     public record Decision(Boolean approve) {}
+    public record ResolutionRequest(ExternalAction.Outcome outcome) {}
 
     private final Workbench store;
     private final WorkbenchSkills skills;
@@ -71,8 +72,8 @@ public final class CapabilityController {
     }
 
     @GetMapping("/conversations/{id}/external-approval")
-    public PendingApproval pendingApproval(@PathVariable String id) {
-        return new PendingApproval(store.pendingApproval(id).orElse(null));
+    public ExternalApprovals externalApprovals(@PathVariable String id) {
+        return new ExternalApprovals(store.pendingApproval(id).orElse(null), store.unresolvedApprovals(id));
     }
 
     @PostMapping("/conversations/{id}/external-approval/{invocation}")
@@ -82,6 +83,12 @@ public final class CapabilityController {
             throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "请选择批准或拒绝");
         }
         return Map.of("state", agent.decideApproval(id, invocation, decision.approve()).name());
+    }
+
+    @PostMapping("/conversations/{id}/external-approval/{invocation}/resolution")
+    public ExternalAction.Resolution resolve(@PathVariable String id, @PathVariable String invocation,
+            @RequestBody ResolutionRequest request) {
+        return store.resolveUnknownApproval(id, invocation, request.outcome());
     }
 
     @ExceptionHandler(WorkbenchRejection.class)

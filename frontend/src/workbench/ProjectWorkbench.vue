@@ -143,8 +143,9 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         <div v-if="starting" class="greeting"><span class="welcome-mark"><BrandSymbol /></span>
                             <h2>想在这个项目里做什么？</h2></div>
                         <button v-if="!following && !starting" class="jump" @click="latest"><Icon name="down" />回到最新</button>
-                        <ExternalApproval v-if="run?.state === 'PAUSED'" :key="conversationId + ':' + run.id + ':' + run.detail"
-                            :conversation="conversationId" :run="run.id" @waiting="approvalPending = $event" />
+                        <ExternalApproval v-if="conversationId" :key="`${conversationId}:${run?.id}:${run?.state}:${run?.detail}`"
+                            :conversation="conversationId" :run="run?.state === 'PAUSED' ? run.id : undefined"
+                            @waiting="approvalPending = $event" />
                         <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" v-model:selected="selectedSkillIds"
                             :deliveries="deliveries" :retrying="retrying" :conversation="conversationId" @retry="retry" :run="run" :active="active"
                             :pending="pending" :loading="loading" :exhausted="exhausted" :min-limit="minLimit" :valid-limit="validLimit"

@@ -13,6 +13,13 @@ public record ExternalAction(String server, String tool, String revision, String
 
     public record Approval(String callId, String runId, ExternalAction action, State state) {}
 
+    /** 用户独立核对远端后记录的事实，原审批和回执仍保留 UNKNOWN。 */
+    public record Resolution(Outcome outcome, String resolvedAt) {}
+
+    public enum Outcome {
+        EXECUTED, NOT_EXECUTED
+    }
+
     public enum State {
         PENDING, APPROVED, REJECTED, STALE, EXECUTING, SUCCEEDED, UNKNOWN
     }

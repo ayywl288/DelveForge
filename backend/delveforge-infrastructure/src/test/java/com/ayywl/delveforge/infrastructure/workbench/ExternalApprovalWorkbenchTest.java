@@ -18,6 +18,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteDataSource;
 
@@ -38,6 +39,7 @@ import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -59,6 +61,7 @@ class ExternalApprovalWorkbenchTest {
     private HttpServer server;
     private ExecutorService workers;
     private McpClientManager mcp;
+    private SQLiteDataSource database;
     private SqliteWorkbench store;
     private ConversationAgent agent;
     private String project;
@@ -73,6 +76,7 @@ class ExternalApprovalWorkbenchTest {
     private volatile boolean unconfirmedWriteReply;
     private volatile boolean merged;
     private volatile JsonNode dispatched;
+    private volatile CountDownLatch writeGate = new CountDownLatch(0);
 
     @BeforeEach
     void setup() throws IOException {
@@ -88,7 +92,7 @@ class ExternalApprovalWorkbenchTest {
         var config = new SQLiteConfig();
         config.setBusyTimeout(5000);
         config.setTransactionMode(SQLiteConfig.TransactionMode.IMMEDIATE);
-        var database = new SQLiteDataSource(config);
+        database = new SQLiteDataSource(config);
         database.setUrl("jdbc:sqlite:" + root.resolve("control.db"));
         // 从上一版实际迁移，再以上一版已配置的项目开始任务。
         Flyway.configure().dataSource(database).locations("classpath:db/workbench").target("12").load().migrate();
@@ -248,7 +252,7 @@ class ExternalApprovalWorkbenchTest {
     }
 
     @Test
-    void lostWriteResponseIsRecordedAndASecondOperationOnSameTargetIsBlocked() throws Exception {
+    void lostWriteStaysLockedUntilUserRecordsExecutedAndKeepsOriginalReceipt() throws Exception {
         String run = submit();
         Workbench.Call call = awaiting(run);
         loseWriteReply = true;
@@ -256,14 +260,41 @@ class ExternalApprovalWorkbenchTest {
         finished(run);
         assertEquals(ExternalAction.State.UNKNOWN, state(call));
         assertTrue(merged);
+        var restored = new SqliteWorkbench(database, json);
+        assertEquals(List.of(store.approval(call).orElseThrow()), restored.unresolvedApprovals(chat));
+        String other = store.conversation(project, "another conversation");
+        assertTrue(restored.unresolvedApprovals(other).isEmpty());
+        assertThrows(WorkbenchRejection.class,
+                () -> restored.resolveUnknownApproval(other, call.id(), ExternalAction.Outcome.EXECUTED));
+        assertThrows(WorkbenchRejection.class, () -> restored.resolveUnknownApproval(chat, call.id(), null));
+
         String retry = submit();
         finished(retry);
         assertTrue(store.pendingApproval(chat).isEmpty());
         assertEquals(1, writes.get());
+
+        var jdbc = new JdbcTemplate(database);
+        String outcomeBefore = jdbc.queryForObject("SELECT result FROM invocation WHERE id=?", String.class, call.id());
+        try (var repeats = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = repeats.submit(() -> store.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.EXECUTED));
+            var second = repeats.submit(() -> store.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.EXECUTED));
+            var recorded = first.get(5, TimeUnit.SECONDS);
+            assertEquals(ExternalAction.Outcome.EXECUTED, recorded.outcome());
+            assertEquals(recorded, second.get(5, TimeUnit.SECONDS));
+            assertEquals(recorded, restored.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.EXECUTED));
+        }
+        assertThrows(WorkbenchRejection.class,
+                () -> restored.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.NOT_EXECUTED));
+        assertEquals(outcomeBefore, jdbc.queryForObject("SELECT result FROM invocation WHERE id=?", String.class, call.id()));
+        assertEquals(ExternalAction.State.UNKNOWN, state(call));
+        assertTrue(restored.unresolvedApprovals(chat).isEmpty());
+        assertTrue(store.pendingApproval(chat).isEmpty());
+        assertThrows(WorkbenchRejection.class, () -> agent.decideApproval(chat, call.id(), true));
+        assertEquals(1, writes.get());
     }
 
     @Test
-    void successfulMcpEnvelopeWithoutConfirmedMergeLeavesOutcomeUnknown() throws Exception {
+    void confirmedNotExecutedRequiresNewCallAndNewApproval() throws Exception {
         String run = submit();
         Workbench.Call call = awaiting(run);
         unconfirmedWriteReply = true;
@@ -271,6 +302,43 @@ class ExternalApprovalWorkbenchTest {
         finished(run);
         assertEquals(ExternalAction.State.UNKNOWN, state(call));
         assertFalse(merged);
+        assertEquals(1, writes.get());
+
+        var resolution = store.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.NOT_EXECUTED);
+        assertEquals(ExternalAction.Outcome.NOT_EXECUTED, resolution.outcome());
+        assertTrue(store.unresolvedApprovals(chat).isEmpty());
+        assertEquals(1, writes.get());
+
+        unconfirmedWriteReply = false;
+        String next = submit();
+        var fresh = awaiting(next);
+        assertNotEquals(call.id(), fresh.id());
+        assertThrows(WorkbenchRejection.class, () -> agent.decideApproval(chat, call.id(), true));
+        assertEquals(1, writes.get());
+        agent.decideApproval(chat, fresh.id(), true);
+        finished(next);
+        assertEquals(ExternalAction.State.UNKNOWN, state(call));
+        assertEquals(ExternalAction.State.SUCCEEDED, state(fresh));
+        assertTrue(merged);
+        assertEquals(2, writes.get());
+    }
+
+    @Test
+    void inFlightActionCannotBeResolved() throws Exception {
+        String run = submit();
+        var call = awaiting(run);
+        writeGate = new CountDownLatch(1);
+        try {
+            agent.decideApproval(chat, call.id(), true);
+            await(() -> state(call) == ExternalAction.State.EXECUTING && writes.get() == 1);
+            assertTrue(store.unresolvedApprovals(chat).isEmpty());
+            assertThrows(WorkbenchRejection.class,
+                    () -> store.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.NOT_EXECUTED));
+        } finally {
+            writeGate.countDown();
+        }
+        finished(run);
+        assertEquals(ExternalAction.State.SUCCEEDED, state(call));
         assertEquals(1, writes.get());
     }
 
@@ -408,8 +476,16 @@ class ExternalApprovalWorkbenchTest {
                 "conclusion", checkResult)));
     }
 
-    private Object write(JsonNode args) {
+    private Object write(JsonNode args) throws IOException {
         writes.incrementAndGet();
+        try {
+            if (!writeGate.await(5, TimeUnit.SECONDS)) {
+                throw new IOException("Fixture did not release the write");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Fixture write was interrupted", interrupted);
+        }
         dispatched = args;
         if (changeHeadAtDispatch) {
             head = NEW_HEAD;

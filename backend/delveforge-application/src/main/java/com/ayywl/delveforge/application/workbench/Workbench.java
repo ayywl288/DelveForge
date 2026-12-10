@@ -169,6 +169,12 @@ public interface Workbench {
 
     Optional<ExternalAction.Approval> pendingApproval(String conversation);
 
+    List<ExternalAction.Approval> unresolvedApprovals(String conversation);
+
+    /** 仅供本地用户确认原对话中已结束的未知操作，记录一次且不调度执行。 */
+    ExternalAction.Resolution resolveUnknownApproval(String conversation, String invocation,
+            ExternalAction.Outcome outcome);
+
     boolean requestApproval(Call call, ExternalAction action);
 
     ExternalAction.State decideApproval(String conversation, String invocation, boolean approve);

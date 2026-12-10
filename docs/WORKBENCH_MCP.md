@@ -84,12 +84,18 @@
 }
 ```
 
-`targetArguments` 选择用于识别同一外部目标的参数。若写入未返回可确认的结果，回执保留未知结果，后续对同一目标的同类操作会被拦下。此时可用独立的只读工具核对远端状态。
+`targetArguments` 选择用于识别同一外部目标的参数。若写入未返回可确认的结果，工作台保留原回执，并拦下对同一目标的同类操作。进行中的操作也保有这个限制。
+
+在原对话的「核对外部操作结果」中查看原操作参数，用远端界面或只读工具独立核对。只有确认远端结果后才选择「确认已执行」或「确认未执行」。无法确认时保留待核对状态，同一目标继续受限，刷新后可回到原对话查看。
+
+工作台为原调用记录核对结果和时间，保留原审批与未知回执。确认已执行只记录事实。确认未执行后，如需再次操作，请发起新请求，工作台会为新调用单独申请审批。
 
 ### 审阅特定提交
 
 可为需要版本保护的操作配置 `approvals.<工具名>.versionGuard`。`revision`、`diff` 和 `checks` 指向已许可的只读探测，并从 `targetArguments` 取得目标。探测可以用 `server` 指明另一条只读连接，用 `targetFields` 传递该探测需要的目标字段。`headPointer`、`baselinePointer`、`checkFields` 和 `successPointer` 从其 JSON 结果中提取审阅依据及执行确认。
 
-版本保护要求当前与审批时的 Head、基线、差异摘要及必需检查一致，每项检查必须关联审阅的 Head。GitHub 合并还要求显式的合并方式、`expectedHeadSha` 和可核验的成功字段。只在已验证实际端点能原子拒绝过期提交后，才设置 `atomicExpectedHeadVerified`。当前托管 GitHub 合并的实际拒绝行为尚待验证，上方示例因此只开放 Draft PR 和读取能力。
+版本保护要求当前与审批时的 Head、基线、差异摘要及必需检查一致，每项检查必须关联审阅的 Head。GitHub 合并还要求显式的合并方式、`expectedHeadSha` 和可核验的成功字段。只在已验证实际端点能原子拒绝过期提交后，才设置 `atomicExpectedHeadVerified`。
+
+隔离测试仓库的临时分支已通过真实验收。托管端点拒绝了过期 SHA，工作台通过只读 Actions 工具验证了检查所属 Head，并在人工审批后合并了同一提交。默认配置仍未开放合并，上方示例开放的是分支发布、Draft PR 和读取。配置合并的检查探测时，须选择实际返回 `head_sha` 的接口。验收使用 `actions_list` 的 `list_workflow_jobs`，托管端点的 `get_check_runs` 省略了该字段。
 
 外部文档：[GitHub MCP 只读端点](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md) · [Context7 安装与工具](https://github.com/upstash/context7#installation)
