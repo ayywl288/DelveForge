@@ -1,10 +1,13 @@
 package com.ayywl.delveforge.workbench;
 
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+import com.ayywl.delveforge.infrastructure.workbench.McpAuthorizationResult;
 import com.ayywl.delveforge.infrastructure.workbench.McpClientManager;
 import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
@@ -22,6 +25,7 @@ import org.springframework.web.util.HtmlUtils;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Map;
 
 @RestController
@@ -31,6 +35,7 @@ public final class McpConnectionController {
 
     public record Disconnect(String revision) {}
 
+    private static final Logger LOG = LoggerFactory.getLogger(McpConnectionController.class);
     private static final String RESULT = "/api/workbench/mcp/oauth/result/";
     private static final MediaType HTML = new MediaType("text", "html", StandardCharsets.UTF_8);
 
@@ -54,7 +59,7 @@ public final class McpConnectionController {
         try {
             return redirect(mcp.authorize(id, revision, request.getLocalPort()));
         } catch (WorkbenchRejection failure) {
-            return page(HttpStatus.BAD_REQUEST, "无法开始授权", failure.getMessage());
+            return page(HttpStatus.BAD_REQUEST, false, "无法开始授权", failure.getMessage());
         }
     }
 
@@ -70,18 +75,25 @@ public final class McpConnectionController {
         String[] issuer = request.getParameterValues("iss");
         String[] code = request.getParameterValues("code");
         String[] error = request.getParameterValues("error");
-        boolean accepted = state != null && state.length == 1 && single(issuer) && single(code) && single(error)
-                && (code == null || error == null)
-                && mcp.finishAuthorization(id, URI.create(request.getRequestURL().toString()), state[0],
-                        first(issuer), first(code), error != null);
-        return redirect(URI.create(RESULT + (accepted ? "complete" : "failed")));
+        McpAuthorizationResult outcome = McpAuthorizationResult.INVALID_CALLBACK;
+        if (state != null && state.length == 1 && single(issuer) && single(code) && single(error)
+                && (code == null || error == null)) {
+            outcome = mcp.finishAuthorization(id, URI.create(request.getRequestURL().toString()), state[0],
+                    first(issuer), first(code), error != null);
+        }
+        LOG.info("MCP OAuth callback result={}", outcome.slug());
+        return redirect(URI.create(RESULT + outcome.slug()));
     }
 
-    @GetMapping("/oauth/result/{outcome:complete|failed}")
+    @GetMapping("/oauth/result/{outcome}")
     public ResponseEntity<String> result(@PathVariable String outcome) {
-        return "complete".equals(outcome)
-                ? page(HttpStatus.OK, "OAuth 授权已保存", "返回工作台查看 MCP 连接状态和工具。")
-                : page(HttpStatus.OK, "OAuth 授权未完成", "返回工作台查看连接状态或重新授权。");
+        return Arrays.stream(McpAuthorizationResult.values())
+                .filter(result -> result.slug().equals(outcome))
+                .findFirst()
+                .map(result -> page(HttpStatus.OK, result == McpAuthorizationResult.SAVED,
+                        result.title(), result.detail()))
+                .orElseGet(() -> page(HttpStatus.NOT_FOUND, false, "授权结果不可用",
+                        "返回工作台查看当前连接状态。"));
     }
 
     private static boolean single(String[] values) {
@@ -97,23 +109,31 @@ public final class McpConnectionController {
                 .header("Referrer-Policy", "no-referrer").build();
     }
 
-    private ResponseEntity<String> page(HttpStatus status, String title, String detail) {
+    private ResponseEntity<String> page(HttpStatus status, boolean saved, String title, String detail) {
+        String safeTitle = HtmlUtils.htmlEscape(title);
         String html = """
                 <!doctype html>
                 <html lang="zh-CN">
-                <meta charset="utf-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1">
-                <title>%s · DelveForge</title>
-                <main>
-                    <h1>%s</h1>
-                    <p>%s</p>
-                    <p><a href="http://127.0.0.1:%d/?panel=mcp">返回 DelveForge 工作台</a></p>
-                </main>
+                <head>
+                    <meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <title>%s · DelveForge</title>
+                    <link rel="stylesheet" href="/api/workbench/mcp/oauth/result.css">
+                </head>
+                <body>
+                    <main data-result="%s" aria-labelledby="oauth-result-title">
+                        <header>DelveForge</header>
+                        <h1 id="oauth-result-title">%s</h1>
+                        <p>%s</p>
+                        <a href="http://127.0.0.1:%d/?panel=mcp">返回 DelveForge 工作台</a>
+                    </main>
+                </body>
                 </html>
-                """.formatted(title, title, HtmlUtils.htmlEscape(detail), uiPort);
+                """.formatted(safeTitle, saved ? "saved" : "failed", safeTitle, HtmlUtils.htmlEscape(detail), uiPort);
         return ResponseEntity.status(status).contentType(HTML).cacheControl(CacheControl.noStore())
                 .header("Referrer-Policy", "no-referrer")
-                .header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                .header("Content-Security-Policy",
+                        "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'")
                 .body(html);
     }
 

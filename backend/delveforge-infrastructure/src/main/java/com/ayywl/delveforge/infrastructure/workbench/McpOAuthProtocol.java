@@ -44,6 +44,7 @@ import java.util.stream.Collectors;
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.incompatible;
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.network;
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.reauthorize;
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.tokenResponse;
 
 /** MCP 授权元数据与公有客户端协议。每个目的地在请求前按配置和资源来源核验。 */
 final class McpOAuthProtocol {
@@ -310,28 +311,55 @@ final class McpOAuthProtocol {
             }
             throw responseFailure(response, "OAuth 令牌请求被拒绝，请检查客户端、回调和权限");
         }
-        JsonNode document = document(response);
+        JsonNode document;
+        try {
+            document = document(response);
+        } catch (McpOAuthFailure invalidJson) {
+            throw tokenResponse(McpAuthorizationResult.TOKEN_RESPONSE_INVALID);
+        }
+        if (!"Bearer".equalsIgnoreCase(text(document, "token_type"))) {
+            throw tokenResponse(McpAuthorizationResult.TOKEN_TYPE_INVALID);
+        }
         String access = text(document, "access_token");
+        if (access == null || access.length() > 16384 || !access.matches("[A-Za-z0-9._~+/-]+=*")) {
+            throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_INVALID);
+        }
         String refresh = text(document, "refresh_token");
-        if (!"Bearer".equalsIgnoreCase(text(document, "token_type")) || access == null
-                || access.length() > 16384 || !access.matches("[A-Za-z0-9._~+/-]+=*")
-                || document.has("refresh_token") && (refresh == null || !refresh.matches("[!-~]{1,16384}"))
-                || document.has("resource") && !client.resource().equals(uri(text(document, "resource")))) {
-            throw incompatible("OAuth 响应缺少有效 Bearer 令牌或令牌资源不匹配");
+        if (document.has("refresh_token") && (refresh == null || !refresh.matches("[!-~]{1,16384}"))) {
+            throw tokenResponse(McpAuthorizationResult.REFRESH_TOKEN_INVALID);
+        }
+        if (document.has("resource")) {
+            URI resource;
+            try {
+                resource = uri(text(document, "resource"));
+            } catch (McpOAuthFailure invalidResource) {
+                throw tokenResponse(McpAuthorizationResult.TOKEN_RESOURCE_MISMATCH);
+            }
+            if (!client.resource().equals(resource)) {
+                throw tokenResponse(McpAuthorizationResult.TOKEN_RESOURCE_MISMATCH);
+            }
         }
         long expiry = 0;
         if (document.has("expires_in")) {
             String seconds = document.path("expires_in").asText();
             if (!seconds.matches("[0-9]{1,10}")) {
-                throw incompatible("OAuth 令牌有效期无效");
+                throw tokenResponse(McpAuthorizationResult.TOKEN_RESPONSE_INVALID, "OAuth 令牌有效期无效");
             }
             expiry = now.plusSeconds(Long.parseLong(seconds)).getEpochSecond();
         }
         String scope = text(document, "scope");
-        if (document.has("scope") && scope == null) {
-            throw incompatible("OAuth 响应包含无效的 scope");
+        Set<String> grantedScopes = defaultScopes;
+        try {
+            if (document.has("scope")) {
+                if (scope == null) {
+                    throw incompatible("OAuth 响应包含无效的 scope");
+                }
+                grantedScopes = Set.copyOf(scopes(scope));
+            }
+        } catch (McpOAuthFailure invalidScope) {
+            throw tokenResponse(McpAuthorizationResult.TOKEN_RESPONSE_INVALID, "OAuth 响应包含无效的 scope");
         }
-        return new Tokens(access, refresh, expiry, scope == null ? defaultScopes : Set.copyOf(scopes(scope)));
+        return new Tokens(access, refresh, expiry, grantedScopes);
     }
 
     private JsonNode document(HttpResponse<byte[]> response) {

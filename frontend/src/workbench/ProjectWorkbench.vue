@@ -171,6 +171,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             <WorkbenchNavigation v-bind="navProps" mobile v-on="navEvents" />
         </WorkbenchDialog>
         <WorkbenchDialog v-if="panel" :key="panel" :drawer="panel === 'workspace' || panel === 'model'"
+            :class="{ 'workbench-preferences': panel === 'instructions' }"
             :title="panel === 'instructions' ? '用户指令与 MCP' : panel === 'project' ? '新建或导入项目' : panel === 'conversation' ? '新建对话' : panel === 'workspace' ? '工作副本' : '模型与用量'" @close="panel = ''">
             <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
             <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"

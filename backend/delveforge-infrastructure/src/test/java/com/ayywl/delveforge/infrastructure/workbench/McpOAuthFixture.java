@@ -38,6 +38,10 @@ final class McpOAuthFixture implements AutoCloseable {
 
     record Callback(URI redirect, String state, String issuer, String code) {
         boolean finish(McpClientManager manager, String id) {
+            return result(manager, id) == McpAuthorizationResult.SAVED;
+        }
+
+        McpAuthorizationResult result(McpClientManager manager, String id) {
             return manager.finishAuthorization(id, redirect, state, issuer, code, false);
         }
     }
@@ -49,6 +53,7 @@ final class McpOAuthFixture implements AutoCloseable {
         final boolean dynamic;
         final AtomicInteger registrations = new AtomicInteger();
         final AtomicInteger exchanges = new AtomicInteger();
+        final AtomicInteger challenges = new AtomicInteger();
         final AtomicInteger refreshes = new AtomicInteger();
         final AtomicInteger writes = new AtomicInteger();
         final Set<String> accessTokens = ConcurrentHashMap.newKeySet();
@@ -63,6 +68,7 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile boolean forbidden;
         volatile String metadataMode = "";
         volatile String refreshMode = "";
+        volatile String tokenMode = "";
         volatile URI foreign;
         volatile CountDownLatch initializeEntered = new CountDownLatch(0);
         volatile CountDownLatch initializeRelease = new CountDownLatch(0);
@@ -214,12 +220,20 @@ final class McpOAuthFixture implements AutoCloseable {
                 refreshTokens.add(refreshToken);
                 tokens.put("refresh_token", refreshToken);
             }
+            switch (tokenMode) {
+                case "token_type" -> tokens.remove("token_type");
+                case "access_token" -> tokens.put("access_token", "private fixture value");
+                case "refresh_token" -> tokens.put("refresh_token", "private fixture value");
+                case "resource" -> tokens.put("resource", resource() + "/private-fixture-value");
+                default -> { }
+            }
             send(request, 200, tokens);
         }
 
         private void mcp(HttpExchange request) throws IOException {
             String auth = request.getRequestHeaders().getFirst("Authorization");
             if (auth == null || !auth.startsWith("Bearer ") || !accessTokens.contains(auth.substring(7)) || revoked) {
+                challenges.incrementAndGet();
                 String challenge = "fallback".equals(metadataMode) ? "Bearer scope=\"read\""
                         : "Basic realm=\"other, service\", Bearer realm=\"fixture\", resource_metadata=\""
                                 + ("foreign-metadata".equals(metadataMode) ? foreign : origin.resolve(

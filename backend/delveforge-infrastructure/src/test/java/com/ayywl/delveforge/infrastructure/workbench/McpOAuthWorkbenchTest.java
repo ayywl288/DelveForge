@@ -152,32 +152,82 @@ class McpOAuthWorkbenchTest {
     }
 
     @Test
+    void missingOrLegacyPlaceholderClientIdStaysLocalUntilConfigured() throws Exception {
+        var path = root.resolve("mcp.json");
+        var configuration = (ObjectNode) fixture.json.readTree(path.toFile());
+        var oauth = (ObjectNode) configuration.at("/mcpServers/beta/oauth");
+        for (String missing : List.of("", "replace-in-workbench")) {
+            oauth.put("clientId", missing);
+            fixture.json.writeValue(path.toFile(), configuration);
+            var status = server("beta");
+            assertEquals(McpConnectionState.NEEDS_CLIENT_ID, status.state());
+            assertFalse(status.configured());
+            assertFalse(status.ready());
+            assertEquals(null, status.connection().oauth().clientId());
+            var rejected = assertThrows(WorkbenchRejection.class,
+                    () -> manager.authorize("beta", status.revision(), CALLBACK_PORT));
+            assertEquals(McpConnectionSettings.CLIENT_ID_REQUIRED, rejected.getMessage());
+            assertEquals(0, beta.challenges.get());
+            assertEquals(0, beta.registrations.get());
+            assertEquals(0, beta.exchanges.get());
+            assertEquals(McpConnectionState.READY, server("public").state());
+        }
+    }
+
+    @Test
+    void rejectsInvalidTokenFieldsWithDistinctSafeReasonsAndNoGrant() throws Exception {
+        var cases = Map.of(
+                "token_type", McpAuthorizationResult.TOKEN_TYPE_INVALID,
+                "access_token", McpAuthorizationResult.ACCESS_TOKEN_INVALID,
+                "refresh_token", McpAuthorizationResult.REFRESH_TOKEN_INVALID,
+                "resource", McpAuthorizationResult.TOKEN_RESOURCE_MISMATCH);
+        for (var entry : cases.entrySet()) {
+            alpha.tokenMode = entry.getKey();
+            var callback = begin(alpha);
+            assertEquals(entry.getValue(), callback.result(manager, "alpha"));
+            assertEquals(McpAuthorizationResult.INVALID_CALLBACK, callback.result(manager, "alpha"));
+            var status = server("alpha");
+            assertEquals(McpConnectionState.INVALID_CONFIGURATION, status.state());
+            assertTrue(status.reason().contains(entry.getValue().title()));
+            assertFalse(status.reason().contains("private"));
+            assertFalse(status.ready());
+            assertTrue(status.discoveredTools().isEmpty());
+        }
+        assertEquals(4, alpha.exchanges.get());
+        alpha.tokenMode = "";
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+    }
+
+    @Test
     void rejectsUnboundExpiredCancelledDuplicateAndObsoleteCallbacks() throws Exception {
         Callback first = begin(alpha);
-        assertFalse(manager.finishAuthorization("alpha", first.redirect(), null, first.issuer(), first.code(), false));
-        assertFalse(manager.finishAuthorization("alpha", first.redirect(), "A".repeat(43), first.issuer(),
-                first.code(), false));
+        assertEquals(McpAuthorizationResult.INVALID_CALLBACK,
+                manager.finishAuthorization("alpha", first.redirect(), null, first.issuer(), first.code(), false));
+        assertEquals(McpAuthorizationResult.INVALID_CALLBACK, manager.finishAuthorization(
+                "alpha", first.redirect(), "A".repeat(43), first.issuer(), first.code(), false));
         URI wrongCallback = URI.create(first.redirect().toString().replace("127.0.0.1", "localhost"));
-        assertFalse(manager.finishAuthorization("alpha", wrongCallback, first.state(), first.issuer(), first.code(), false));
+        assertEquals(McpAuthorizationResult.INVALID_CALLBACK, manager.finishAuthorization(
+                "alpha", wrongCallback, first.state(), first.issuer(), first.code(), false));
         assertEquals(0, alpha.exchanges.get());
 
-        assertFalse(manager.finishAuthorization("alpha", first.redirect(), first.state(), beta.issuer().toString(),
-                first.code(), false));
+        assertEquals(McpAuthorizationResult.ISSUER_REJECTED, manager.finishAuthorization(
+                "alpha", first.redirect(), first.state(), beta.issuer().toString(), first.code(), false));
         assertFalse(first.finish(manager, "alpha"));
         Callback expired = begin(alpha);
         clock.advance(301);
-        assertFalse(expired.finish(manager, "alpha"));
+        assertEquals(McpAuthorizationResult.EXPIRED, expired.result(manager, "alpha"));
         Callback cancelled = begin(alpha);
-        assertFalse(manager.finishAuthorization("alpha", cancelled.redirect(), cancelled.state(), cancelled.issuer(),
-                null, true));
+        assertEquals(McpAuthorizationResult.DENIED, manager.finishAuthorization(
+                "alpha", cancelled.redirect(), cancelled.state(), cancelled.issuer(), null, true));
         assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
         assertFalse(cancelled.finish(manager, "alpha"));
 
         Callback previous = begin(alpha);
         Callback later = begin(alpha);
         assertFalse(previous.finish(manager, "alpha"));
-        assertFalse(manager.finishAuthorization("alpha", later.redirect(), later.state(), later.issuer(),
-                previous.code(), false));
+        assertEquals(McpAuthorizationResult.TOKEN_REJECTED, manager.finishAuthorization(
+                "alpha", later.redirect(), later.state(), later.issuer(), previous.code(), false));
         assertEquals(1, alpha.exchanges.get());
         assertFalse(later.finish(manager, "alpha"));
 
@@ -185,7 +235,7 @@ class McpOAuthWorkbenchTest {
         ObjectNode configuration = (ObjectNode) fixture.json.readTree(root.resolve("mcp.json").toFile());
         ((ObjectNode) configuration.at("/mcpServers/alpha")).put("enabled", false);
         fixture.json.writeValue(root.resolve("mcp.json").toFile(), configuration);
-        assertFalse(obsolete.finish(manager, "alpha"));
+        assertEquals(McpAuthorizationResult.CHANGED, obsolete.result(manager, "alpha"));
         assertEquals(1, alpha.exchanges.get());
         assertEquals(McpConnectionState.DISABLED, server("alpha").state());
     }

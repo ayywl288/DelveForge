@@ -29,7 +29,6 @@
             "oauth": {
                 "registration": "PRE_REGISTERED",
                 "issuer": "https://gitlab.com",
-                "clientId": "<预注册应用的 Application ID>",
                 "scopes": ["mcp"],
                 "redirectHost": "127.0.0.1"
             }
@@ -41,7 +40,7 @@
 - **动态注册**由服务端分配公有 Client ID。服务端需要公布动态注册端点及 `none` 客户端认证。授权角色与客户端注册分别保存，兼容的注册在后续授权时复用。Linear 示例需要能够读取测试 Issue 的工作空间账号，在同意页选择相应工作空间及团队。 [Linear MCP 文档](https://linear.app/docs/mcp)
 - **预注册公有客户端**先确定连接 ID、issuer 和回调主机。工作台编辑表单据此显示回调 URI。将其完整注册到服务端，复制 Application ID 到 Client ID。GitLab.com 使用支持 MCP 的测试项目，按需由顶级组 Owner 开启访问。可从个人资料的 **Access → Applications** 创建应用，清除 **Confidential**，选择 `mcp` scope。自托管与 Dedicated 实例需由实例启用 MCP，并支持预注册公有客户端。授权后可从已发现目录挑选 `get_project` 等可用读取工具。 [GitLab MCP 预注册](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#reuse-a-single-oauth-application) · [OAuth 应用登记](https://docs.gitlab.com/integration/oauth_provider/#create-a-user-owned-application) · [GitLab 读取工具](https://docs.gitlab.com/user/model_context_protocol/mcp_server_tools_core/#get_project)
 
-默认后端端口 8080 时，上例 GitLab 的回调 URI 为 `http://127.0.0.1:8080/api/workbench/mcp/oauth/callback/gitlab-read/e7be96a51bd0192a72840d2e5909f72b`。使用自定义后端端口或服务要求 `localhost` 时，复制表单中显示的地址。回调路径绑定连接 ID 和 issuer，同一预注册应用的回调必须与请求逐字一致。
+默认后端端口 8080 时，上例 GitLab 的回调 URI 为 `http://127.0.0.1:8080/api/workbench/mcp/oauth/callback/gitlab-read/e7be96a51bd0192a72840d2e5909f72b`。使用自定义后端端口或服务要求 `localhost` 时，点击「配置 Client ID」中的「复制回调 URI」。回调路径绑定连接 ID 和 issuer，同一预注册应用的回调必须与请求逐字一致。GitLab 公有应用需取消勾选 Confidential，选择 mcp scope。把分配的 Application ID 填入工作台并保存后，连接才可授权。
 
 「重新授权」成功后产生新的授权身份，旧 Run 和旧审批随之失效。「断开」撤销 DelveForge 对此授权的本地使用并清除本机令牌，保留可复用的 DCR 注册。服务端的应用授权可在服务端账户设置中另行撤销。正常重启复用当前 Windows 用户已保存的授权。使用到期或临近到期的令牌时按需刷新，刷新不改变授权身份。令牌失效或无法继续刷新时按状态提示重新授权。
 

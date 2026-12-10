@@ -1,0 +1,113 @@
+/* Hallmark · 沿用工作台配色，突出连接状态和当前可执行的操作。 */
+.mcp-settings { min-width: 0; font-size: 14px; }
+
+.mcp-heading, .mcp-row, .mcp-actions, .mcp-identity {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    align-items: center;
+}
+
+.mcp-heading, .mcp-row { justify-content: space-between; }
+.mcp-heading { padding-bottom: 12px; }
+.mcp-heading h3, .mcp-row h4, .mcp-editor h4 { margin: 0; }
+.mcp-heading h3 { font-size: 18px; font-weight: 650; }
+.mcp-row h4, .mcp-editor h4 { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.mcp-actions button { min-height: 44px; white-space: nowrap; }
+.mcp-settings :is(button, input, select, textarea, summary):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+.mcp-settings button:active:enabled { border-color: var(--accent); }
+.mcp-quiet { border-color: transparent; background: transparent; }
+.mcp-note, .mcp-url, .mcp-fields small, .mcp-tools small { color: var(--muted); font-size: 13px; }
+.mcp-state { color: var(--muted); font-size: 13px; font-weight: 600; }
+.mcp-state[data-state="READY"] { color: var(--good); }
+.mcp-state:is([data-state="AUTHORIZING"], [data-state="NEEDS_CLIENT_ID"],
+        [data-state="REAUTHORIZATION_REQUIRED"]) { color: var(--warn); }
+.mcp-state:is([data-state="INVALID_CONFIGURATION"], [data-state="NETWORK_FAILURE"],
+        [data-state="INSUFFICIENT_PERMISSIONS"]) { color: var(--bad); }
+.mcp-list { padding: 0; margin: 0; list-style: none; }
+.mcp-connection { padding: 12px 0; border-top: 1px solid var(--line); }
+.mcp-connection > p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.mcp-reason { color: var(--ink); }
+.mcp-row-actions { margin-top: 8px; }
+.mcp-tools { margin-top: 8px; }
+.mcp-tools summary {
+    display: list-item;
+    width: fit-content;
+    padding: 4px;
+    color: var(--accent);
+    cursor: pointer;
+}
+.mcp-tools small { display: block; overflow-wrap: anywhere; }
+.mcp-tool-list { padding-inline-start: 22px; margin-block: 4px; overflow-wrap: anywhere; }
+
+.mcp-editor {
+    display: grid;
+    gap: 16px;
+    margin-bottom: 16px;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+}
+
+.mcp-editor :is(input, select, textarea) { scroll-margin-top: 65px; }
+
+.mcp-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px;
+    min-width: 0;
+    margin: 0;
+    padding: 8px 0 0;
+    border: 0;
+}
+
+.mcp-fields legend { padding: 0; color: var(--ink); font-weight: 600; }
+.mcp-fields :is(label, .mcp-registration) { display: grid; min-width: 0; gap: 4px; }
+
+.mcp-fields :is(input, select, textarea) {
+    width: 100%;
+    min-height: 44px;
+    padding: 8px;
+    border: 1px solid var(--field-line);
+    border-radius: 7px;
+    background: var(--canvas);
+    color: var(--ink);
+    font: inherit;
+}
+
+.mcp-fields :is(input, textarea)::placeholder { color: var(--muted); opacity: 1; }
+.mcp-fields input:disabled { background: var(--surface); color: var(--muted); }
+.mcp-wide { grid-column: 1 / -1; }
+.mcp-registration { padding: 12px; border-radius: 8px; background: var(--surface); }
+.mcp-copy { display: flex; gap: 8px; }
+.mcp-copy input { font: 12px var(--mono); }
+.mcp-copy button { flex: none; min-height: 44px; }
+.mcp-copy-status { color: var(--good); }
+.mcp-copy-status:empty { position: absolute; }
+.mcp-client-id { margin-top: 8px; }
+
+.mcp-flags label {
+    display: inline-flex;
+    min-height: 42px;
+    gap: 8px;
+    align-items: center;
+    cursor: pointer;
+}
+
+.mcp-flags input { accent-color: var(--accent); }
+.mcp-error { margin: 0 0 8px; color: var(--bad); }
+.mcp-submit { justify-content: flex-end; }
+
+@media (max-width: 485px) {
+    .mcp-fields { grid-template-columns: minmax(0, 1fr); }
+    .mcp-heading { gap: 2px 8px; }
+    .mcp-heading h3 { font-size: 16px; }
+    .mcp-heading button { padding-inline: 8px; }
+    .mcp-copy { flex-wrap: wrap; }
+    .mcp-copy button { width: 100%; }
+    .mcp-editor { padding: 12px; }
+}

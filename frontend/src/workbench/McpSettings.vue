@@ -5,7 +5,7 @@ import { request } from './api'
 type Authentication = 'NONE' | 'HOST_CREDENTIALS' | 'OAUTH'
 type Registration = 'DYNAMIC' | 'PRE_REGISTERED'
 type State = 'DISABLED' | 'NOT_AUTHORIZED' | 'AUTHORIZING' | 'READY' | 'REAUTHORIZATION_REQUIRED'
-    | 'INSUFFICIENT_PERMISSIONS' | 'NETWORK_FAILURE' | 'INVALID_CONFIGURATION'
+    | 'INSUFFICIENT_PERMISSIONS' | 'NETWORK_FAILURE' | 'INVALID_CONFIGURATION' | 'NEEDS_CLIENT_ID'
 
 interface Connection {
     id: string
@@ -46,6 +46,7 @@ interface Status {
 
 const stateLabel: Record<State, string> = {
     DISABLED: '已禁用',
+    NEEDS_CLIENT_ID: '待配置 Client ID',
     NOT_AUTHORIZED: '未授权',
     AUTHORIZING: '授权中',
     READY: '已就绪',
@@ -56,7 +57,10 @@ const stateLabel: Record<State, string> = {
 }
 
 const props = defineProps<{ showOnReturn?: boolean }>()
-const section = ref<HTMLElement>()
+const heading = ref<HTMLHeadingElement>()
+const editor = ref<HTMLFormElement>()
+const clientId = ref<HTMLInputElement>()
+const callbackField = ref<HTMLInputElement>()
 const status = ref<Status>()
 const loading = ref(false)
 const saving = ref(false)
@@ -67,6 +71,8 @@ const editRevision = ref<string | null>(null)
 const scopes = ref('')
 const credentialHeaders = ref('')
 const callback = ref('')
+const copyStatus = ref('')
+let opener: HTMLElement | undefined
 let refreshTimer: number | undefined
 
 function oauthDefaults(): NonNullable<Connection['oauth']> {
@@ -86,7 +92,8 @@ async function load() {
     }
 }
 
-function setup(connection?: Connection) {
+async function setup(event: MouseEvent, connection?: Connection, focusClientId = false) {
+    opener = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
     editRevision.value = status.value?.configRevision ?? null
     create.value = !connection
     edit.value = connection
@@ -100,6 +107,24 @@ function setup(connection?: Connection) {
         ([name, reference]) => name + '=' + reference,
     ).join('\n')
     error.value = ''
+    await nextTick()
+    const input = focusClientId ? clientId.value : editor.value?.querySelector<HTMLInputElement>('input:not(:disabled)')
+    input?.focus()
+}
+
+async function closeEditor() {
+    edit.value = undefined
+    await nextTick()
+    if (opener?.isConnected && !opener.matches(':disabled')) {
+        opener.focus()
+    } else {
+        heading.value?.focus()
+    }
+}
+
+function cancelEditor() {
+    error.value = ''
+    void closeEditor()
 }
 
 const redirect = computed(() => {
@@ -112,6 +137,7 @@ const redirect = computed(() => {
     return { issuer: oauth.issuer.trim(), id: connection.id.trim(), host: oauth.redirectHost, port: status.value.callbackPort }
 })
 watch(redirect, async (value, _previous, onCleanup) => {
+    copyStatus.value = ''
     callback.value = ''
     if (!value || !window.crypto?.subtle) return
     let current = true
@@ -122,6 +148,25 @@ watch(redirect, async (value, _previous, onCleanup) => {
         callback.value = 'http://' + value.host + ':' + value.port + '/api/workbench/mcp/oauth/callback/' + value.id + '/' + tag
     }
 })
+
+async function copyCallback() {
+    try {
+        await navigator.clipboard.writeText(callback.value)
+        copyStatus.value = '已复制回调 URI'
+    } catch {
+        callbackField.value?.focus()
+        callbackField.value?.select()
+        copyStatus.value = '已选中回调 URI，请使用系统复制快捷键'
+    }
+}
+
+function authLabel(connection: Connection) {
+    const { authentication, oauth } = connection
+    if (authentication === 'OAUTH') {
+        return oauth?.registration === 'DYNAMIC' ? 'OAuth · 动态注册' : 'OAuth · 预注册'
+    }
+    return authentication === 'HOST_CREDENTIALS' ? '宿主凭据' : '无认证'
+}
 
 function validatedHeaders() {
     const headers = Object.create(null) as Record<string, string>
@@ -152,10 +197,11 @@ async function update(work: () => Promise<void>) {
     }
 }
 
-function submit() {
+async function submit() {
     const draft = edit.value
     if (!draft) return
-    void update(async () => {
+    let saved = false
+    await update(async () => {
         const oauth = draft.authentication === 'OAUTH' ? draft.oauth : null
         const connection = {
             ...draft, id: draft.id.trim(), url: draft.url.trim(),
@@ -168,8 +214,11 @@ function submit() {
             },
         }
         await save(connection, editRevision.value, create.value)
-        edit.value = undefined
+        saved = true
     })
+    if (saved) {
+        await closeEditor()
+    }
 }
 
 function connectionUrl(server: Server, action: string) {
@@ -195,11 +244,11 @@ function focused() {
 
 onMounted(async () => {
     window.addEventListener('focus', focused)
-    await load()
     if (props.showOnReturn) {
         await nextTick()
-        section.value?.scrollIntoView({ block: 'start' })
+        heading.value?.focus()
     }
+    await load()
 })
 onUnmounted(() => {
     window.removeEventListener('focus', focused)
@@ -208,46 +257,55 @@ onUnmounted(() => {
 </script>
 
 <template>
-    <section ref="section" class="mcp-settings" aria-label="MCP 连接">
+    <section class="mcp-settings" aria-labelledby="mcp-connection-heading">
         <div class="mcp-heading">
-            <h3>MCP 连接</h3>
+            <h3 id="mcp-connection-heading" ref="heading" tabindex="-1">MCP 连接</h3>
             <div class="mcp-actions">
-                <button type="button" :disabled="loading || saving" @click="load">刷新状态</button>
-                <button type="button" :disabled="!status?.configRevision || saving || !!edit" @click="setup()">添加连接</button>
+                <button type="button" class="mcp-quiet" :disabled="loading || saving" @click="load">刷新状态</button>
+                <button type="button" :class="{ primary: !edit && !status?.servers.some(server => !server.preset) }"
+                    :disabled="!status?.configRevision || saving || !!edit"
+                    @click="setup($event)">添加连接</button>
             </div>
         </div>
-        <p v-if="error || status?.configError" role="alert">{{ error || status?.configError }}</p>
-        <p v-if="loading && !status" role="status">正在读取连接…</p>
-        <form v-if="edit" class="editor-form mcp-editor" aria-label="连接配置" @submit.prevent="submit">
-            <label>连接 ID
-                <input v-model.trim="edit.id" :disabled="!create" required maxlength="40" pattern="[a-z0-9][a-z0-9_\-]{0,39}">
-            </label>
-            <label>MCP 端点
-                <input v-model.trim="edit.url" type="url" required placeholder="https://mcp.example.com/mcp">
-            </label>
-            <label>认证方式
-                <select v-model="edit.authentication">
-                    <option value="OAUTH">OAuth</option>
-                    <option value="HOST_CREDENTIALS">宿主令牌或 API Key</option>
-                    <option value="NONE">无认证</option>
-                </select>
-            </label>
+        <p v-if="!edit && (error || status?.configError)" class="mcp-error" role="alert">
+            {{ error || status?.configError }}
+        </p>
+        <p v-if="loading && !status" class="mcp-note" role="status">正在读取连接…</p>
 
-            <template v-if="edit.authentication === 'OAUTH' && edit.oauth">
+        <form v-if="edit" ref="editor" class="mcp-editor" aria-labelledby="mcp-editor-heading" @submit.prevent="submit">
+            <h4 id="mcp-editor-heading">{{ create ? '添加连接' : '编辑 ' + edit.id }}</h4>
+            <fieldset class="mcp-fields">
+                <legend>连接信息</legend>
+                <label>连接 ID
+                    <input v-model.trim="edit.id" :disabled="!create" required maxlength="40"
+                        pattern="[a-z0-9][a-z0-9_\-]{0,39}">
+                </label>
+                <label>认证方式
+                    <select v-model="edit.authentication">
+                        <option value="OAUTH">OAuth</option>
+                        <option value="HOST_CREDENTIALS">宿主令牌或 API Key</option>
+                        <option value="NONE">无认证</option>
+                    </select>
+                </label>
+                <label class="mcp-wide">MCP 端点
+                    <input v-model.trim="edit.url" type="url" required placeholder="https://mcp.example.com/mcp">
+                </label>
+            </fieldset>
+
+            <fieldset v-if="edit.authentication === 'OAUTH' && edit.oauth" class="mcp-fields">
+                <legend>OAuth 客户端</legend>
                 <label>客户端注册
                     <select v-model="edit.oauth.registration">
                         <option value="DYNAMIC">动态注册（DCR）</option>
                         <option value="PRE_REGISTERED">预注册公有客户端</option>
                     </select>
                 </label>
-                <label>授权服务器 issuer
-                    <input v-model.trim="edit.oauth.issuer" type="url" :required="edit.oauth.registration === 'PRE_REGISTERED'">
-                </label>
-                <label v-if="edit.oauth.registration === 'PRE_REGISTERED'">Client ID
-                    <input v-model.trim="edit.oauth.clientId" required maxlength="512" autocomplete="off">
-                </label>
                 <label>OAuth scope
-                    <input v-model.trim="scopes" placeholder="用空格分隔，留空时从服务器发现">
+                    <input v-model.trim="scopes" placeholder="空格分隔，留空时自动发现" aria-describedby="mcp-scope-hint">
+                </label>
+                <small id="mcp-scope-hint" class="sr-only">多个 scope 用空格分隔。</small>
+                <label class="mcp-wide">授权服务器 issuer
+                    <input v-model.trim="edit.oauth.issuer" type="url" :required="edit.oauth.registration === 'PRE_REGISTERED'">
                 </label>
                 <label>回调主机
                     <select v-model="edit.oauth.redirectHost">
@@ -255,83 +313,105 @@ onUnmounted(() => {
                         <option>localhost</option>
                     </select>
                 </label>
-                <label v-if="callback">回调 URI
-                    <input :value="callback" readonly>
-                </label>
-            </template>
+                <div v-if="edit.oauth.registration === 'PRE_REGISTERED'" class="mcp-wide mcp-registration">
+                    <label v-if="callback" for="mcp-callback">回调 URI</label>
+                    <span v-else>回调 URI</span>
+                    <small id="mcp-callback-hint">在服务商的公有应用中登记此地址。</small>
+                    <div v-if="callback" class="mcp-copy">
+                        <input id="mcp-callback" ref="callbackField" :value="callback" readonly
+                            aria-describedby="mcp-callback-hint" spellcheck="false">
+                        <button type="button" @click="copyCallback">复制回调 URI</button>
+                    </div>
+                    <small v-else>填入连接 ID 和授权服务器 issuer 后显示。</small>
+                    <span class="mcp-copy-status" role="status">{{ copyStatus }}</span>
+                    <label class="mcp-client-id" for="mcp-client-id">Client ID</label>
+                    <input id="mcp-client-id" ref="clientId" v-model.trim="edit.oauth.clientId"
+                        maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="mcp-client-id-hint">
+                    <small id="mcp-client-id-hint">填写已登记公有应用的 Application ID。留空可先保存，补齐后才能授权。</small>
+                </div>
+            </fieldset>
 
-            <template v-else-if="edit.authentication === 'HOST_CREDENTIALS'">
-                <label>Bearer 令牌的宿主变量
+            <fieldset v-else-if="edit.authentication === 'HOST_CREDENTIALS'" class="mcp-fields">
+                <legend>宿主凭据</legend>
+                <label class="mcp-wide">Bearer 令牌的宿主变量
                     <input v-model.trim="edit.bearerTokenEnv" placeholder="DELVEFORGE_MCP_TOKEN" autocomplete="off">
                 </label>
-                <label>凭据请求头
+                <label class="mcp-wide">凭据请求头
                     <textarea v-model="credentialHeaders" rows="2" placeholder="X-API-Key=DELVEFORGE_MCP_API_KEY" />
                 </label>
-            </template>
+            </fieldset>
 
-            <div class="mcp-actions">
+            <div class="mcp-actions mcp-flags">
                 <label><input v-model="edit.enabled" type="checkbox"> 启用连接</label>
                 <label v-if="edit.url.startsWith('http:')">
                     <input v-model="edit.allowLoopbackHttp" type="checkbox"> 允许本机 HTTP
                 </label>
             </div>
-            <div class="mcp-actions">
-                <button type="submit" :disabled="saving">保存连接</button>
-                <button type="button" :disabled="saving" @click="edit = undefined">取消</button>
+            <p v-if="error || status?.configError" class="mcp-error" role="alert">{{ error || status?.configError }}</p>
+            <div class="mcp-actions mcp-submit">
+                <button type="button" :disabled="saving" @click="cancelEditor">取消</button>
+                <button type="submit" class="primary" :disabled="saving">{{ saving ? '正在保存…' : '保存连接' }}</button>
             </div>
         </form>
 
         <ul v-if="status?.servers.length" class="mcp-list">
-            <li v-for="server in status.servers" :key="server.id">
+            <li v-for="server in status.servers" :key="server.id" class="mcp-connection">
                 <div class="mcp-row">
-                    <div>
-                        <strong>{{ server.id }}</strong>
-                        <small>{{ stateLabel[server.state] }}<template v-if="server.state === 'READY'"> ·
-                            {{ server.toolCount }} 个可用工具</template></small>
+                    <div class="mcp-identity">
+                        <h4>{{ server.id }}</h4>
+                        <span v-if="server.connection" class="mcp-note">{{ authLabel(server.connection) }}</span>
                     </div>
-                    <div v-if="server.connection && !server.preset" class="mcp-actions">
-                        <button type="button" :disabled="saving || !!edit" @click="setup(server.connection)">编辑</button>
-                        <template v-if="server.connection.authentication === 'OAUTH'">
-                            <form v-if="server.enabled" :action="'/api/workbench' + connectionUrl(server, 'authorize')"
-                                method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
-                                <input type="hidden" name="revision" :value="server.revision">
-                                <button type="submit" :disabled="saving">
-                                    {{ server.state === 'NOT_AUTHORIZED' ? '连接并授权' : '重新授权' }}
-                                </button>
-                            </form>
-                            <button type="button" :disabled="saving" @click="disconnect(server)">断开</button>
-                            <button v-if="!server.enabled" type="button" :disabled="saving"
-                                @click="setEnabled(server.connection, true)">启用</button>
-                        </template>
-                        <button v-else type="button" :disabled="saving"
-                            @click="setEnabled(server.connection, !server.enabled)">{{ server.enabled ? '断开' : '连接' }}</button>
-                    </div>
+                    <span class="mcp-state" :data-state="server.state">
+                        {{ stateLabel[server.state] }}
+                        <template v-if="server.state === 'READY'"> · {{ server.toolCount }} 个可用工具</template>
+                    </span>
                 </div>
-                <small v-if="server.reason">{{ server.reason }}</small>
-                <details v-if="server.discoveredTools.length">
+                <p v-if="server.connection" class="mcp-url">{{ server.connection.url }}</p>
+                <p v-if="server.reason && server.state !== 'DISABLED'
+                        && (server.state !== 'NOT_AUTHORIZED' || server.connection?.authentication !== 'OAUTH')"
+                    class="mcp-reason">{{ server.reason }}</p>
+                <details v-if="server.discoveredTools.length" class="mcp-tools">
                     <summary>已发现工具（{{ server.discoveredTools.length }}）</summary>
-                    <ul class="discovered-tools">
-                        <li v-for="tool in server.discoveredTools" :key="tool">{{ tool }}</li>
+                    <ul class="mcp-tool-list">
+                        <li v-for="tool in server.discoveredTools" :key="tool"><code>{{ tool }}</code></li>
                     </ul>
                 </details>
-                <details v-if="server.tools.length">
+                <details v-if="server.tools.length" class="mcp-tools">
                     <summary>工具诊断</summary>
                     <small v-for="problem in server.tools" :key="problem.id">{{ problem.id }} · {{ problem.detail }}</small>
                 </details>
+                <div v-if="server.connection && !server.preset" class="mcp-actions mcp-row-actions">
+                    <button v-if="server.state === 'NEEDS_CLIENT_ID'" type="button" class="primary"
+                        :disabled="saving || !!edit" @click="setup($event, server.connection, true)">配置 Client ID</button>
+                    <template v-else>
+                        <template v-if="server.connection.authentication === 'OAUTH'">
+                            <form v-if="server.enabled && server.state !== 'AUTHORIZING'"
+                                :action="'/api/workbench' + connectionUrl(server, 'authorize')"
+                                method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
+                                <input type="hidden" name="revision" :value="server.revision">
+                                <button type="submit" :disabled="saving || !!edit"
+                                    :class="{ primary: server.state === 'NOT_AUTHORIZED'
+                                        || server.state === 'REAUTHORIZATION_REQUIRED' }">
+                                    {{ server.state === 'NOT_AUTHORIZED' ? '连接并授权' : '重新授权' }}
+                                </button>
+                            </form>
+                            <button v-if="!server.enabled" type="button" :disabled="saving || !!edit"
+                                @click="setEnabled(server.connection, true)">启用</button>
+                            <button v-else-if="server.state !== 'NOT_AUTHORIZED'" type="button" class="mcp-quiet"
+                                :disabled="saving || !!edit" @click="disconnect(server)">
+                                {{ server.state === 'AUTHORIZING' ? '取消授权' : '断开' }}
+                            </button>
+                        </template>
+                        <button v-else type="button" :disabled="saving || !!edit"
+                            @click="setEnabled(server.connection, !server.enabled)">{{ server.enabled ? '断开' : '连接' }}</button>
+                        <button type="button" class="mcp-quiet" :disabled="saving || !!edit"
+                            @click="setup($event, server.connection)">编辑</button>
+                    </template>
+                </div>
             </li>
         </ul>
+        <p v-else-if="status && !status.configError" class="mcp-note">还没有 MCP 连接。</p>
     </section>
 </template>
 
-<style scoped>
-.mcp-settings { margin-top: 1.25rem; }
-.mcp-heading, .mcp-row, .mcp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
-.mcp-heading, .mcp-row { justify-content: space-between; }
-.mcp-heading h3 { margin: 0; }
-.mcp-editor { margin-top: .75rem; padding: .75rem 0; border-top: 1px solid var(--border, GrayText); }
-.mcp-list { list-style: none; padding: 0; margin: .5rem 0 0; }
-.mcp-list > li { padding: .75rem 0; border-bottom: 1px solid var(--border, GrayText); overflow-wrap: anywhere; }
-.mcp-settings small { display: block; }
-.mcp-settings details { margin-top: .375rem; }
-.discovered-tools { padding-inline-start: 1.2rem; }
-</style>
+<style scoped src="./mcp-settings.css"></style>

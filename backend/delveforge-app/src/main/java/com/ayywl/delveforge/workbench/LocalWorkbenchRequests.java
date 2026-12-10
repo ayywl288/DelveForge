@@ -21,7 +21,7 @@ final class LocalWorkbenchRequests extends OncePerRequestFilter {
     private static final Set<String> LOOPBACK = Set.of("localhost", "127.0.0.1", "[::1]", "::1");
     private static final Pattern OAUTH_RETURN = Pattern.compile(
             McpConnectionSettings.CALLBACK_PREFIX + "[a-z0-9][a-z0-9_-]{0,39}/[0-9a-f]{32}"
-                    + "|/api/workbench/mcp/oauth/result/(?:complete|failed)");
+                    + "|/api/workbench/mcp/oauth/result/[a-z-]{1,32}");
     private final int uiPort;
 
     LocalWorkbenchRequests(@Value("${delveforge.workbench.ui-port:5173}") int uiPort) {

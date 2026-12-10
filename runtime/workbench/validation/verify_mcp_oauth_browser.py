@@ -30,6 +30,7 @@ class OAuthFixture:
         self.issued = {}
         self.consents = {}
         self.codes = {}
+        self.wrong_token_resource = False
 
     def issuer(self, name):
         return f"{self.origin}/{name}"
@@ -103,8 +104,12 @@ class OAuthFixture:
         assert form["resource"] == params["resource"]
         self.exchanges.append(name)
         token = "fixture-oauth-access-" + name + "-" + uuid4().hex
-        self.issued[name] = token
-        return web.json_response({"access_token": token, "token_type": "Bearer", "expires_in": 600, "scope": "read"})
+        response = {"access_token": token, "token_type": "Bearer", "expires_in": 600, "scope": "read"}
+        if self.wrong_token_resource:
+            response["resource"] = self.resource(name) + "/private-fixture-resource"
+        else:
+            self.issued[name] = token
+        return web.json_response(response)
 
     async def mcp(self, request):
         name = request.match_info["name"]
@@ -138,7 +143,6 @@ async def add_connection(panel, fixture, name, backend_port):
     if name == "public":
         await panel.get_by_label("客户端注册").select_option("PRE_REGISTERED")
         await panel.get_by_label("授权服务器 issuer").fill(fixture.issuer(name))
-        await panel.get_by_label("Client ID").fill("fixture-public-client")
         await panel.get_by_label("回调主机").select_option("localhost")
         key = hashlib.sha256(fixture.issuer(name).encode()).hexdigest()[:32]
         await expect(panel.get_by_label("回调 URI")).to_have_value(
@@ -146,24 +150,69 @@ async def add_connection(panel, fixture, name, backend_port):
         )
     await panel.get_by_label("OAuth scope").fill("read")
     await panel.get_by_role("button", name="保存连接").click()
-    await expect(row(panel, name)).to_contain_text("未授权")
+    expected = "待配置 Client ID" if name == "public" else "未授权"
+    await expect(row(panel, name)).to_contain_text(expected)
 
 
 def row(panel, name):
     return panel.locator(".mcp-list > li").filter(has_text="oauth-" + name)
 
 
-async def authorize(context, page, panel, name):
+async def capture(page, evidence, name, surface):
+    for width, height in ((1280, 850), (390, 844)):
+        await page.set_viewport_size({"width": width, "height": height})
+        assert await surface.evaluate("(surface) => surface.scrollWidth <= surface.clientWidth + 1")
+        await page.screenshot(path=evidence / f"{name}-{width}.png")
+    await page.set_viewport_size({"width": 1280, "height": 850})
+
+
+async def configure_public(context, page, panel, evidence):
+    connection = row(panel, "public")
+    await expect(connection.get_by_role("button", name="连接并授权")).to_have_count(0)
+    await capture(page, evidence, "needs-client-id", page.get_by_role("dialog"))
+    configure = connection.get_by_role("button", name="配置 Client ID")
+    await configure.press("Enter")
+    client_id = panel.get_by_role("textbox", name="Client ID", exact=True)
+    await expect(client_id).to_be_focused()
+    await expect(client_id).to_have_value("")
+    copy = panel.get_by_role("button", name="复制回调 URI")
+    await context.grant_permissions(["clipboard-write"])
+    await client_id.press("Shift+Tab")
+    await expect(copy).to_be_focused()
+    await copy.press("Enter")
+    await expect(panel.get_by_role("status")).to_have_text("已复制回调 URI")
+    await capture(page, evidence, "preset-editor", page.get_by_role("dialog"))
+    await panel.get_by_role("button", name="取消", exact=True).press("Enter")
+    await expect(configure).to_be_focused()
+    await configure.press("Enter")
+    await client_id.fill("fixture-public-client")
+    await panel.get_by_role("button", name="保存连接").press("Enter")
+    await expect(connection).to_contain_text("未授权")
+
+
+async def authorize(context, page, panel, name, evidence, action="连接并授权", valid=True):
     async with context.expect_page() as opened:
-        await row(panel, name).get_by_role("button", name="连接并授权").click()
+        await row(panel, name).get_by_role("button", name=action).press("Enter")
     consent = await opened.value
     await expect(consent.get_by_role("heading", name="Fixture consent")).to_be_visible()
-    await consent.get_by_role("button", name="Allow read").click()
-    await expect(consent.get_by_role("heading", name="OAuth 授权已保存")).to_be_visible()
-    assert "code=" not in consent.url and "state=" not in consent.url
-    await consent.get_by_role("link", name="返回 DelveForge 工作台").click()
+    await consent.get_by_role("button", name="Allow read").press("Enter")
+    title = "授权已保存" if valid else "令牌资源与连接不匹配"
+    await expect(consent.get_by_role("heading", name=title)).to_be_visible()
+    assert "?" not in consent.url and "private-fixture-resource" not in await consent.locator("main").inner_text()
+    assert await consent.locator("main").evaluate("(main) => getComputedStyle(main).borderRadius === '15px'")
+    back = consent.get_by_role("link", name="返回 DelveForge 工作台")
+    await consent.keyboard.press("Tab")
+    await expect(back).to_be_focused()
+    assert await back.evaluate("(link) => getComputedStyle(link).outlineStyle === 'solid'")
+    await capture(consent, evidence, "complete" if valid else "failed", consent.locator("main"))
+    await consent.keyboard.press("Enter")
     panel = consent.get_by_role("region", name="MCP 连接")
-    await expect(row(panel, name)).to_contain_text("已就绪 · 1 个可用工具")
+    await expect(panel.get_by_role("heading", name="MCP 连接")).to_be_focused()
+    if valid:
+        await expect(row(panel, name)).to_contain_text("已就绪 · 1 个可用工具")
+    else:
+        await expect(row(panel, name)).to_contain_text("令牌资源与连接不匹配")
+        await expect(row(panel, name).get_by_text("已发现工具", exact=False)).to_have_count(0)
     await page.close()
     return consent, panel
 
@@ -248,15 +297,21 @@ async def verify(chromium, evidence):
                             panel = page.get_by_role("region", name="MCP 连接")
                             for name in ("dcr", "public"):
                                 await add_connection(panel, oauth, name, backend_port)
+                            await configure_public(context, page, panel, evidence)
                             config = root / "mcp.json"
                             document = json.loads(config.read_text(encoding="utf-8"))
                             for entry in document["mcpServers"].values():
                                 entry.update(allowedTools=["read_fixture"], toolPolicies={"read_fixture": "ALLOW"})
                             config.write_text(json.dumps(document), encoding="utf-8")
-                            await panel.get_by_role("button", name="刷新状态").click()
-                            for name in ("dcr", "public"):
-                                page, panel = await authorize(context, page, panel, name)
-                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "public"]
+                            refresh = panel.get_by_role("button", name="刷新状态")
+                            await refresh.click()
+                            await expect(refresh).to_be_enabled()
+                            oauth.wrong_token_resource = True
+                            page, panel = await authorize(context, page, panel, "dcr", evidence, valid=False)
+                            oauth.wrong_token_resource = False
+                            page, panel = await authorize(context, page, panel, "dcr", evidence, action="重新授权")
+                            page, panel = await authorize(context, page, panel, "public", evidence)
+                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
                             discovered = row(panel, "dcr")
                             await discovered.get_by_text("已发现工具（2）").click()
                             await expect(discovered.get_by_text("read_fixture", exact=True)).to_be_visible()
@@ -265,6 +320,7 @@ async def verify(chromium, evidence):
                                 assert await page.locator("html").evaluate("(root) => root.scrollWidth <= innerWidth")
                                 await page.screenshot(path=evidence / f"oauth-settings-{width}.png")
                             await page.set_viewport_size({"width": 1280, "height": 900})
+                            print("PASS Chromium setup gating, clipboard, keyboard focus and OAuth result pages", flush=True)
                             print("PASS Chromium OAuth consent, callback, and discovery in both modes", flush=True)
                             print("PASS real Workbench Agent with fixture model and two OAuth endpoints",
                                   await run_agent(page, db, chat, ["dcr", "public"]), flush=True)
@@ -279,7 +335,7 @@ async def verify(chromium, evidence):
                             panel = page.get_by_role("region", name="MCP 连接")
                             for name in ("dcr", "public"):
                                 await expect(row(panel, name)).to_contain_text("已就绪 · 1 个可用工具")
-                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "public"]
+                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
                             await row(panel, "dcr").get_by_role("button", name="断开").click()
                             await expect(row(panel, "dcr")).to_contain_text("未授权")
                             await expect(row(panel, "public")).to_contain_text("已就绪 · 1 个可用工具")
@@ -295,6 +351,8 @@ async def verify(chromium, evidence):
                             public_data += vite_log.read()
                             assert not any(token.encode() in public_data for token in oauth.issued.values())
                             assert b"fixture-oauth-code-" not in public_data
+                            assert b"private-fixture-resource" not in public_data
+                            assert b"MCP OAuth callback result=token-resource-mismatch" in public_data
                         finally:
                             await browser.close()
                 except Exception as failure:

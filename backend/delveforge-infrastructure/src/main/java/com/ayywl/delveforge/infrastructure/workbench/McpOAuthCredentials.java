@@ -107,47 +107,60 @@ final class McpOAuthCredentials {
         });
     }
 
-    boolean finish(String id, URI redirect, String state, String issuer, String code, boolean denied) {
+    McpAuthorizationResult finish(String id, URI redirect, String state, String issuer, String code, boolean denied) {
         Slot slot = slots.get(id);
         if (slot == null || state == null || !state.matches("[A-Za-z0-9_-]{43}")) {
-            return false;
+            return McpAuthorizationResult.INVALID_CALLBACK;
         }
         return locked(slot, () -> {
             Attempt attempt = slot.attempt;
             if (attempt == null || !matchesState(attempt, state) || !attempt.client().redirect().equals(redirect)) {
-                return false;
+                return McpAuthorizationResult.INVALID_CALLBACK;
             }
             // 一个回调取得此绑定后，错误、取消与成功都只消费同一次授权。
             slot.attempt = null;
             Server server = attempt.server();
             slot.authorizingRevision = server.revision();
+            McpAuthorizationResult stage = McpAuthorizationResult.CHANGED;
             try {
                 requireLive(server);
                 if (!clock.instant().isBefore(attempt.expiry())) {
+                    stage = McpAuthorizationResult.EXPIRED;
                     throw reauthorize("OAuth 授权已超时，请重新开始");
                 }
                 if ((issuer != null || attempt.requiresIssuer()) && !attempt.client().issuer().toString().equals(issuer)) {
+                    stage = McpAuthorizationResult.ISSUER_REJECTED;
                     throw incompatible("OAuth 回调的授权服务器与当前授权不匹配");
                 }
                 if (denied) {
+                    stage = McpAuthorizationResult.DENIED;
                     throw new McpOAuthFailure(McpConnectionState.NOT_AUTHORIZED, "OAuth 授权已取消或被拒绝");
                 }
                 if (code == null || !code.matches("[!-~]{1,4096}")) {
+                    stage = McpAuthorizationResult.INVALID_CALLBACK;
                     throw incompatible("OAuth 回调未包含有效授权码");
                 }
+                stage = McpAuthorizationResult.TOKEN_REJECTED;
                 Tokens tokens = protocol.exchange(attempt.client(), attempt.request(), code, clock.instant());
                 if (!tokens.scopes().containsAll(server.oauth().scopes())) {
+                    stage = McpAuthorizationResult.SCOPE_INSUFFICIENT;
                     throw insufficient();
                 }
+                stage = McpAuthorizationResult.CHANGED;
                 requireLive(server);
+                stage = McpAuthorizationResult.STORAGE_FAILED;
                 Grant grant = new Grant(UUID.randomUUID().toString(), binding(server), attempt.client(), tokens, null);
                 save(server.id(), slot, new Stored(slot.stored.registration(), grant));
                 resetRefresh(slot);
                 slot.notice = null;
-                return true;
+                return McpAuthorizationResult.SAVED;
             } catch (McpOAuthFailure failure) {
                 slot.notice = new Notice(server.revision(), failure);
-                return false;
+                if (stage == McpAuthorizationResult.TOKEN_REJECTED
+                        && failure.state() == McpConnectionState.NETWORK_FAILURE) {
+                    return McpAuthorizationResult.TOKEN_UNAVAILABLE;
+                }
+                return failure.resultOr(stage);
             } finally {
                 slot.authorizingRevision = null;
             }

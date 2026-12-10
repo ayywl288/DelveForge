@@ -11,6 +11,7 @@ import static com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.inv
 public record McpConnectionSettings(String id, boolean enabled, URI url, boolean allowLoopbackHttp,
         Authentication authentication, String bearerTokenEnv, Map<String, String> credentialHeaders, OAuth oauth) {
     public static final String CALLBACK_PREFIX = "/api/workbench/mcp/oauth/callback/";
+    static final String CLIENT_ID_REQUIRED = "复制回调 URI，填入服务已注册的公有应用 Client ID 后再授权";
 
     public enum Authentication {
         NONE, HOST_CREDENTIALS, OAUTH
@@ -26,9 +27,17 @@ public record McpConnectionSettings(String id, boolean enabled, URI url, boolean
             if (registration == null) {
                 throw invalid("请选择 OAuth 客户端注册方式");
             }
-            if (registration == Registration.PRE_REGISTERED
-                    && (issuer == null || clientId == null || !clientId.matches("[!-~]{1,512}"))) {
-                throw invalid("预注册公有客户端必须配置授权服务器 issuer 和 Client ID");
+            String registeredId = clientId;
+            if (registration == Registration.PRE_REGISTERED) {
+                if (issuer == null) {
+                    throw invalid("预注册公有客户端必须配置授权服务器 issuer");
+                }
+                // 旧验收配置里的占位值和空白字段都表示尚未配置 Application ID。
+                if (clientId == null || clientId.isBlank() || "replace-in-workbench".equals(clientId.trim())) {
+                    registeredId = null;
+                } else if (!clientId.matches("[!-~]{1,512}")) {
+                    throw invalid("Client ID 必须为 1 到 512 个可见 ASCII 字符");
+                }
             }
             if (registration == Registration.DYNAMIC && clientId != null) {
                 throw invalid("动态注册连接由服务端分配 Client ID");
@@ -44,8 +53,12 @@ public record McpConnectionSettings(String id, boolean enabled, URI url, boolean
             if (!"127.0.0.1".equals(host) && !"localhost".equals(host)) {
                 throw invalid("OAuth 回调主机必须为 127.0.0.1 或 localhost");
             }
-            return new OAuth(registration, clientId, issuer,
+            return new OAuth(registration, registeredId, issuer,
                     scopes == null ? List.of() : scopes.stream().distinct().sorted().toList(), host);
+        }
+
+        boolean needsClientId() {
+            return registration == Registration.PRE_REGISTERED && clientId == null;
         }
 
         URI callback(String id, URI issuer, int port) {

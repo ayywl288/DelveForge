@@ -136,6 +136,9 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     public URI authorize(String id, String revision, int callbackPort) {
         Server server = oauthServer(id, revision);
+        if (server.oauth().needsClientId()) {
+            throw invalid(McpConnectionSettings.CLIENT_ID_REQUIRED);
+        }
         try {
             return oauth.begin(server, callbackPort, () -> challenge(server));
         } catch (McpOAuthFailure failure) {
@@ -143,13 +146,9 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
     }
 
-    public boolean finishAuthorization(String id, URI redirect, String state, String issuer, String code,
-            boolean denied) {
-        try {
-            return oauth.finish(id, redirect, state, issuer, code, denied);
-        } catch (McpOAuthFailure failure) {
-            return false;
-        }
+    public McpAuthorizationResult finishAuthorization(String id, URI redirect, String state, String issuer,
+            String code, boolean denied) {
+        return oauth.finish(id, redirect, state, issuer, code, denied);
     }
 
     public void disconnect(String id, String revision) {
@@ -223,6 +222,11 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             boolean configured = configured(server);
             if (!server.enabled()) {
                 reports.put(server.id(), unavailable(server, configured, McpConnectionState.DISABLED, "连接未启用"));
+                continue;
+            }
+            if (server.oauth() != null && server.oauth().needsClientId()) {
+                reports.put(server.id(), unavailable(server, false, McpConnectionState.NEEDS_CLIENT_ID,
+                        McpConnectionSettings.CLIENT_ID_REQUIRED));
                 continue;
             }
             if (!configured) {
@@ -301,7 +305,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     private boolean configured(Server server) {
         if (server.oauth() != null) {
-            return true;
+            return !server.oauth().needsClientId();
         }
         try {
             configuration.credentials(server);
