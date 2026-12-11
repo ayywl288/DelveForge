@@ -125,7 +125,7 @@ final class WorkbenchStreams implements WorkbenchChanges, AutoCloseable {
             synchronized (this) {
                 if (!closed) {
                     if (writer == null) {
-                        writer = Thread.ofPlatform().daemon().name("workbench-sse").start(() -> drain(feed, output));
+                        writer = Thread.ofVirtual().name("workbench-sse").start(() -> drain(feed, output));
                     }
                     return;
                 }
