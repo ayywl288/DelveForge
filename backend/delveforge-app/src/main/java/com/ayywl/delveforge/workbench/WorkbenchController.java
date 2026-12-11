@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -175,13 +176,16 @@ public final class WorkbenchController {
 
     @PostMapping("/conversations/{id}/messages")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public Workbench.Ack receive(@PathVariable String id, @RequestBody Message input) {
-        return agent.receive(id, input.requestId(), input.text(), input.requestLimit(), input.selectedSkillIds());
+    public Workbench.Ack receive(@PathVariable String id, @RequestBody Message input,
+            @RequestHeader(name = CapabilityController.SESSION_HEADER, required = false) String browserSession) {
+        return agent.receive(id, input.requestId(), input.text(), input.requestLimit(), input.selectedSkillIds(),
+                browserSession);
     }
 
     @PostMapping("/conversations/{id}/continue")
-    public Map<String, String> resume(@PathVariable String id, @RequestBody(required = false) Continue options) {
-        return Map.of("id", agent.start(id, options == null ? null : options.requestLimit()));
+    public Map<String, String> resume(@PathVariable String id, @RequestBody(required = false) Continue options,
+            @RequestHeader(name = CapabilityController.SESSION_HEADER, required = false) String browserSession) {
+        return Map.of("id", agent.start(id, options == null ? null : options.requestLimit(), browserSession));
     }
 
     @PostMapping("/runs/{id}/stop")

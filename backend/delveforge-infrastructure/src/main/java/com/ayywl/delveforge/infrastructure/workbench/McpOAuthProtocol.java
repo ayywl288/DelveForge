@@ -124,12 +124,13 @@ final class McpOAuthProtocol {
             throw incompatible("MCP 资源返回了无效的 scope");
         }
         if (scopes.isEmpty()) {
-            scopes.addAll(scopes(challenge.get("scope")));
-            if (!resourceScopes.isEmpty()) {
-                scopes.retainAll(resourceScopes);
-                if (scopes.isEmpty()) {
-                    scopes.addAll(resourceScopes);
+            if (challenge.containsKey("scope")) {
+                scopes.addAll(scopes(challenge.get("scope")));
+                if (!resourceScopes.isEmpty() && !resourceScopes.containsAll(scopes)) {
+                    throw incompatible("MCP 认证挑战与资源元数据的 scope 不一致，连接已暂停，请联系服务提供方");
                 }
+            } else {
+                scopes.addAll(resourceScopes);
             }
         }
         List<String> serverScopes = strings(authorizationServer, "scopes_supported");
@@ -320,10 +321,7 @@ final class McpOAuthProtocol {
         if (!"Bearer".equalsIgnoreCase(text(document, "token_type"))) {
             throw tokenResponse(McpAuthorizationResult.TOKEN_TYPE_INVALID);
         }
-        String access = text(document, "access_token");
-        if (access == null || access.length() > 16384 || !access.matches("[A-Za-z0-9._~+/-]+=*")) {
-            throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_INVALID);
-        }
+        String access = accessToken(document);
         String refresh = text(document, "refresh_token");
         if (document.has("refresh_token") && (refresh == null || !refresh.matches("[!-~]{1,16384}"))) {
             throw tokenResponse(McpAuthorizationResult.REFRESH_TOKEN_INVALID);
@@ -360,6 +358,24 @@ final class McpOAuthProtocol {
             throw tokenResponse(McpAuthorizationResult.TOKEN_RESPONSE_INVALID, "OAuth 响应包含无效的 scope");
         }
         return new Tokens(access, refresh, expiry, grantedScopes);
+    }
+
+    private static String accessToken(JsonNode document) {
+        JsonNode field = document.get("access_token");
+        if (field == null) {
+            throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_MISSING);
+        }
+        if (!field.isTextual()) {
+            throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_TYPE);
+        }
+        String access = field.textValue();
+        if (access.isEmpty() || access.length() > 16384) {
+            throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_LENGTH);
+        }
+        if (!access.matches("[A-Za-z0-9._~+/-]+=*")) {
+            throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_FORMAT);
+        }
+        return access;
     }
 
     private JsonNode document(HttpResponse<byte[]> response) {

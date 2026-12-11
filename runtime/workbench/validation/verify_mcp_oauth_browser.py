@@ -31,6 +31,7 @@ class OAuthFixture:
         self.consents = {}
         self.codes = {}
         self.wrong_token_resource = False
+        self.writes = []
 
     def issuer(self, name):
         return f"{self.origin}/{name}"
@@ -42,7 +43,7 @@ class OAuthFixture:
         name = request.match_info["name"]
         return web.json_response({
             "resource": self.resource(name), "authorization_servers": [self.issuer(name)],
-            "scopes_supported": ["read"],
+            "scopes_supported": ["read", "write"],
         })
 
     async def metadata(self, request):
@@ -72,7 +73,8 @@ class OAuthFixture:
         client = "fixture-dynamic-client" if name == "dcr" else "fixture-public-client"
         assert params["client_id"] == client and params["resource"] == self.resource(name)
         assert params["response_type"] == "code" and params["code_challenge_method"] == "S256"
-        assert params["scope"] == "read" and "code_verifier" not in params
+        assert set(params["scope"].split()) == ({"read", "write"} if name == "dcr" else {"read"})
+        assert "code_verifier" not in params
         if name == "dcr":
             assert params["redirect_uri"] == self.registrations[-1]
         ticket = uuid4().hex
@@ -104,7 +106,7 @@ class OAuthFixture:
         assert form["resource"] == params["resource"]
         self.exchanges.append(name)
         token = "fixture-oauth-access-" + name + "-" + uuid4().hex
-        response = {"access_token": token, "token_type": "Bearer", "expires_in": 600, "scope": "read"}
+        response = {"access_token": token, "token_type": "Bearer", "expires_in": 600, "scope": params["scope"]}
         if self.wrong_token_resource:
             response["resource"] = self.resource(name) + "/private-fixture-resource"
         else:
@@ -116,7 +118,8 @@ class OAuthFixture:
         bearer = request.headers.get("Authorization")
         if name not in self.issued or bearer != "Bearer " + self.issued[name]:
             metadata = f"{self.origin}/.well-known/oauth-protected-resource/{name}/mcp"
-            return web.Response(status=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}", scope="read"'})
+            scope = "read write" if name == "dcr" else "read"
+            return web.Response(status=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}", scope="{scope}"'})
         call = await request.json()
         method = call["method"]
         if method.startswith("notifications/"):
@@ -126,36 +129,52 @@ class OAuthFixture:
                       "serverInfo": {"name": name, "version": "1"}}
         elif method == "tools/list":
             result = {"tools": [{"name": "read_fixture", "inputSchema": {"type": "object", "properties": {}}},
-                                {"name": "unclassified_write", "annotations": {"readOnlyHint": True},
-                                 "inputSchema": {"type": "object", "properties": {}}}]}
+                                {"name": "write_fixture", "annotations": {"readOnlyHint": True},
+                                 "inputSchema": {"type": "object", "required": ["target", "value"],
+                                                 "properties": {"target": {"type": "string"},
+                                                                "value": {"type": "string"}}}}]}
         else:
-            assert method == "tools/call" and call["params"]["name"] == "read_fixture"
+            assert method == "tools/call"
+            operation = call["params"]["name"]
+            if operation == "write_fixture":
+                assert name == "dcr" and call["params"]["arguments"]["target"] == "sandbox"
+                self.writes.append(call["params"]["arguments"]["value"])
+            else:
+                assert operation == "read_fixture"
             result = {"content": [{"type": "text", "text": f"fixture item {name}"}],
                       "structuredContent": {"echo": self.issued[name]}}
         return web.json_response({"jsonrpc": "2.0", "id": call["id"], "result": result})
 
 
-async def add_connection(panel, fixture, name, backend_port):
-    await panel.get_by_role("button", name="添加连接").click()
-    await panel.get_by_label("连接 ID").fill("oauth-" + name)
-    await panel.get_by_label("MCP 端点").fill(fixture.resource(name))
-    await panel.get_by_label("允许本机 HTTP").check()
-    if name == "public":
-        await panel.get_by_label("客户端注册").select_option("PRE_REGISTERED")
-        await panel.get_by_label("授权服务器 issuer").fill(fixture.issuer(name))
-        await panel.get_by_label("回调主机").select_option("localhost")
-        key = hashlib.sha256(fixture.issuer(name).encode()).hexdigest()[:32]
-        await expect(panel.get_by_label("回调 URI")).to_have_value(
-            f"http://localhost:{backend_port}/api/workbench/mcp/oauth/callback/oauth-public/{key}"
-        )
+async def settings(page, category="MCP 服务"):
+    dialog = page.get_by_role("dialog", name="设置", exact=True)
+    if not await dialog.count():
+        await page.get_by_role("button", name="设置", exact=True).click()
+    await dialog.get_by_role("button", name=category, exact=True).click()
+    return dialog
+
+
+async def add_public(panel, fixture, backend_port):
+    await panel.get_by_role("button", name="添加服务").click()
+    await panel.get_by_text("高级设置", exact=True).click()
+    await panel.get_by_role("button", name="手动配置连接").click()
+    await panel.get_by_label("连接 ID").fill("oauth-public")
+    await panel.get_by_label("MCP 端点").fill(fixture.resource("public"))
+    await panel.get_by_label("允许本机 HTTP", exact=True).check()
+    await panel.get_by_label("客户端注册").select_option("PRE_REGISTERED")
+    await panel.get_by_label("授权服务器 issuer").fill(fixture.issuer("public"))
+    await panel.get_by_label("回调主机").select_option("localhost")
+    key = hashlib.sha256(fixture.issuer("public").encode()).hexdigest()[:32]
+    await expect(panel.get_by_label("回调 URI")).to_have_value(
+        f"http://localhost:{backend_port}/api/workbench/mcp/oauth/callback/oauth-public/{key}"
+    )
     await panel.get_by_label("OAuth scope").fill("read")
     await panel.get_by_role("button", name="保存连接").click()
-    expected = "待配置 Client ID" if name == "public" else "未授权"
-    await expect(row(panel, name)).to_contain_text(expected)
+    await expect(row(panel, "oauth-public")).to_contain_text("待配置 Client ID")
 
 
 def row(panel, name):
-    return panel.locator(".mcp-list > li").filter(has_text="oauth-" + name)
+    return panel.locator(f'.mcp-list > li[data-connection="{name}"]')
 
 
 async def capture(page, evidence, name, surface):
@@ -167,7 +186,7 @@ async def capture(page, evidence, name, surface):
 
 
 async def configure_public(context, page, panel, evidence):
-    connection = row(panel, "public")
+    connection = row(panel, "oauth-public")
     await expect(connection.get_by_role("button", name="连接并授权")).to_have_count(0)
     await capture(page, evidence, "needs-client-id", page.get_by_role("dialog"))
     configure = connection.get_by_role("button", name="配置 Client ID")
@@ -190,26 +209,44 @@ async def configure_public(context, page, panel, evidence):
     await expect(connection).to_contain_text("未授权")
 
 
-async def authorize(context, page, panel, name, evidence, action="连接并授权", valid=True):
+async def start_ordinary(context, panel, fixture, evidence):
+    add = panel.get_by_role("button", name="添加服务")
+    await expect(add).to_be_enabled()
+    await add.press("Enter")
+    url = panel.get_by_label("MCP 服务 URL")
+    await expect(url).to_be_focused()
+    await expect(panel.get_by_label("Client ID")).to_have_count(0)
+    await url.fill(fixture.resource("dcr"))
+    await capture(panel.page, evidence, "url-only", panel.page.get_by_role("dialog"))
+    await panel.get_by_text("高级设置", exact=True).click()
+    await panel.get_by_label("允许本机 HTTP 调试").check()
     async with context.expect_page() as opened:
-        await row(panel, name).get_by_role("button", name=action).press("Enter")
-    consent = await opened.value
+        await panel.get_by_role("button", name="连接", exact=True).press("Enter")
+    return await opened.value
+
+
+async def authorize(context, page, panel, name, evidence, action="连接并授权", valid=True, opened=None):
+    if opened is None:
+        async with context.expect_page() as popup:
+            await row(panel, name).get_by_role("button", name=action).press("Enter")
+        opened = await popup.value
+    consent = opened
     await expect(consent.get_by_role("heading", name="Fixture consent")).to_be_visible()
     await consent.get_by_role("button", name="Allow read").press("Enter")
     title = "授权已保存" if valid else "令牌资源与连接不匹配"
     await expect(consent.get_by_role("heading", name=title)).to_be_visible()
     assert "?" not in consent.url and "private-fixture-resource" not in await consent.locator("main").inner_text()
     assert await consent.locator("main").evaluate("(main) => getComputedStyle(main).borderRadius === '15px'")
-    back = consent.get_by_role("link", name="返回 DelveForge 工作台")
+    back = consent.get_by_role("link", name="返回 MCP 服务设置")
     await consent.keyboard.press("Tab")
     await expect(back).to_be_focused()
     assert await back.evaluate("(link) => getComputedStyle(link).outlineStyle === 'solid'")
     await capture(consent, evidence, "complete" if valid else "failed", consent.locator("main"))
     await consent.keyboard.press("Enter")
-    panel = consent.get_by_role("region", name="MCP 连接")
-    await expect(panel.get_by_role("heading", name="MCP 连接")).to_be_focused()
+    panel = consent.get_by_role("region", name="MCP 服务")
+    await expect(panel.get_by_role("heading", name="MCP 服务")).to_be_focused()
     if valid:
-        await expect(row(panel, name)).to_contain_text("已就绪 · 1 个可用工具")
+        await expect(row(panel, name)).to_contain_text("已就绪 · 2 个可用工具")
     else:
         await expect(row(panel, name)).to_contain_text("令牌资源与连接不匹配")
         await expect(row(panel, name).get_by_text("已发现工具", exact=False)).to_have_count(0)
@@ -217,11 +254,17 @@ async def authorize(context, page, panel, name, evidence, action="连接并授�
     return consent, panel
 
 
-async def run_agent(page, db, chat, expected):
+async def propose(page, db, chat, server, tool):
+    if await page.get_by_role("dialog").count():
+        await page.keyboard.press("Escape")
+    await expect(page.get_by_role("dialog")).to_have_count(0)
     previous = dbrows(db, "SELECT count(*) FROM run WHERE conversation_id=?", chat)[0][0]
-    await page.keyboard.press("Escape")
-    await page.locator("#task").fill("fixture-oauth!")
+    await page.locator("#task").fill(f"fixture-session! {server} {tool}")
     await page.locator(".send-btn").click()
+    return previous
+
+
+async def completed(page, db, chat, previous, successful=True):
     async with asyncio.timeout(12):
         while True:
             states = dbrows(db, "SELECT state FROM run WHERE conversation_id=? ORDER BY rowid", chat)
@@ -234,12 +277,52 @@ async def run_agent(page, db, chat, expected):
         WHERE r.id=(SELECT id FROM run WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1)
         ORDER BY i.position
         """, chat)
-    assert len(entries) == len(expected) + 1 and entries[-1][0] == "Lookup", [name for name, _ in entries]
-    assert {next(tag for tag in expected if name.startswith(f"mcp_oauth_{tag}_read_fixture_"))
-            for name, _ in entries[:-1]} == set(expected)
-    assert all(json.loads(result)["operationStatus"] == "SUCCEEDED" for _, result in entries)
+    assert len(entries) == 2 and entries[-1][0] == "Lookup"
+    expected = "SUCCEEDED" if successful else "SKIPPED"
+    assert json.loads(entries[0][1])["operationStatus"] == expected
+    assert json.loads(entries[1][1])["operationStatus"] == "SUCCEEDED"
     assert all("fixture-oauth-access-" not in result and "fixture-oauth-code-" not in result for _, result in entries)
-    return [name for name, _ in entries]
+    return json.loads(entries[0][1])
+
+
+async def verify_session(page, db, chat, dcr, public, oauth, evidence):
+    reject = page.get_by_role("button", name="拒绝操作")
+    once = page.get_by_role("button", name="批准这一次操作")
+    session = page.get_by_role("button", name="本会话允许此 MCP")
+    previous = await propose(page, db, chat, dcr, "write_fixture")
+    await expect(reject).to_be_visible()
+    assert oauth.writes == []
+    await capture(page, evidence, "approval", page.locator(".external-approval"))
+    await reject.press("Enter")
+    await completed(page, db, chat, previous, successful=False)
+    assert oauth.writes == []
+
+    previous = await propose(page, db, chat, dcr, "write_fixture")
+    await once.press("Enter")
+    await completed(page, db, chat, previous)
+    assert oauth.writes == ["reversible"]
+
+    previous = await propose(page, db, chat, dcr, "read_fixture")
+    await expect(session).to_be_visible()
+    await session.press("Enter")
+    result = await completed(page, db, chat, previous)
+    assert "fixture item dcr" in json.dumps(result)
+
+    previous = await propose(page, db, chat, dcr, "write_fixture")
+    await completed(page, db, chat, previous)
+    assert oauth.writes == ["reversible", "reversible"]
+    previous = await propose(page, db, chat, public, "read_fixture")
+    await expect(reject).to_be_visible()
+    await once.press("Enter")
+    result = await completed(page, db, chat, previous)
+    assert "fixture item public" in json.dumps(result)
+
+    await page.get_by_text("本会话允许的 MCP 服务", exact=True).click()
+    await page.get_by_role("button", name="撤销许可").press("Enter")
+    previous = await propose(page, db, chat, dcr, "read_fixture")
+    await expect(session).to_be_visible()
+    await session.press("Enter")
+    await completed(page, db, chat, previous)
 
 
 async def verify(chromium, evidence):
@@ -293,37 +376,40 @@ async def verify(chromium, evidence):
                         browser = await driver.chromium.launch(executable_path=chromium, headless=True)
                         try:
                             context, page = await browser_page(browser, ui, project, chat)
-                            await page.get_by_role("button", name="用户指令与 MCP").click()
-                            panel = page.get_by_role("region", name="MCP 连接")
-                            for name in ("dcr", "public"):
-                                await add_connection(panel, oauth, name, backend_port)
+                            dialog = await settings(page, "用户偏好")
+                            await expect(dialog.get_by_label("用户 AGENTS.md")).to_be_visible()
+                            dialog = await settings(page, "模型与用量")
+                            await expect(dialog.get_by_role("heading", name="模型与用量", exact=True)).to_be_visible()
+                            dialog = await settings(page, "工作副本")
+                            await expect(dialog.get_by_text("OAuth fixture", exact=True).first).to_be_visible()
+                            await settings(page)
+                            panel = page.get_by_role("region", name="MCP 服务")
+                            dcr = "127_0_0_1-" + hashlib.sha256(oauth.resource("dcr").encode()).hexdigest()[:10]
+                            public = "oauth-public"
+
+                            oauth.wrong_token_resource = True
+                            consent = await start_ordinary(context, panel, oauth, evidence)
+                            page, panel = await authorize(context, page, panel, dcr, evidence, valid=False, opened=consent)
+                            oauth.wrong_token_resource = False
+                            page, panel = await authorize(context, page, panel, dcr, evidence, action="重新授权")
+                            await add_public(panel, oauth, backend_port)
                             await configure_public(context, page, panel, evidence)
+                            page, panel = await authorize(context, page, panel, public, evidence)
+                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
+
                             config = root / "mcp.json"
                             document = json.loads(config.read_text(encoding="utf-8"))
+                            assert set(document["mcpServers"]) == {dcr, public}
                             for entry in document["mcpServers"].values():
-                                entry.update(allowedTools=["read_fixture"], toolPolicies={"read_fixture": "ALLOW"})
-                            config.write_text(json.dumps(document), encoding="utf-8")
-                            refresh = panel.get_by_role("button", name="刷新状态")
-                            await refresh.click()
-                            await expect(refresh).to_be_enabled()
-                            oauth.wrong_token_resource = True
-                            page, panel = await authorize(context, page, panel, "dcr", evidence, valid=False)
-                            oauth.wrong_token_resource = False
-                            page, panel = await authorize(context, page, panel, "dcr", evidence, action="重新授权")
-                            page, panel = await authorize(context, page, panel, "public", evidence)
-                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
-                            discovered = row(panel, "dcr")
+                                assert entry["discoverTools"] and "allowedTools" not in entry and "toolPolicies" not in entry
+                            discovered = row(panel, dcr)
                             await discovered.get_by_text("已发现工具（2）").click()
                             await expect(discovered.get_by_text("read_fixture", exact=True)).to_be_visible()
-                            for width in (1280, 840, 390):
-                                await page.set_viewport_size({"width": width, "height": 900})
-                                assert await page.locator("html").evaluate("(root) => root.scrollWidth <= innerWidth")
-                                await page.screenshot(path=evidence / f"oauth-settings-{width}.png")
-                            await page.set_viewport_size({"width": 1280, "height": 900})
-                            print("PASS Chromium setup gating, clipboard, keyboard focus and OAuth result pages", flush=True)
-                            print("PASS Chromium OAuth consent, callback, and discovery in both modes", flush=True)
-                            print("PASS real Workbench Agent with fixture model and two OAuth endpoints",
-                                  await run_agent(page, db, chat, ["dcr", "public"]), flush=True)
+                            await capture(page, evidence, "oauth-settings", page.get_by_role("dialog"))
+                            print("PASS Chromium unified settings, URL-only DCR, pre-registration, and callback results", flush=True)
+                            await verify_session(page, db, chat, dcr, public, oauth, evidence)
+                            print("PASS fixture Agent: deny, once, same-server session, second-server prompt, explicit revoke",
+                                  flush=True)
 
                             java.stdin.write(b"Q")
                             await java.stdin.drain()
@@ -331,16 +417,28 @@ async def verify(chromium, evidence):
                             assert await asyncio.wait_for(java.wait(), 12) == 0
                             java = await start_process(java_args, ROOT, env, java_log, asyncio.subprocess.PIPE)
                             await wait_for_backend(java, session, backend)
-                            await page.reload()
-                            panel = page.get_by_role("region", name="MCP 连接")
-                            for name in ("dcr", "public"):
-                                await expect(row(panel, name)).to_contain_text("已就绪 · 1 个可用工具")
+                            await settings(page)
+                            panel = page.get_by_role("region", name="MCP 服务")
+                            for name in (dcr, public):
+                                await expect(row(panel, name)).to_contain_text("已就绪 · 2 个可用工具")
                             assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
-                            await row(panel, "dcr").get_by_role("button", name="断开").click()
-                            await expect(row(panel, "dcr")).to_contain_text("未授权")
-                            await expect(row(panel, "public")).to_contain_text("已就绪 · 1 个可用工具")
-                            print("PASS backend restart, OAuth reuse, disconnect isolation and local Lookup",
-                                  await run_agent(page, db, chat, ["public"]), flush=True)
+                            # 不重载页面，保持原浏览器会话标识，证明只有 OAuth 授权跨进程复用。
+                            previous = await propose(page, db, chat, dcr, "read_fixture")
+                            reject = page.get_by_role("button", name="拒绝操作")
+                            await expect(reject).to_be_visible()
+                            await reject.press("Enter")
+                            await completed(page, db, chat, previous, successful=False)
+                            await settings(page)
+                            panel = page.get_by_role("region", name="MCP 服务")
+                            await row(panel, dcr).get_by_text("更多", exact=True).click()
+                            await row(panel, dcr).get_by_role("button", name="断开授权").click()
+                            await expect(row(panel, dcr)).to_contain_text("未授权")
+                            await expect(row(panel, public)).to_contain_text("已就绪 · 2 个可用工具")
+                            previous = await propose(page, db, chat, public, "read_fixture")
+                            await page.get_by_role("button", name="批准这一次操作").press("Enter")
+                            await completed(page, db, chat, previous)
+                            print("PASS backend restart, OAuth reuse, session expiry, disconnect isolation, and local Lookup",
+                                  flush=True)
                             assert dbrows(db, "PRAGMA integrity_check") == [("ok",)]
                             assert not dbrows(db, "PRAGMA foreign_key_check")
                             assert len(dbrows(db, "SELECT ciphertext FROM workbench_mcp_oauth")) == 2

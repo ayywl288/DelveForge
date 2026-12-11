@@ -1,0 +1,58 @@
+/* Hallmark · app screen · 工作台配色，分类独立于编辑操作。 */
+.wb-dialog.settings-dialog {
+    width: min(880px, calc(100% - 24px));
+    box-shadow: none;
+}
+.settings-dialog > .dialog-body { padding: 0; }
+
+.settings-layout {
+    display: grid;
+    grid-template-columns: 176px minmax(0, 1fr);
+    min-height: min(520px, 72dvh);
+}
+
+.settings-categories {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 16px 12px;
+    border-inline-end: 1px solid var(--line);
+    background: var(--rail);
+}
+
+.settings-categories button {
+    justify-content: flex-start;
+    min-height: 44px;
+    border-color: transparent;
+    background: transparent;
+}
+
+.settings-categories button[aria-current="page"] {
+    background: var(--canvas);
+    border-color: var(--line);
+    font-weight: 650;
+}
+
+.settings-dialog :is(button, input, textarea, select, summary, a):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.settings-dialog button:active:enabled { border-color: var(--accent); }
+.settings-content { min-width: 0; padding: 20px 24px 24px; }
+.settings-content > h3 { margin: 0 0 16px; font-size: 19px; overflow-wrap: anywhere; }
+.settings-project { margin: -4px 0 16px; color: var(--muted); overflow-wrap: anywhere; }
+.user-instructions textarea { width: 100%; resize: vertical; }
+
+@media (max-width: 620px) {
+    .settings-layout { grid-template-columns: minmax(0, 1fr); min-height: auto; }
+    .settings-categories {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        padding: 8px 12px;
+        border-inline-end: 0;
+        border-bottom: 1px solid var(--line);
+    }
+
+    .settings-content { padding: 16px; }
+}

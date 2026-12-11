@@ -398,8 +398,9 @@ async def mcp_settings_and_approval(browser, url, session, loop, db):
     chat = (await api(session, url, f"/projects/{project}/conversations", {"title": "configured MCP"}))["id"]
     context, page = await browser_page(browser, url, project, chat)
     try:
-        await page.get_by_role("button", name="用户指令与 MCP").click()
-        panel = page.get_by_role("region", name="MCP 连接")
+        await page.get_by_role("button", name="设置", exact=True).click()
+        await page.get_by_role("button", name="MCP 服务", exact=True).click()
+        panel = page.get_by_role("region", name="MCP 服务")
         await expect(panel.get_by_text("github-issues", exact=True)).to_be_visible()
         await expect(panel.get_by_text("fixture-second", exact=True)).to_be_visible()
         await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()

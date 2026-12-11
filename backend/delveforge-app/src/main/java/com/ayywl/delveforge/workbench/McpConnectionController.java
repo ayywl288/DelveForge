@@ -53,11 +53,21 @@ public final class McpConnectionController {
         return ResponseEntity.noContent().build();
     }
 
+    @PostMapping("/connections/connect")
+    public ResponseEntity<?> connect(@RequestParam URI url, @RequestParam String configRevision,
+            @RequestParam(defaultValue = "false") boolean allowLoopbackHttp, HttpServletRequest request) {
+        try {
+            return redirectToAuthorization(mcp.connect(url, configRevision, allowLoopbackHttp, request.getLocalPort()));
+        } catch (WorkbenchRejection failure) {
+            return page(HttpStatus.BAD_REQUEST, false, "无法连接 MCP 服务", failure.getMessage());
+        }
+    }
+
     @PostMapping("/connections/{id}/authorize")
     public ResponseEntity<?> authorize(@PathVariable String id, @RequestParam String revision,
             HttpServletRequest request) {
         try {
-            return redirect(mcp.authorize(id, revision, request.getLocalPort()));
+            return redirectToAuthorization(mcp.authorize(id, revision, request.getLocalPort()));
         } catch (WorkbenchRejection failure) {
             return page(HttpStatus.BAD_REQUEST, false, "无法开始授权", failure.getMessage());
         }
@@ -109,6 +119,14 @@ public final class McpConnectionController {
                 .header("Referrer-Policy", "no-referrer").build();
     }
 
+    private URI workbench() {
+        return URI.create("http://127.0.0.1:" + uiPort + "/?settings=mcp");
+    }
+
+    private ResponseEntity<Void> redirectToAuthorization(URI location) {
+        return redirect(location == null ? workbench() : location);
+    }
+
     private ResponseEntity<String> page(HttpStatus status, boolean saved, String title, String detail) {
         String safeTitle = HtmlUtils.htmlEscape(title);
         String html = """
@@ -125,11 +143,11 @@ public final class McpConnectionController {
                         <header>DelveForge</header>
                         <h1 id="oauth-result-title">%s</h1>
                         <p>%s</p>
-                        <a href="http://127.0.0.1:%d/?panel=mcp">返回 DelveForge 工作台</a>
+                        <a href="%s">返回 MCP 服务设置</a>
                     </main>
                 </body>
                 </html>
-                """.formatted(safeTitle, saved ? "saved" : "failed", safeTitle, HtmlUtils.htmlEscape(detail), uiPort);
+                """.formatted(safeTitle, saved ? "saved" : "failed", safeTitle, HtmlUtils.htmlEscape(detail), workbench());
         return ResponseEntity.status(status).contentType(HTML).cacheControl(CacheControl.noStore())
                 .header("Referrer-Policy", "no-referrer")
                 .header("Content-Security-Policy",

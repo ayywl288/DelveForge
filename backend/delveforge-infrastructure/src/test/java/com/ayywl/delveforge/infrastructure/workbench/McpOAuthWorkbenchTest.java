@@ -1,5 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.McpApprovalSessions;
+import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
@@ -178,7 +180,10 @@ class McpOAuthWorkbenchTest {
     void rejectsInvalidTokenFieldsWithDistinctSafeReasonsAndNoGrant() throws Exception {
         var cases = Map.of(
                 "token_type", McpAuthorizationResult.TOKEN_TYPE_INVALID,
-                "access_token", McpAuthorizationResult.ACCESS_TOKEN_INVALID,
+                "access_token", McpAuthorizationResult.ACCESS_TOKEN_FORMAT,
+                "missing_access_field", McpAuthorizationResult.ACCESS_TOKEN_MISSING,
+                "numeric_access_field", McpAuthorizationResult.ACCESS_TOKEN_TYPE,
+                "oversized_access_field", McpAuthorizationResult.ACCESS_TOKEN_LENGTH,
                 "refresh_token", McpAuthorizationResult.REFRESH_TOKEN_INVALID,
                 "resource", McpAuthorizationResult.TOKEN_RESOURCE_MISMATCH);
         for (var entry : cases.entrySet()) {
@@ -187,16 +192,103 @@ class McpOAuthWorkbenchTest {
             assertEquals(entry.getValue(), callback.result(manager, "alpha"));
             assertEquals(McpAuthorizationResult.INVALID_CALLBACK, callback.result(manager, "alpha"));
             var status = server("alpha");
-            assertEquals(McpConnectionState.INVALID_CONFIGURATION, status.state());
+            assertEquals(McpConnectionState.AUTHORIZATION_FAILED, status.state());
             assertTrue(status.reason().contains(entry.getValue().title()));
             assertFalse(status.reason().contains("private"));
             assertFalse(status.ready());
             assertTrue(status.discoveredTools().isEmpty());
         }
-        assertEquals(4, alpha.exchanges.get());
+        assertEquals(cases.size(), alpha.exchanges.get());
         alpha.tokenMode = "";
         assertTrue(begin(alpha).finish(manager, "alpha"));
         assertEquals(McpConnectionState.READY, server("alpha").state());
+    }
+
+    @Test
+    void connectsFromUrlWithDcrAndAutomaticAskToolsWithoutChangingLegacyPolicy() throws Exception {
+        alpha.challengeScope = "read";
+        URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+        String id = manager.status().servers().stream().map(McpClientManager.ServerStatus::id)
+                .filter(candidate -> candidate.startsWith("127_")).findFirst().orElseThrow();
+        assertTrue(alpha.consent(login).finish(manager, id));
+        assertEquals(McpConnectionState.READY, server(id).state());
+        assertEquals(RunCapabilities.ExecutionPolicy.ASK, tool(id, UNKNOWN).policy());
+        assertEquals(RunCapabilities.ExecutionPolicy.ASK, tool(id, READ).policy());
+        assertEquals(RunCapabilities.ExecutionPolicy.ALLOW, tool("public", READ).policy());
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(tool(id, READ), arguments()));
+
+        URI anonymous = manager.connect(fixture.url("/public"), manager.status().configRevision(), true, CALLBACK_PORT);
+        assertEquals(null, anonymous);
+        assertEquals(2, manager.discover().stream().map(RemoteTool::server)
+                .filter(candidate -> candidate.startsWith("127_")).distinct().count());
+    }
+
+    @Test
+    void sessionSignatureSurvivesSameGrantRefreshAndRejectsRevocationBeforeDispatch() throws Exception {
+        alpha.challengeScope = "read";
+        URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+        String id = manager.status().servers().stream().map(McpClientManager.ServerStatus::id)
+                .filter(candidate -> candidate.startsWith("127_")).findFirst().orElseThrow();
+        assertTrue(alpha.consent(login).finish(manager, id));
+        var frozen = new RunCapabilities("", List.of(), manager.discover());
+        var write = tool(id, WRITE);
+        var before = manager.sessionScope(write, frozen);
+        var approval = manager.approval(write, arguments(), frozen);
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        var revokedAtSend = new RemoteTools.SessionPermit(before.version(), () -> checks.incrementAndGet() == 1);
+        assertThrows(RemoteTools.NotDispatched.class,
+                () -> manager.executeSessionApproved(write, arguments(), approval, revokedAtSend));
+        assertEquals(0, alpha.writes.get());
+        assertEquals(2, checks.get());
+
+        clock.advance(100);
+        assertEquals(before, manager.sessionScope(write, frozen));
+        assertEquals(1, alpha.refreshes.get());
+        manager.executeSessionApproved(write, arguments(), approval,
+                new RemoteTools.SessionPermit(before.version(), () -> true));
+        assertEquals(1, alpha.writes.get());
+
+        alpha.toolDescription = " revised";
+        assertThrows(WorkbenchRejection.class, () -> manager.sessionScope(write, frozen));
+        assertFalse(manager.sessionScopeCurrent(id, before.version()));
+        assertThrows(RemoteTools.NotDispatched.class, () -> manager.executeSessionApproved(write, arguments(),
+                approval, new RemoteTools.SessionPermit(before.version(), () -> true)));
+        assertEquals(1, alpha.writes.get());
+    }
+
+    @Test
+    void sessionPermitsExpireEndAndNeverCoverUnpinnedTools() {
+        var sessions = new McpApprovalSessions(clock);
+        var first = new RemoteTool("fixture", "first",
+                new com.ayywl.delveforge.application.agent.AgentProtocol.ToolSpec("first", "Read", "{}"),
+                "revision", RunCapabilities.ExecutionPolicy.ASK);
+        var second = new RemoteTool("fixture", "second",
+                new com.ayywl.delveforge.application.agent.AgentProtocol.ToolSpec("second", "Read", "{}"),
+                "revision", RunCapabilities.ExecutionPolicy.ASK);
+        String client = java.util.UUID.randomUUID().toString();
+        var granted = new RemoteTools.SessionScope("fixture", "catalogue", Set.of(first));
+        var live = new RemoteTools.SessionScope("fixture", "catalogue", Set.of(first, second));
+        sessions.bind("run", "conversation", client);
+        sessions.grant("run", "conversation", client, granted);
+        var permit = sessions.permit("run", "conversation", first, live).orElseThrow();
+        assertTrue(permit.active().getAsBoolean());
+        assertTrue(sessions.permit("run", "conversation", second, live).isEmpty());
+        clock.advance(1801);
+        assertFalse(permit.active().getAsBoolean());
+        sessions.bind("next", "conversation", client);
+        assertTrue(sessions.permit("next", "conversation", first, live).isEmpty());
+        sessions.grant("next", "conversation", client, granted);
+        var replacement = sessions.permit("next", "conversation", first, live).orElseThrow();
+        sessions.end(client);
+        assertFalse(replacement.active().getAsBoolean());
+    }
+
+    @Test
+    void staleChallengeScopeCannotFallBackToBroaderMetadata() {
+        assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT));
+        assertEquals(0, alpha.registrations.get());
+        assertEquals(0, alpha.exchanges.get());
     }
 
     @Test

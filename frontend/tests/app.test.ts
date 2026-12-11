@@ -9,7 +9,10 @@ const feed = { messages: [], runs: [{ id: 'r1', state: 'RUNNING', requests: 1, a
 const settings = { model: { adapter: '测试适配器', endpoint: 'https://example.org', requestedModel: 'fixture-model', thinking: 'HIGH' },
     contextWindowTokens: 10000, responseTokens: 500, commandSeconds: 30, defaultRequestLimit: 96 }
 const dispose: (() => void)[] = []
-afterEach(() => dispose.splice(0).forEach(f => f()))
+afterEach(() => {
+    dispose.splice(0).forEach(f => f())
+    window.history.replaceState(null, '', '/')
+})
 
 async function settle() { for (let i = 0; i < 18; i++) { await Promise.resolve(); await nextTick() } }
 function mount(post?: (url: string, body: Record<string, string>) => unknown, narrow = false, currentFeed: object = feed) {
@@ -27,11 +30,21 @@ function mount(post?: (url: string, body: Record<string, string>) => unknown, na
     return { root, fetcher }
 }
 
+async function openSetting(root: HTMLElement, label: string) {
+    root.querySelector<HTMLButtonElement>('button[aria-label="设置"]')!.click()
+    await settle()
+    const category = [...root.querySelectorAll<HTMLButtonElement>('.settings-categories button')]
+        .find(button => button.textContent === label)
+    expect(category).toBeDefined()
+    category!.click()
+    await settle()
+}
+
 it('刷新只恢复选中的项目和对话，不触发 Run', async () => {
     localStorage.setItem('delveforge.workbench.selection', JSON.stringify(['p', 'c2']))
     const {root, fetcher} = mount(); await settle()
     expect(root.querySelector('h1')?.textContent).toBe('后续调整')
-    root.querySelector<HTMLButtonElement>('.workspace-btn')!.click(); await settle()
+    await openSetting(root, '工作副本')
     expect(root.querySelector('.file-path')?.textContent).toContain('D:\\projects\\p')
     root.querySelector<HTMLButtonElement>('dialog [aria-label="关闭"]')!.click(); await settle()
     const status = root.querySelector<HTMLElement>('.state-chip')!
@@ -40,7 +53,7 @@ it('刷新只恢复选中的项目和对话，不触发 Run', async () => {
     expect(status.tabIndex).toBe(-1)
     status.click(); await settle()
     expect(root.querySelector('dialog')).toBeNull()
-    root.querySelector<HTMLButtonElement>('.model-button')!.click(); await settle()
+    await openSetting(root, '模型与用量')
     const details = root.querySelector('dialog')!.textContent
     expect(details).toContain('每个项目 1 个，工作台最多 2 个')
     expect(details).toContain('fixture-model')
@@ -51,7 +64,7 @@ it('刷新只恢复选中的项目和对话，不触发 Run', async () => {
 it('工作副本面板向所选项目请求打开目录，并呈现操作错误', async () => {
     const { root, fetcher } = mount(() => { throw Error('无法打开文件夹') })
     await settle()
-    root.querySelector<HTMLButtonElement>('.workspace-btn')!.click(); await settle()
+    await openSetting(root, '工作副本')
     root.querySelector<HTMLButtonElement>('dialog .button-row .primary')!.click(); await settle()
     expect(fetcher).toHaveBeenCalledWith('/api/workbench/projects/p/open', expect.objectContaining({ method: 'POST' }))
     expect(root.querySelector('dialog [role=alert]')?.textContent).toContain('无法打开文件夹')

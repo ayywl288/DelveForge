@@ -13,12 +13,20 @@ interface Approval {
     }
 }
 
+interface SessionAccess {
+    server: string
+    toolCount: number
+    expiresAt: string
+}
+
 type Outcome = 'EXECUTED' | 'NOT_EXECUTED'
 
 const props = defineProps<{ conversation: string; run?: string }>()
 const emit = defineEmits<{ waiting: [value: boolean] }>()
 const approval = ref<Approval>()
 const unresolved = ref<Approval[]>([])
+const sessionAllowed = ref(false)
+const sessions = ref<SessionAccess[]>([])
 const busy = ref(false), error = ref('')
 const notice = ref('')
 const path = '/conversations/' + encodeURIComponent(props.conversation) + '/external-approval'
@@ -26,11 +34,14 @@ let mounted = true
 
 onMounted(async () => {
     try {
-        const { approval: current, unresolved: unknown = [] } = await request<{
-            approval: Approval | null; unresolved: Approval[]
+        const status = await request<{
+            approval: Approval | null; unresolved: Approval[]; sessionAllowed: boolean; sessions: SessionAccess[]
         }>(path)
         if (!mounted) return
-        unresolved.value = unknown
+        unresolved.value = status.unresolved ?? []
+        sessionAllowed.value = status.sessionAllowed === true
+        sessions.value = status.sessions ?? []
+        const current = status.approval
         if (current && current.runId === props.run) {
             approval.value = current
             emit('waiting', true)
@@ -44,18 +55,34 @@ onUnmounted(() => {
     emit('waiting', false)
 })
 
-async function decide(approve: boolean) {
+async function decide(approve: boolean, forSession = false) {
     if (!approval.value || busy.value) return
     busy.value = true
     error.value = ''
     try {
-        await request(path + '/' + encodeURIComponent(approval.value.callId), { approve })
+        await request(path + '/' + encodeURIComponent(approval.value.callId), { approve, forSession })
         if (mounted) {
             approval.value = undefined
             emit('waiting', false)
         }
     } catch (failure) {
         if (mounted) error.value = failure instanceof Error ? failure.message : '审批提交失败'
+    } finally { busy.value = false }
+}
+
+async function revoke(server: string) {
+    if (busy.value) return
+    busy.value = true
+    error.value = ''
+    try {
+        await request('/conversations/' + encodeURIComponent(props.conversation) + '/mcp-session/'
+            + encodeURIComponent(server) + '/revoke', {})
+        if (mounted) {
+            sessions.value = sessions.value.filter(session => session.server !== server)
+            notice.value = '已撤销此服务的会话许可'
+        }
+    } catch (failure) {
+        if (mounted) error.value = failure instanceof Error ? failure.message : '无法撤销会话许可'
     } finally { busy.value = false }
 }
 
@@ -81,7 +108,7 @@ function formatArguments(value: string) {
 </script>
 
 <template>
-    <section v-if="approval || unresolved.length || error || notice" class="external-approval" aria-label="外部操作">
+    <section v-if="approval || unresolved.length || sessions.length || error || notice" class="external-approval" aria-label="外部操作">
         <p v-if="error" role="alert">{{ error }}</p>
         <p v-if="notice" role="status">{{ notice }}</p>
         <template v-if="approval">
@@ -96,11 +123,23 @@ function formatArguments(value: string) {
                 <summary>操作参数</summary>
                 <pre>{{ formatArguments(approval.action.arguments) }}</pre>
             </details>
-            <div class="form-actions">
+            <p v-if="sessionAllowed" id="mcp-session-warning" class="session-warning">
+                允许该服务用于当前对话的本次工作台会话。已固定的获准工具可直接写入外部服务，会话最长 30 分钟。
+            </p>
+            <div class="form-actions approval-actions">
                 <button type="button" :disabled="busy" @click="decide(false)">拒绝操作</button>
+                <button v-if="sessionAllowed" type="button" :disabled="busy" aria-describedby="mcp-session-warning"
+                    @click="decide(true, true)">本会话允许此 MCP</button>
                 <button type="button" class="primary" :disabled="busy" @click="decide(true)">批准这一次操作</button>
             </div>
         </template>
+        <details v-if="sessions.length" class="session-access">
+            <summary>本会话允许的 MCP 服务</summary>
+            <div v-for="session in sessions" :key="session.server" class="session-entry">
+                <span>{{ session.server }} · {{ session.toolCount }} 个工具</span>
+                <button type="button" :disabled="busy" @click="revoke(session.server)">撤销许可</button>
+            </div>
+        </details>
         <template v-if="unresolved.length">
             <h3>核对外部操作结果</h3>
             <p>请先独立核对远端。无法确认时保留待核对状态。</p>
@@ -123,7 +162,7 @@ function formatArguments(value: string) {
 .external-approval {
     padding: .75rem 1rem;
     margin-bottom: .65rem;
-    border: 1px solid var(--border, GrayText);
+    border: 1px solid var(--line);
     border-radius: .75rem;
     overflow-wrap: anywhere;
 }
@@ -131,5 +170,10 @@ function formatArguments(value: string) {
 .external-approval dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .15rem .65rem; }
 .external-approval dd { margin: 0; font-family: monospace; }
 .external-approval pre { max-height: 7rem; overflow: auto; margin: .25rem 0 .5rem; white-space: pre-wrap; }
-.unresolved-action { border-top: 1px solid var(--border, GrayText); padding-top: .5rem; margin-top: .5rem; }
+.approval-actions { flex-wrap: wrap; }
+.approval-actions button, .session-entry button { min-height: 44px; }
+.session-warning { padding: 8px; border-radius: 6px; background: var(--warn-bg); color: var(--warn); }
+.session-access summary { width: fit-content; cursor: pointer; }
+.session-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.unresolved-action { border-top: 1px solid var(--line); padding-top: .5rem; margin-top: .5rem; }
 </style>

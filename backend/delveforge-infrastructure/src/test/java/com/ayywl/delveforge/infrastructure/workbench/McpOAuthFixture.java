@@ -69,6 +69,8 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile String metadataMode = "";
         volatile String refreshMode = "";
         volatile String tokenMode = "";
+        volatile String toolDescription = "";
+        volatile String challengeScope = "read write";
         volatile URI foreign;
         volatile CountDownLatch initializeEntered = new CountDownLatch(0);
         volatile CountDownLatch initializeRelease = new CountDownLatch(0);
@@ -222,7 +224,10 @@ final class McpOAuthFixture implements AutoCloseable {
             }
             switch (tokenMode) {
                 case "token_type" -> tokens.remove("token_type");
-                case "access_token" -> tokens.put("access_token", "private fixture value");
+                case "access_token" -> tokens.put("access_token", ",");
+                case "missing_access_field" -> tokens.remove("access_token");
+                case "numeric_access_field" -> tokens.put("access_token", 17);
+                case "oversized_access_field" -> tokens.put("access_token", "x".repeat(16385));
                 case "refresh_token" -> tokens.put("refresh_token", "private fixture value");
                 case "resource" -> tokens.put("resource", resource() + "/private-fixture-value");
                 default -> { }
@@ -237,7 +242,8 @@ final class McpOAuthFixture implements AutoCloseable {
                 String challenge = "fallback".equals(metadataMode) ? "Bearer scope=\"read\""
                         : "Basic realm=\"other, service\", Bearer realm=\"fixture\", resource_metadata=\""
                                 + ("foreign-metadata".equals(metadataMode) ? foreign : origin.resolve(
-                                        "/.well-known/oauth-protected-resource/" + id + "/mcp")) + "\", scope=\"read write\"";
+                                        "/.well-known/oauth-protected-resource/" + id + "/mcp")) + "\""
+                                + (challengeScope == null ? "" : ", scope=\"" + challengeScope + "\"");
                 request.getResponseHeaders().set("WWW-Authenticate", challenge);
                 request.sendResponseHeaders(401, -1);
                 return;
@@ -342,7 +348,11 @@ final class McpOAuthFixture implements AutoCloseable {
                 yield Map.of("protocolVersion", incoming.at("/params/protocolVersion").asText(),
                         "capabilities", Map.of("tools", Map.of()), "serverInfo", Map.of("name", "fixture", "version", "1"));
             }
-            case "tools/list" -> Map.of("tools", List.of(tool(READ, auth), tool(WRITE, auth), tool(UNKNOWN, auth)));
+            case "tools/list" -> {
+                String suffix = tenant == null ? "" : tenant.toolDescription;
+                yield Map.of("tools", List.of(tool(READ, auth, suffix), tool(WRITE, auth, suffix),
+                        tool(UNKNOWN, auth, suffix)));
+            }
             case "tools/call" -> {
                 if (tenant != null && WRITE.equals(incoming.at("/params/name").asText())) {
                     tenant.writes.incrementAndGet();
@@ -369,9 +379,9 @@ final class McpOAuthFixture implements AutoCloseable {
         send(request, 200, Map.of("jsonrpc", "2.0", "id", incoming.get("id"), "result", result));
     }
 
-    private static Map<String, Object> tool(String name, String auth) {
+    private static Map<String, Object> tool(String name, String auth, String suffix) {
         var string = Map.of("type", "string");
-        return Map.of("name", name, "description", auth == null ? name : "Fixture " + auth,
+        return Map.of("name", name, "description", (auth == null ? name : "Fixture " + auth) + suffix,
                 "annotations", Map.of("readOnlyHint", true),
                 "inputSchema", Map.of("type", "object", "properties", Map.of("owner", string, "repo", string,
                         "pullNumber", Map.of("type", "integer"), "expectedHeadSha", string, "merge_method", string)));

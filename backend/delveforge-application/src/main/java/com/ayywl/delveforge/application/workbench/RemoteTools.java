@@ -7,6 +7,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /** 宿主连接的发现和执行。执行端只接受冻结路由与已经通过事务准入的调用。 */
 public interface RemoteTools {
@@ -14,6 +16,22 @@ public interface RemoteTools {
         public Discovery {
             tools = List.copyOf(tools);
             diagnostics = List.copyOf(diagnostics);
+        }
+    }
+
+    /** 会话授权保存当前目录版本及用户同意过的同连接工具。 */
+    record SessionScope(String server, String version, Set<RemoteTool> tools) {
+        public SessionScope {
+            tools = Set.copyOf(tools);
+        }
+    }
+
+    record SessionPermit(String version, BooleanSupplier active) {}
+
+    /** 仅用于宿主已确认工具请求未发送的情况。 */
+    final class NotDispatched extends RuntimeException {
+        public NotDispatched() {
+            super("会话批准已过期、撤销或远端工具已变更，操作未发送");
         }
     }
 
@@ -34,6 +52,19 @@ public interface RemoteTools {
 
     default Map<String, Object> executeApproved(RemoteTool tool, JsonNode arguments, ExternalAction approved) {
         throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "连接不支持已审批操作");
+    }
+
+    default SessionScope sessionScope(RemoteTool tool, RunCapabilities capabilities) {
+        throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "连接不支持会话审批");
+    }
+
+    default boolean sessionScopeCurrent(String server, String version) {
+        return false;
+    }
+
+    default Map<String, Object> executeSessionApproved(RemoteTool tool, JsonNode arguments, ExternalAction approved,
+            SessionPermit permit) {
+        throw new NotDispatched();
     }
 
     RemoteTools NONE = new RemoteTools() {

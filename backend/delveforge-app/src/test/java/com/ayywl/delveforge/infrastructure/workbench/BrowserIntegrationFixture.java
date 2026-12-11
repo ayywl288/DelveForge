@@ -69,6 +69,20 @@ public class BrowserIntegrationFixture {
                             new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")
                     ), 1L);
                 }
+                if (last.text().startsWith("fixture-session! ")) {
+                    String[] selection = last.text().split(" ", 3);
+                    String serverName = selection[1];
+                    String remoteName = selection[2];
+                    String route = tools.stream().filter(tool ->
+                            tool.description().contains(serverName + " / " + remoteName + "。"))
+                            .map(AgentProtocol.ToolSpec::name).findFirst().orElseThrow();
+                    String arguments = remoteName.equals("write_fixture")
+                            ? json.createObjectNode().put("target", "sandbox").put("value", "reversible").toString()
+                            : "{}";
+                    return new AgentProtocol.Reply("", List.of(
+                            new AgentProtocol.ToolCall("session-tool", route, arguments),
+                            new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")), 1L);
+                }
                 if (last.text().contains("fixture-oauth!")) {
                     var calls = new ArrayList<AgentProtocol.ToolCall>();
                     tools.stream().map(AgentProtocol.ToolSpec::name)

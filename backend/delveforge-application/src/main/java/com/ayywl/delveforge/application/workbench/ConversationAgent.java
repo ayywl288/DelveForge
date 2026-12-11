@@ -133,9 +133,14 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public Workbench.Ack receive(String conversation, String request, String text, Integer limit, List<String> ids) {
+        return receive(conversation, request, text, limit, ids, null);
+    }
+
+    public Workbench.Ack receive(String conversation, String request, String text, Integer limit, List<String> ids,
+            String browserSession) {
         var ack = store.receive(
                         conversation, required(request, 120), required(text, 64000),
-                        allowance, limit == null ? null : requestLimit(limit), ids);
+                        allowance, limit == null ? null : requestLimit(limit), ids, browserSession);
         if (ack.newlyStarted()) {
             schedule(ack.runId(), false);
         }
@@ -148,7 +153,11 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public String start(String conversation, Integer limit) {
-        String id = store.start(conversation, allowance, limit == null ? null : requestLimit(limit));
+        return start(conversation, limit, null);
+    }
+
+    public String start(String conversation, Integer limit, String browserSession) {
+        String id = store.start(conversation, allowance, limit == null ? null : requestLimit(limit), browserSession);
         if (store.run(id).state() == RunState.RUNNING) {
             schedule(id, false);
         }
@@ -158,6 +167,12 @@ public final class ConversationAgent implements AutoCloseable {
 
     public ExternalAction.State decideApproval(String conversation, String invocation, boolean approve) {
         ExternalAction.State state = store.decideApproval(conversation, invocation, approve);
+        dispatch();
+        return state;
+    }
+
+    public ExternalAction.State approveForSession(String conversation, String invocation, String browserSession) {
+        ExternalAction.State state = store.approveForSession(conversation, invocation, browserSession);
         dispatch();
         return state;
     }
@@ -449,7 +464,7 @@ public final class ConversationAgent implements AutoCloseable {
             return true;
         }
         var route = tool.get();
-        if (route.policy() == RunCapabilities.ExecutionPolicy.REQUIRE_APPROVAL) {
+        if (route.policy().requiresApproval()) {
             return approvedTool(run, call, arguments, capabilities, route);
         }
         if (store.admitHost(call)) {
@@ -470,7 +485,17 @@ public final class ConversationAgent implements AutoCloseable {
         var approval = store.approval(call);
         try {
             checked = awaitRemote(call, () -> remote.approval(route, arguments, capabilities));
-            if (approval.isEmpty() && store.requestApproval(call, checked)) {
+            if (route.policy() == RunCapabilities.ExecutionPolicy.ASK) {
+                var scope = awaitRemote(call, () -> remote.sessionScope(route, capabilities));
+                var permit = store.admitWithSession(call, checked, scope);
+                if (permit.isPresent()) {
+                    completeRemote(call, () -> remote.executeSessionApproved(route, arguments, checked, permit.get()),
+                            true);
+                    return true;
+                }
+            }
+            if ((approval.isEmpty() || approval.get().state() == ExternalAction.State.PENDING)
+                    && store.requestApproval(call, checked)) {
                 return false;
             }
             if (approval.isEmpty() || !store.admitApproved(call, checked)) {
@@ -522,6 +547,11 @@ public final class ConversationAgent implements AutoCloseable {
             }
             store.hostResult(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED", "value", value)), captured);
         } catch (java.util.concurrent.CompletionException failure) {
+            if (failure.getCause() instanceof RemoteTools.NotDispatched stale) {
+                store.remoteNotDispatched(call, serialize(Map.of("invocation", call.id(),
+                        "operationStatus", "SKIPPED", "detail", stale.getMessage())));
+                return;
+            }
             String detail = remoteDetail(failure, "远端请求中断，结果未知");
             hostFailure(call, externalWrite ? detail + "；外部状态待核对，请先使用只读工具查询结果。" : detail);
         }

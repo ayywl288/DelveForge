@@ -24,7 +24,7 @@ final class McpOAuthFailure extends RuntimeException {
     }
 
     static McpOAuthFailure tokenResponse(McpAuthorizationResult result, String detail) {
-        return new McpOAuthFailure(McpConnectionState.INVALID_CONFIGURATION, detail, result);
+        return new McpOAuthFailure(McpConnectionState.AUTHORIZATION_FAILED, detail, result);
     }
 
     McpConnectionState state() {

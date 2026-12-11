@@ -48,7 +48,7 @@ final class McpConfiguration {
     record Entry(boolean enabled, String transport, URI url, boolean allowLoopbackHttp, String bearerTokenEnv,
             Map<String, String> credentialHeaders, List<String> allowedTools, Map<String, ExecutionPolicy> toolPolicies,
             Map<String, Map<String, List<JsonNode>>> argumentConstraints, Map<String, McpApprovalPolicy> approvals,
-            OAuth oauth) {}
+            OAuth oauth, boolean discoverTools, boolean automaticAuthentication) {}
 
     record Server(String id, Entry entry, String revision, boolean legacy) {
         URI endpoint() {
@@ -72,7 +72,13 @@ final class McpConfiguration {
         }
 
         ExecutionPolicy policy(String name) {
-            return entry.toolPolicies().getOrDefault(name, ExecutionPolicy.DENY);
+            ExecutionPolicy configured = entry.toolPolicies().getOrDefault(name,
+                    entry.discoverTools() ? ExecutionPolicy.ASK : ExecutionPolicy.DENY);
+            if (configured == ExecutionPolicy.ASK
+                    && (entry.bearerTokenEnv() != null || !entry.credentialHeaders().isEmpty())) {
+                return ExecutionPolicy.REQUIRE_APPROVAL;
+            }
+            return configured;
         }
 
         Map<String, List<JsonNode>> constraints(String name) {
@@ -106,7 +112,7 @@ final class McpConfiguration {
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
         this.environment = environment;
         Entry legacy = new Entry(issuesEnabled, "streamable-http", issuesEndpoint, false, LEGACY_TOKEN,
-                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of(), null);
+                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of(), null, false, false);
         this.preset = server(GITHUB_ID, legacy, true);
     }
 
@@ -181,7 +187,12 @@ final class McpConfiguration {
     }
 
     /** 仅编辑连接字段。手工维护的工具权限和审阅约束按原 JSON 保留。 */
-    synchronized void save(McpConnectionSettings settings, String expectedRevision, boolean create) {
+    void save(McpConnectionSettings settings, String expectedRevision, boolean create) {
+        save(settings, expectedRevision, create, false);
+    }
+
+    synchronized void save(McpConnectionSettings settings, String expectedRevision, boolean create,
+            boolean automaticAuthentication) {
         if (settings == null || settings.authentication() == null || settings.url() == null) {
             throw invalid("请填写 MCP 端点和认证方式");
         }
@@ -203,6 +214,14 @@ final class McpConfiguration {
                 || auth == Authentication.HOST_CREDENTIALS && settings.bearerTokenEnv() == null
                         && (settings.credentialHeaders() == null || settings.credentialHeaders().isEmpty())) {
             throw invalid("请填写所选认证方式的配置");
+        }
+        if (create) {
+            next.put("discoverTools", true);
+        }
+        if (automaticAuthentication) {
+            next.put("automaticAuthentication", true);
+        } else {
+            next.remove("automaticAuthentication");
         }
         next.put("enabled", settings.enabled());
         next.put("transport", "streamable-http");
@@ -292,8 +311,10 @@ final class McpConfiguration {
         Map<String, ExecutionPolicy> policies = entry.toolPolicies() == null ? Map.of() : entry.toolPolicies();
         Map<String, Map<String, List<JsonNode>>> constraints = entry.argumentConstraints() == null ? Map.of()
                 : entry.argumentConstraints();
-        if (!allowed.containsAll(policies.keySet()) || policies.values().stream().anyMatch(value -> value == null)
-                || !allowed.containsAll(constraints.keySet())) {
+        if (policies.size() > MAX_ALLOWED || constraints.size() > MAX_ALLOWED
+                || policies.values().stream().anyMatch(value -> value == null)
+                || !entry.discoverTools() && (!allowed.containsAll(policies.keySet())
+                        || !allowed.containsAll(constraints.keySet()))) {
             throw invalid("策略和参数约束必须应用到 allowedTools 中的工具");
         }
         for (var fields : constraints.values()) {
@@ -322,7 +343,8 @@ final class McpConfiguration {
         }
         return new Entry(entry.enabled(), entry.transport(), url, entry.allowLoopbackHttp(), bearer,
                 Map.copyOf(headers), allowed.stream().distinct().sorted().toList(), Map.copyOf(policies),
-                Map.copyOf(constraints), Map.copyOf(approvals), oauth);
+                Map.copyOf(constraints), Map.copyOf(approvals), oauth, entry.discoverTools(),
+                entry.automaticAuthentication());
     }
 
     Map<String, String> credentials(Server server) {

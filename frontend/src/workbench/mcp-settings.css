@@ -26,7 +26,7 @@
 .mcp-state:is([data-state="AUTHORIZING"], [data-state="NEEDS_CLIENT_ID"],
         [data-state="REAUTHORIZATION_REQUIRED"]) { color: var(--warn); }
 .mcp-state:is([data-state="INVALID_CONFIGURATION"], [data-state="NETWORK_FAILURE"],
-        [data-state="INSUFFICIENT_PERMISSIONS"]) { color: var(--bad); }
+        [data-state="INSUFFICIENT_PERMISSIONS"], [data-state="AUTHORIZATION_FAILED"]) { color: var(--bad); }
 .mcp-list { padding: 0; margin: 0; list-style: none; }
 .mcp-connection { padding: 12px 0; border-top: 1px solid var(--line); }
 .mcp-connection > p { margin: 4px 0 0; overflow-wrap: anywhere; }
@@ -101,6 +101,33 @@
 .mcp-flags input { accent-color: var(--accent); }
 .mcp-error { margin: 0 0 8px; color: var(--bad); }
 .mcp-submit { justify-content: flex-end; }
+
+.mcp-technical { margin-block: 4px 8px; }
+.mcp-quick { gap: 8px; }
+.mcp-quick input[type="url"] { width: 100%; min-height: 44px; }
+.mcp-quick .mcp-submit { margin-top: 8px; }
+.mcp-local { display: flex; align-items: center; gap: 8px; margin-block: 8px; }
+.mcp-more { position: relative; }
+.mcp-more summary {
+    min-height: 44px;
+    padding: 12px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+}
+.mcp-more summary:hover { background: var(--surface); }
+.mcp-menu {
+    position: absolute;
+    inset-inline-start: 0;
+    top: calc(100% + 4px);
+    z-index: 2;
+    display: grid;
+    padding: 4px;
+    min-width: max-content;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--canvas);
+}
+.mcp-menu button { width: 100%; justify-content: flex-start; border-color: transparent; }
 
 @media (max-width: 485px) {
     .mcp-fields { grid-template-columns: minmax(0, 1fr); }

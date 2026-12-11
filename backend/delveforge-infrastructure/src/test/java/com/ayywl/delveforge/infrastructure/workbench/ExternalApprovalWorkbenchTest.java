@@ -166,6 +166,8 @@ class ExternalApprovalWorkbenchTest {
         String run = submit();
         Workbench.Call call = awaiting(run);
         assertEquals(0, writes.get());
+        assertThrows(WorkbenchRejection.class,
+                () -> agent.approveForSession(chat, call.id(), UUID.randomUUID().toString()));
         assertThrows(WorkbenchRejection.class, () -> agent.start(chat));
         String another = store.conversation(project, "different scope");
         assertThrows(WorkbenchRejection.class, () -> agent.decideApproval(another, call.id(), true));
@@ -418,6 +420,78 @@ class ExternalApprovalWorkbenchTest {
             assertEquals(receipt, jdbc.queryForObject("SELECT result FROM invocation WHERE id=?", String.class, write.id()));
             assertEquals(1, connection.writes.get());
         }
+    }
+
+    @Test
+    void sessionApprovalIsConversationAndBrowserSpecificAndRevokeRestoresPrompt() throws Exception {
+        try (var oauth = new McpOAuthFixture()) {
+            var connection = oauth.tenant("fixture", true);
+            var config = new java.util.LinkedHashMap<>(connection.connection());
+            config.put("discoverTools", true);
+            config.remove("approvals");
+            config.put("toolPolicies", Map.of(McpOAuthFixture.READ, "ALLOW"));
+            json.writeValue(root.resolve("mcp.json").toFile(), Map.of("mcpServers", Map.of("fixture", config)));
+            authorize(connection);
+            String client = UUID.randomUUID().toString();
+            String other = UUID.randomUUID().toString();
+            String run = submit(chat, client);
+            var first = awaiting(run);
+            assertEquals(0, connection.writes.get());
+            assertTrue(store.canApproveForSession(chat, store.approval(first).orElseThrow(), client));
+            assertThrows(WorkbenchRejection.class, () -> agent.approveForSession(chat, first.id(), other));
+            assertEquals(ExternalAction.State.APPROVED, agent.approveForSession(chat, first.id(), client));
+            finished(run);
+            assertEquals(ExternalAction.State.SUCCEEDED, state(first));
+            assertEquals(1, connection.writes.get());
+            assertEquals(2, store.sessionApprovals(chat, client).getFirst().toolCount());
+            assertTrue(store.sessionApprovals(chat, other).isEmpty());
+
+            finished(submit(chat, client));
+            assertEquals(2, connection.writes.get());
+            String separateBrowser = submit(chat, other);
+            agent.decideApproval(chat, awaiting(separateBrowser).id(), false);
+            finished(separateBrowser);
+            String otherConversation = store.conversation(project, "另一个对话");
+            String separateConversation = submit(otherConversation, client);
+            await(() -> store.pendingApproval(otherConversation).isPresent());
+            var outside = store.pendingApproval(otherConversation).orElseThrow();
+            agent.decideApproval(otherConversation, outside.callId(), false);
+            finished(separateConversation);
+            assertEquals(2, connection.writes.get());
+
+            store.revokeSessionApproval(chat, client, "fixture");
+            String revoked = submit(chat, client);
+            var pending = awaiting(revoked);
+            agent.decideApproval(chat, pending.id(), false);
+            finished(revoked);
+            assertEquals(2, connection.writes.get());
+        }
+    }
+
+    @Test
+    void unknownSessionWriteBlocksAutomaticRepeat() throws Exception {
+        try (var oauth = new McpOAuthFixture()) {
+            var connection = oauth.tenant("fixture", true);
+            var config = new java.util.LinkedHashMap<>(connection.connection());
+            config.remove("approvals");
+            config.put("toolPolicies", Map.of(McpOAuthFixture.READ, "ALLOW", TOOL, "ASK"));
+            json.writeValue(root.resolve("mcp.json").toFile(), Map.of("mcpServers", Map.of("fixture", config)));
+            authorize(connection);
+            String client = UUID.randomUUID().toString();
+            String run = submit(chat, client);
+            var first = awaiting(run);
+            connection.lostWrite = true;
+            agent.approveForSession(chat, first.id(), client);
+            finished(run);
+            assertEquals(ExternalAction.State.UNKNOWN, state(first));
+            finished(submit(chat, client));
+            assertEquals(1, connection.writes.get());
+            assertEquals(first.id(), store.unresolvedApprovals(chat).getFirst().callId());
+        }
+    }
+
+    private String submit(String conversation, String client) {
+        return agent.receive(conversation, UUID.randomUUID().toString(), "merge!", null, List.of(), client).runId();
     }
 
     private void authorize(McpOAuthFixture.Tenant tenant) {

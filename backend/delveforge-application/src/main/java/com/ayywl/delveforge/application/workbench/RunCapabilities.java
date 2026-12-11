@@ -31,7 +31,11 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
     }
 
     public enum ExecutionPolicy {
-        ALLOW, REQUIRE_APPROVAL, DENY
+        ALLOW, ASK, REQUIRE_APPROVAL, DENY;
+
+        public boolean requiresApproval() {
+            return this == ASK || this == REQUIRE_APPROVAL;
+        }
     }
 
     public record RemoteTool(String server, String name, ToolSpec definition, String revision, ExecutionPolicy policy) {
