@@ -308,6 +308,13 @@ function setEnabled(connection: Connection, enabled: boolean) {
     void update(() => save({ ...connection, enabled }, status.value?.configRevision ?? null, false))
 }
 
+function removeConnection(server: Server) {
+    const revision = status.value?.configRevision
+    if (revision && window.confirm('删除连接“' + connectionName(server) + '”及其本地授权？')) {
+        void update(() => request(connectionUrl(server, 'remove'), { revision }))
+    }
+}
+
 function disconnect(server: Server) {
     void update(() => request(connectionUrl(server, 'disconnect'), { revision: server.revision }))
 }
@@ -494,7 +501,7 @@ onUnmounted(() => {
                             <button v-else-if="!server.enabled" type="button" :disabled="saving || !!edit"
                                 @click="setEnabled(server.connection, true)">连接</button>
                         </template>
-                        <template v-if="server.connection || server.tools.length">
+                        <template v-if="!server.preset || server.connection || server.tools.length">
                             <button :id="'mcp-more-' + server.id + '-trigger'" type="button" class="mcp-quiet"
                                 :popovertarget="'mcp-more-' + server.id"
                                 :aria-label="'更多操作 ' + connectionName(server)">更多</button>
@@ -523,6 +530,8 @@ onUnmounted(() => {
                                     <button v-else-if="server.enabled" type="button" :disabled="saving || !!edit"
                                         @click="setEnabled(server.connection, false)">断开</button>
                                 </template>
+                                <button v-if="!server.preset" type="button" :disabled="saving || !!edit"
+                                    @click="removeConnection(server)">删除连接</button>
                             </div>
                         </template>
                     </div>

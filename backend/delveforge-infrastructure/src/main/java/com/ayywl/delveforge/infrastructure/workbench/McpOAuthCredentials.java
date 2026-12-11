@@ -319,6 +319,23 @@ final class McpOAuthCredentials {
         return secrets;
     }
 
+    void remove(String id, String revision) {
+        Slot slot = slot(id);
+        locked(slot, () -> {
+            configuration.remove(id, revision, () -> {
+                if (store != null) {
+                    store.removeConnection(id);
+                }
+                slot.stored = Stored.EMPTY;
+                slot.loaded = true;
+                slot.attempt = null;
+                slot.notice = null;
+                resetRefresh(slot);
+            });
+            return null;
+        });
+    }
+
     void edit(String id, Runnable edit) {
         Slot slot = slot(id);
         locked(slot, () -> {

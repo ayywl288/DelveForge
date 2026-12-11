@@ -545,6 +545,46 @@ class McpOAuthWorkbenchTest {
         assertEquals(externallyEdited, Files.readString(root.resolve("mcp.json")));
     }
 
+    @Test
+    void removingConnectionInvalidatesPendingConsentAndOnlyItsGrant() throws Exception {
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        var read = tool("alpha", READ);
+        JsonNode exported = fixture.json.readTree(read.definition().schema());
+        assertEquals(fixture.json.valueToTree(0), exported.at("/properties/pullNumber/exclusiveMinimum"));
+        assertEquals("date", exported.at("/properties/fixtureDate/format").textValue());
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(read, arguments().put("pullNumber", 0)));
+        var old = server("alpha");
+        Callback pending = begin(alpha);
+        manager.removeConnection("alpha", manager.status().configRevision());
+        assertFalse(pending.finish(manager, "alpha"));
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(read, arguments()));
+        var store = new McpOAuthStore(database, fixture.json, name -> MASTER);
+        assertEquals(McpOAuthStore.Stored.EMPTY, store.read("alpha"));
+        assertTrue(store.read("beta").grant() != null);
+        manager.saveConnection(old.connection(), manager.status().configRevision(), true);
+        assertNotEquals(old.revision(), server("alpha").revision());
+        assertThrows(WorkbenchRejection.class, () -> manager.authorize("alpha", old.revision(), CALLBACK_PORT));
+        assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(read, arguments()));
+        manager.removeConnection("alpha", manager.status().configRevision());
+        assertEquals(McpConnectionState.READY, server("beta").state());
+    }
+
+    @Test
+    void preservesFormatAnnotationAndChecksExclusiveBounds() throws Exception {
+        var raw = fixture.json.readTree("""
+                {"type":"object","properties":{"quantity":{"type":"number","exclusiveMinimum":0.5},
+                "label":{"type":"string","format":"date"}}}
+                """);
+        var schema = McpToolSchema.adapt(fixture.json, raw, Map.of());
+        assertEquals(raw.get("properties"), schema.get("properties"));
+        assertFalse(McpToolSchema.valid(schema, fixture.json.readTree("{\"quantity\":0.5}")));
+        assertTrue(McpToolSchema.valid(schema, fixture.json.readTree("{\"quantity\":0.51,\"label\":\"sample\"}")));
+        ((ObjectNode) raw).put("$schema", "https://example.invalid/assertion-dialect");
+        assertThrows(WorkbenchRejection.class, () -> McpToolSchema.adapt(fixture.json, raw, Map.of()));
+    }
+
     private McpClientManager manager(Duration timeout) {
         return new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
                 name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? MASTER : null,

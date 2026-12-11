@@ -484,6 +484,8 @@ class ExternalApprovalWorkbenchTest {
             agent.approveForSession(chat, first.id(), client);
             finished(run);
             assertEquals(ExternalAction.State.UNKNOWN, state(first));
+            String revision = mcp.status().configRevision();
+            assertThrows(WorkbenchRejection.class, () -> mcp.removeConnection("fixture", revision));
             finished(submit(chat, client));
             assertEquals(1, connection.writes.get());
             assertEquals(first.id(), store.unresolvedApprovals(chat).getFirst().callId());

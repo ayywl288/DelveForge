@@ -33,7 +33,7 @@ import java.util.Map;
 public final class McpConnectionController {
     public record Save(String configRevision, boolean create, McpConnectionSettings connection) {}
 
-    public record Disconnect(String revision) {}
+    public record Revision(String revision) {}
 
     private static final Logger LOG = LoggerFactory.getLogger(McpConnectionController.class);
     private static final String RESULT = "/api/workbench/mcp/oauth/result/";
@@ -73,8 +73,14 @@ public final class McpConnectionController {
         }
     }
 
+    @PostMapping("/connections/{id}/remove")
+    public ResponseEntity<Void> remove(@PathVariable String id, @RequestBody Revision request) {
+        mcp.removeConnection(id, request.revision());
+        return ResponseEntity.noContent().build();
+    }
+
     @PostMapping("/connections/{id}/disconnect")
-    public ResponseEntity<Void> disconnect(@PathVariable String id, @RequestBody Disconnect request) {
+    public ResponseEntity<Void> disconnect(@PathVariable String id, @RequestBody Revision request) {
         mcp.disconnect(id, request.revision());
         return ResponseEntity.noContent().build();
     }

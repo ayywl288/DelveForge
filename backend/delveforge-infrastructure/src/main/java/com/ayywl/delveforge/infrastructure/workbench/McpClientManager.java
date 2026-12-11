@@ -211,6 +211,15 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         return outcome;
     }
 
+    public void removeConnection(String id, String configRevision) {
+        try {
+            oauth.remove(id, configRevision);
+            retireConnection(id);
+        } catch (McpOAuthFailure failure) {
+            throw invalid(failure.getMessage());
+        }
+    }
+
     public void disconnect(String id, String revision) {
         try {
             oauth.disconnect(oauthServer(id, revision));

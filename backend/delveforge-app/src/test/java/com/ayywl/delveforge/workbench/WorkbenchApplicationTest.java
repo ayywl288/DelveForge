@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorkbenchApplicationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -137,6 +138,25 @@ class WorkbenchApplicationTest {
             var crossSiteEdit = HttpRequest.newBuilder(base.resolve("/api/workbench/mcp/connections"))
                     .header("Sec-Fetch-Site", "cross-site").POST(HttpRequest.BodyPublishers.noBody()).build();
             assertEquals(403, client.send(crossSiteEdit, HttpResponse.BodyHandlers.discarding()).statusCode());
+        }
+    }
+
+    @Test
+    void removesInvalidLocalConfigurationThroughWorkbenchApi() throws Exception {
+        Path root = Files.createDirectories(directory.resolve("workbench"));
+        Files.writeString(root.resolve("mcp.json"), """
+                {"mcpServers":{"broken":42,"disabled":{"enabled":false}}}
+                """);
+        try (var client = HttpClient.newHttpClient(); var app = start(directory.resolve("retired.db"))) {
+            URI base = base(app);
+            String revision = JSON.readTree(get(client, base, "/api/workbench/mcp").body()).get("configRevision").asText();
+            String path = "/api/workbench/mcp/connections/broken/remove";
+            assertEquals(409, post(client, base, path, Map.of("revision", "stale")).statusCode());
+            assertEquals(204, post(client, base, path, Map.of("revision", revision)).statusCode());
+            JsonNode current = JSON.readTree(root.resolve("mcp.json").toFile()).get("mcpServers");
+            assertEquals(1, current.size());
+            assertTrue(current.has("disabled"));
+            assertEquals(409, post(client, base, path, Map.of("revision", revision)).statusCode());
         }
     }
 

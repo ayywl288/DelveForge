@@ -20,9 +20,9 @@ final class McpToolSchema {
     private static final Map<String, Set<String>> KEYWORDS = Map.of(
             "object", Set.of("properties", "required", "additionalProperties"),
             "array", Set.of("items", "minItems", "maxItems"),
-            "string", Set.of("minLength", "maxLength"),
-            "integer", Set.of("minimum", "maximum"),
-            "number", Set.of("minimum", "maximum"),
+            "string", Set.of("minLength", "maxLength", "format"),
+            "integer", Set.of("minimum", "maximum", "exclusiveMinimum"),
+            "number", Set.of("minimum", "maximum", "exclusiveMinimum"),
             "boolean", Set.of());
     private static final int MAX_BYTES = 8 * 1024;
 
@@ -31,7 +31,8 @@ final class McpToolSchema {
     static ObjectNode adapt(ObjectMapper json, JsonNode raw, Map<String, List<JsonNode>> constraints) {
         checkSize(raw);
         require("object".equals(raw.path("type").asText()));
-        ObjectNode schema = portable(json, raw, 0);
+        // MCP 未指定方言时使用 2020-12，其标准方言将 format 作为注解。
+        ObjectNode schema = portable(json, raw, 0, true);
         for (var entry : constraints.entrySet()) {
             JsonNode property = schema.path("properties").path(entry.getKey());
             var intersection = entry.getValue().stream().distinct().filter(value -> valid(property, value)).toList();
@@ -50,7 +51,10 @@ final class McpToolSchema {
         require(schema != null && schema.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_BYTES);
     }
 
-    private static ObjectNode portable(ObjectMapper json, JsonNode raw, int depth) {
+    private static ObjectNode portable(ObjectMapper json, JsonNode raw, int depth, boolean draft202012) {
+        if (raw.has("$schema")) {
+            draft202012 = "https://json-schema.org/draft/2020-12/schema".equals(raw.path("$schema").asText());
+        }
         String type = raw.path("type").asText("");
         require(depth <= 6 && raw.isObject() && TYPES.contains(type));
         ObjectNode schema = json.createObjectNode().put("type", type);
@@ -64,8 +68,11 @@ final class McpToolSchema {
                 require(field.getValue().isIntegralNumber() && field.getValue().canConvertToInt()
                         && field.getValue().intValue() >= 0);
                 schema.set(key, field.getValue());
-            } else if (key.equals("minimum") || key.equals("maximum")) {
-                require(field.getValue().isNumber());
+            } else if (key.equals("format")) {
+                require(draft202012 && field.getValue().isTextual());
+                schema.set(key, field.getValue());
+            } else if (Set.of("minimum", "maximum", "exclusiveMinimum").contains(key)) {
+                require(field.getValue().isNumber() && (!key.equals("exclusiveMinimum") || draft202012));
                 schema.set(key, field.getValue());
             }
         }
@@ -76,7 +83,7 @@ final class McpToolSchema {
             var properties = schema.putObject("properties");
             for (var field : declared.properties()) {
                 require(field.getKey().matches("[A-Za-z0-9_.-]{1,80}"));
-                properties.set(field.getKey(), portable(json, field.getValue(), depth + 1));
+                properties.set(field.getKey(), portable(json, field.getValue(), depth + 1, draft202012));
             }
             var names = new HashSet<String>();
             JsonNode required = raw.path("required");
@@ -89,7 +96,7 @@ final class McpToolSchema {
             }
             schema.put("additionalProperties", false);
         } else if (type.equals("array")) {
-            schema.set("items", portable(json, raw.path("items"), depth + 1));
+            schema.set("items", portable(json, raw.path("items"), depth + 1, draft202012));
         }
         if (raw.has("enum")) {
             JsonNode values = raw.get("enum");
@@ -127,6 +134,8 @@ final class McpToolSchema {
 
     private static boolean numericRange(JsonNode value, JsonNode schema) {
         return (!schema.has("minimum") || value.decimalValue().compareTo(schema.get("minimum").decimalValue()) >= 0)
+                && (!schema.has("exclusiveMinimum")
+                        || value.decimalValue().compareTo(schema.get("exclusiveMinimum").decimalValue()) > 0)
                 && (!schema.has("maximum") || value.decimalValue().compareTo(schema.get("maximum").decimalValue()) <= 0);
     }
 

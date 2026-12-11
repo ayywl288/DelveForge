@@ -397,7 +397,9 @@ final class McpOAuthFixture implements AutoCloseable {
         return Map.of("name", name, "description", (auth == null ? name : "Fixture " + auth) + suffix,
                 "annotations", Map.of("readOnlyHint", true),
                 "inputSchema", Map.of("type", "object", "properties", Map.of("owner", string, "repo", string,
-                        "pullNumber", Map.of("type", "integer"), "expectedHeadSha", string, "merge_method", string)));
+                        "pullNumber", Map.of("type", "integer", "exclusiveMinimum", 0),
+                        "expectedHeadSha", string, "merge_method", string,
+                        "fixtureDate", Map.of("type", "string", "format", "date"))));
     }
 
     private void send(HttpExchange request, int status, Object value) throws IOException {

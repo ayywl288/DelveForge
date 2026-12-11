@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -48,7 +49,7 @@ final class McpConfiguration {
     record Entry(boolean enabled, String transport, URI url, boolean allowLoopbackHttp, String bearerTokenEnv,
             Map<String, String> credentialHeaders, List<String> allowedTools, Map<String, ExecutionPolicy> toolPolicies,
             Map<String, Map<String, List<JsonNode>>> argumentConstraints, Map<String, McpApprovalPolicy> approvals,
-            OAuth oauth, boolean discoverTools, boolean automaticAuthentication) {}
+            OAuth oauth, boolean discoverTools, boolean automaticAuthentication, UUID instanceId) {}
 
     record Server(String id, Entry entry, String revision, boolean legacy) {
         URI endpoint() {
@@ -112,7 +113,7 @@ final class McpConfiguration {
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
         this.environment = environment;
         Entry legacy = new Entry(issuesEnabled, "streamable-http", issuesEndpoint, false, LEGACY_TOKEN,
-                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of(), null, false, false);
+                Map.of(), List.of("issue_read"), Map.of("issue_read", ExecutionPolicy.ALLOW), Map.of(), Map.of(), null, false, false, null);
         this.preset = server(GITHUB_ID, legacy, true);
     }
 
@@ -216,6 +217,7 @@ final class McpConfiguration {
             throw invalid("请填写所选认证方式的配置");
         }
         if (create) {
+            next.put("instanceId", UUID.randomUUID().toString());
             next.put("discoverTools", true);
         }
         if (automaticAuthentication) {
@@ -241,9 +243,40 @@ final class McpConfiguration {
         }
         sources.set(settings.id(), next);
         checkCount(sources);
-        Path staged = null;
         try {
             parse(next);
+        } catch (IOException malformed) {
+            throw invalid("连接配置无效，请检查字段类型及策略值");
+        }
+        persist(snapshot, expectedRevision, () -> {});
+    }
+
+    synchronized void remove(String id, String expectedRevision, Runnable clearCredentials) {
+        ConfigFile snapshot = read();
+        requireRevision(snapshot, expectedRevision);
+        ObjectNode sources = (ObjectNode) snapshot.root().path("mcpServers");
+        String key = id;
+        if (!ID.matcher(id).matches()) {
+            // 非法键仅以当前快照中的序号展示，避免将原始键暴露给页面。
+            key = null;
+            int index = 0;
+            for (var entry : sources.properties()) {
+                index++;
+                if (!ID.matcher(entry.getKey()).matches() && id.equals("mcpServers[" + index + "]")) {
+                    key = entry.getKey();
+                    break;
+                }
+            }
+        }
+        if (key == null || sources.remove(key) == null) {
+            throw invalid("连接不存在或已更新，请刷新后重试");
+        }
+        persist(snapshot, expectedRevision, clearCredentials);
+    }
+
+    private void persist(ConfigFile snapshot, String expectedRevision, Runnable beforeReplace) {
+        Path staged = null;
+        try {
             byte[] bytes = configJson.writerWithDefaultPrettyPrinter().writeValueAsBytes(snapshot.root());
             if (bytes.length > MAX_FILE_BYTES) {
                 throw invalid("MCP 配置超过 64 KiB，请减少配置项");
@@ -251,6 +284,7 @@ final class McpConfiguration {
             staged = Files.createTempFile(file.getParent(), "mcp-config-", ".tmp");
             Files.write(staged, bytes);
             requireRevision(read(), expectedRevision);
+            beforeReplace.run();
             Files.move(staged, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException failure) {
             throw invalid("无法保存 MCP 配置，请检查目录权限及文件系统的原子替换支持");
@@ -344,7 +378,7 @@ final class McpConfiguration {
         return new Entry(entry.enabled(), entry.transport(), url, entry.allowLoopbackHttp(), bearer,
                 Map.copyOf(headers), allowed.stream().distinct().sorted().toList(), Map.copyOf(policies),
                 Map.copyOf(constraints), Map.copyOf(approvals), oauth, entry.discoverTools(),
-                entry.automaticAuthentication());
+                entry.automaticAuthentication(), entry.instanceId());
     }
 
     Map<String, String> credentials(Server server) {
@@ -367,6 +401,9 @@ final class McpConfiguration {
 
     private Server server(String id, Entry entry, boolean legacy) {
         ObjectNode canonical = configJson.valueToTree(entry);
+        if (entry.instanceId() == null) {
+            canonical.remove("instanceId");
+        }
         if (entry.approvals().isEmpty()) {
             // 没有审批规则的既有只读路由沿用一期的配置摘要。
             canonical.remove("approvals");

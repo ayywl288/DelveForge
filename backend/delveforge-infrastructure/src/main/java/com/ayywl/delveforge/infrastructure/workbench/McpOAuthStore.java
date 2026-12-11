@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthProtocol.Client;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthProtocol.Tokens;
 
@@ -65,6 +66,18 @@ final class McpOAuthStore {
         } catch (IOException | RuntimeException unavailable) {
             throw inaccessible();
         }
+    }
+
+    void removeConnection(String id) {
+        int active = jdbc.queryForObject("""
+                SELECT count(*) FROM external_approval a WHERE a.server=?
+                AND (a.state='EXECUTING' OR (a.state='UNKNOWN' AND NOT EXISTS (
+                    SELECT 1 FROM external_action_resolution x WHERE x.invocation_id=a.invocation_id)))
+                """, Integer.class, id);
+        if (active != 0) {
+            throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "连接仍有在途或结果未知的外部操作");
+        }
+        write(id, Stored.EMPTY);
     }
 
     private static String scope(String connection) {
