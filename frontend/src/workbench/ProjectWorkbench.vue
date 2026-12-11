@@ -211,7 +211,8 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         :aria-current="settingsCategory === category ? 'page' : undefined"
                         @click="openSettings(category)">{{ label }}</button>
                 </nav>
-                <div class="settings-content">
+                <div :key="settingsCategory" class="settings-content" role="region"
+                    :aria-label="categories[settingsCategory]" tabindex="0">
                     <h3 v-if="settingsCategory !== 'mcp'" id="settings-category-title">{{ categories[settingsCategory] }}</h3>
                     <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
                     <InstructionSettings v-if="settingsCategory === 'preferences'" />

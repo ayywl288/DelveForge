@@ -14,13 +14,13 @@
 .mcp-heading h3 { font-size: 18px; font-weight: 650; }
 .mcp-row h4, .mcp-editor h4 { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .mcp-actions button { min-height: 44px; white-space: nowrap; }
-.mcp-settings :is(button, input, select, textarea, summary):focus-visible {
+.mcp-settings :is(button, input, select, textarea, summary, .mcp-directory):focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 .mcp-settings button:active:enabled { border-color: var(--accent); }
 .mcp-quiet { border-color: transparent; background: transparent; }
-.mcp-note, .mcp-url, .mcp-fields small, .mcp-tools small { color: var(--muted); font-size: 13px; }
+.mcp-note, .mcp-url, .mcp-fields small, .mcp-report small { color: var(--muted); font-size: 13px; }
 .mcp-state { color: var(--muted); font-size: 13px; font-weight: 600; }
 .mcp-state[data-state="READY"] { color: var(--good); }
 .mcp-state:is([data-state="AUTHORIZING"], [data-state="NEEDS_CLIENT_ID"],
@@ -28,10 +28,21 @@
 .mcp-state:is([data-state="INVALID_CONFIGURATION"], [data-state="NETWORK_FAILURE"],
         [data-state="INSUFFICIENT_PERMISSIONS"], [data-state="AUTHORIZATION_FAILED"]) { color: var(--bad); }
 .mcp-list { padding: 0; margin: 0; list-style: none; }
-.mcp-connection { padding: 12px 0; border-top: 1px solid var(--line); }
+.mcp-connection { padding: 4px 0; border-top: 1px solid var(--line); }
 .mcp-connection > p { margin: 4px 0 0; overflow-wrap: anywhere; }
 .mcp-reason { color: var(--ink); }
-.mcp-row-actions { margin-top: 8px; }
+.mcp-identity { min-width: 0; }
+.mcp-counts {
+    display: inline-flex;
+    gap: 8px;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    background: transparent;
+    border-color: transparent;
+}
+.mcp-counts[aria-expanded="true"] { background: var(--surface); border-color: var(--line); }
+.mcp-actions > span.mcp-counts { padding-inline: 8px; }
+
 .mcp-tools { margin-top: 8px; }
 .mcp-tools summary {
     display: list-item;
@@ -40,8 +51,16 @@
     color: var(--accent);
     cursor: pointer;
 }
-.mcp-tools small { display: block; overflow-wrap: anywhere; }
-.mcp-tool-list { padding-inline-start: 22px; margin-block: 4px; overflow-wrap: anywhere; }
+.mcp-directory, .mcp-report { margin: 8px 0; border: 1px solid var(--line); border-radius: 8px; }
+.mcp-directory { max-height: min(240px, 32dvh); overflow-y: auto; overscroll-behavior-y: contain; }
+.mcp-tool-list, .mcp-issues { padding: 0; margin: 0; list-style: none; overflow-wrap: anywhere; }
+.mcp-tool-list li { padding: 8px 12px; }
+.mcp-tool-list li + li, .mcp-issues li + li { border-top: 1px solid var(--line); }
+.mcp-report { padding: 12px; }
+.mcp-report h5 { margin: 0 0 8px; font-size: 14px; }
+.mcp-report p { margin: 4px 0; }
+.mcp-report small { display: block; overflow-wrap: anywhere; }
+.mcp-issues li { padding: 8px 0; }
 
 .mcp-editor {
     display: grid;
@@ -102,32 +121,35 @@
 .mcp-error { margin: 0 0 8px; color: var(--bad); }
 .mcp-submit { justify-content: flex-end; }
 
-.mcp-technical { margin-block: 4px 8px; }
 .mcp-quick { gap: 8px; }
 .mcp-quick input[type="url"] { width: 100%; min-height: 44px; }
 .mcp-quick .mcp-submit { margin-top: 8px; }
 .mcp-local { display: flex; align-items: center; gap: 8px; margin-block: 8px; }
-.mcp-more { position: relative; }
-.mcp-more summary {
-    min-height: 44px;
-    padding: 12px 8px;
-    border-radius: 8px;
-    cursor: pointer;
-}
-.mcp-more summary:hover { background: var(--surface); }
 .mcp-menu {
-    position: absolute;
-    inset-inline-start: 0;
-    top: calc(100% + 4px);
-    z-index: 2;
-    display: grid;
+    position: fixed;
+    inset: auto 12px 12px auto;
+    margin: 0;
+    width: min(184px, calc(100% - 24px));
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
     padding: 4px;
-    min-width: max-content;
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--canvas);
+    color: var(--ink);
 }
+.mcp-menu:popover-open { display: grid; }
 .mcp-menu button { width: 100%; justify-content: flex-start; border-color: transparent; }
+
+@supports (position-area: block-end span-inline-start) {
+    .mcp-menu {
+        inset: auto;
+        position-area: block-end span-inline-start;
+        position-try-fallbacks: flip-block;
+        justify-self: end;
+        margin-block: 4px;
+    }
+}
 
 @media (max-width: 485px) {
     .mcp-fields { grid-template-columns: minmax(0, 1fr); }

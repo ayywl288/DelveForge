@@ -25,13 +25,20 @@ interface Connection {
     } | null
 }
 
+interface Diagnostic {
+    id: string
+    detail: string
+}
+
+type Inspection = 'directory' | 'diagnostics' | 'connection'
+
 interface Server {
     id: string
     state: State
     enabled: boolean
     toolCount: number
     discoveredTools: string[]
-    tools: { id: string; detail: string }[]
+    tools: Diagnostic[]
     reason: string | null
     connection: Connection | null
     revision: string
@@ -80,8 +87,42 @@ const scopes = ref('')
 const credentialHeaders = ref('')
 const callback = ref('')
 const copyStatus = ref('')
+const inspection = ref<{ id: string; panel: Inspection }>()
 let opener: HTMLElement | undefined
 let refreshTimer: number | undefined
+
+function isInspecting(id: string, panel: Inspection) {
+    return inspection.value?.id === id && inspection.value.panel === panel
+}
+
+function toggleInspection(id: string, panel: Inspection) {
+    inspection.value = isInspecting(id, panel) ? undefined : { id, panel }
+}
+
+function isConnectionLimit(server: Server, issue: Diagnostic) {
+    return issue.id === 'mcp:' + server.id && issue.detail === '可用工具已达到单连接上限'
+}
+
+function reachedConnectionLimit(server: Server) {
+    return server.tools.some(issue => isConnectionLimit(server, issue))
+}
+
+function toolIssues(server: Server) {
+    return server.tools.filter(issue => !isConnectionLimit(server, issue))
+}
+
+function schemaRejectionCount(server: Server) {
+    return server.tools.filter(issue => issue.id.startsWith('mcp:' + server.id + '/')
+        && (issue.detail === '工具参数 schema 不兼容，请检查参数类型及约束'
+            || issue.detail === '工具参数 schema 无法解析')).length
+}
+
+function closeMenu(event: MouseEvent) {
+    if (event.currentTarget instanceof HTMLElement && event.target instanceof Element
+            && event.target.closest('button')) {
+        event.currentTarget.hidePopover()
+    }
+}
 
 function oauthDefaults(): NonNullable<Connection['oauth']> {
     return { registration: 'DYNAMIC', issuer: null, clientId: null, scopes: [], redirectHost: '127.0.0.1' }
@@ -121,7 +162,10 @@ function submitQuick() {
 }
 
 async function setup(event: MouseEvent, connection?: Connection, focusClientId = false) {
-    opener = quick.value ? addButton.value : event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
+    const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
+    const menu = trigger?.closest('[popover]')
+    opener = quick.value ? addButton.value
+        : menu ? document.getElementById(menu.id + '-trigger') ?? undefined : trigger
     quick.value = false
     editRevision.value = status.value?.configRevision ?? null
     create.value = !connection
@@ -414,73 +458,104 @@ onUnmounted(() => {
                 <div class="mcp-row">
                     <div class="mcp-identity">
                         <h4>{{ connectionName(server) }}</h4>
+                        <span class="mcp-state" :data-state="server.state">{{ stateLabel[server.state] }}</span>
                     </div>
-                    <span class="mcp-state" :data-state="server.state">
-                        {{ stateLabel[server.state] }}
-                        <template v-if="server.state === 'READY'"> · {{ server.toolCount }} 个可用工具</template>
-                    </span>
+                    <div class="mcp-actions">
+                        <button v-if="server.discoveredTools.length" type="button" class="mcp-counts"
+                            :aria-label="'工具目录 ' + connectionName(server) + '，发现 '
+                                + server.discoveredTools.length + '，可用 ' + server.toolCount"
+                            :aria-expanded="isInspecting(server.id, 'directory')"
+                            :aria-controls="isInspecting(server.id, 'directory') ? 'mcp-directory-' + server.id : undefined"
+                            @click="toggleInspection(server.id, 'directory')">
+                            <span>发现 {{ server.discoveredTools.length }}</span>
+                            <span>可用 {{ server.toolCount }}</span>
+                        </button>
+                        <span v-else class="mcp-counts"><span>发现 0</span><span>可用 {{ server.toolCount }}</span></span>
+                        <template v-if="server.connection && !server.preset">
+                            <button v-if="server.state === 'NEEDS_CLIENT_ID'" type="button" class="primary"
+                                :disabled="saving || !!edit" @click="setup($event, server.connection, true)">配置 Client ID</button>
+                            <template v-else-if="server.connection.authentication === 'OAUTH'">
+                                <form v-if="server.enabled && server.state !== 'AUTHORIZING' && server.state !== 'READY'"
+                                    :action="'/api/workbench' + connectionUrl(server, 'authorize')"
+                                    method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
+                                    <input type="hidden" name="revision" :value="server.revision">
+                                    <button type="submit" :disabled="saving || !!edit"
+                                        :class="{ primary: server.state === 'NOT_AUTHORIZED'
+                                            || server.state === 'REAUTHORIZATION_REQUIRED'
+                                            || server.state === 'AUTHORIZATION_FAILED' }">
+                                        {{ server.state === 'NOT_AUTHORIZED' ? '连接并授权' : '重新授权' }}
+                                    </button>
+                                </form>
+                                <button v-if="!server.enabled" type="button" :disabled="saving || !!edit"
+                                    @click="setEnabled(server.connection, true)">启用</button>
+                                <button v-else-if="server.state === 'AUTHORIZING'" type="button" class="mcp-quiet"
+                                    :disabled="saving || !!edit" @click="disconnect(server)">取消授权</button>
+                            </template>
+                            <button v-else-if="!server.enabled" type="button" :disabled="saving || !!edit"
+                                @click="setEnabled(server.connection, true)">连接</button>
+                        </template>
+                        <template v-if="server.connection || server.tools.length">
+                            <button :id="'mcp-more-' + server.id + '-trigger'" type="button" class="mcp-quiet"
+                                :popovertarget="'mcp-more-' + server.id"
+                                :aria-label="'更多操作 ' + connectionName(server)">更多</button>
+                            <div :id="'mcp-more-' + server.id" class="mcp-menu" popover="auto"
+                                role="group" :aria-label="'连接操作 ' + connectionName(server)" @click="closeMenu">
+                                <button v-if="server.tools.length" type="button"
+                                    @click="toggleInspection(server.id, 'diagnostics')">兼容诊断</button>
+                                <button v-if="server.connection" type="button"
+                                    @click="toggleInspection(server.id, 'connection')">连接详情</button>
+                                <template v-if="server.connection && !server.preset">
+                                    <button type="button" :disabled="saving || !!edit"
+                                        @click="setup($event, server.connection)">编辑连接</button>
+                                    <template v-if="server.connection.authentication === 'OAUTH'">
+                                        <form v-if="server.state === 'READY'"
+                                            :action="'/api/workbench' + connectionUrl(server, 'authorize')"
+                                            method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
+                                            <input type="hidden" name="revision" :value="server.revision">
+                                            <button type="submit" :disabled="saving || !!edit">重新授权</button>
+                                        </form>
+                                        <button v-if="server.enabled && server.state !== 'NOT_AUTHORIZED'
+                                                && server.state !== 'AUTHORIZING'" type="button"
+                                            :disabled="saving || !!edit" @click="disconnect(server)">断开授权</button>
+                                        <button v-if="server.enabled" type="button" :disabled="saving || !!edit"
+                                            @click="setEnabled(server.connection, false)">禁用连接</button>
+                                    </template>
+                                    <button v-else-if="server.enabled" type="button" :disabled="saving || !!edit"
+                                        @click="setEnabled(server.connection, false)">断开</button>
+                                </template>
+                            </div>
+                        </template>
+                    </div>
                 </div>
                 <p v-if="server.reason && server.state !== 'DISABLED'
                         && (server.state !== 'NOT_AUTHORIZED' || server.connection?.authentication !== 'OAUTH')"
                     class="mcp-reason">{{ server.reason }}</p>
-                <details v-if="server.discoveredTools.length" class="mcp-tools">
-                    <summary>已发现工具（{{ server.discoveredTools.length }}）</summary>
+                <div v-if="isInspecting(server.id, 'directory')" :id="'mcp-directory-' + server.id"
+                    class="mcp-directory" role="region" :aria-label="'工具目录 ' + connectionName(server)" tabindex="0">
                     <ul class="mcp-tool-list">
                         <li v-for="tool in server.discoveredTools" :key="tool"><code>{{ tool }}</code></li>
                     </ul>
-                </details>
-                <details v-if="server.connection || server.tools.length" class="mcp-tools">
-                    <summary>连接详情</summary>
-                    <div v-if="server.connection" class="mcp-technical">
-                        <small>{{ authLabel(server.connection) }}</small>
-                        <small>{{ server.connection.url }}</small>
-                    </div>
-                    <small v-for="problem in server.tools" :key="problem.id">{{ problem.id }} {{ problem.detail }}</small>
-                </details>
-                <div v-if="server.connection && !server.preset" class="mcp-actions mcp-row-actions">
-                    <button v-if="server.state === 'NEEDS_CLIENT_ID'" type="button" class="primary"
-                        :disabled="saving || !!edit" @click="setup($event, server.connection, true)">配置 Client ID</button>
-                    <template v-else>
-                        <template v-if="server.connection.authentication === 'OAUTH'">
-                            <form v-if="server.enabled && server.state !== 'AUTHORIZING' && server.state !== 'READY'"
-                                :action="'/api/workbench' + connectionUrl(server, 'authorize')"
-                                method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
-                                <input type="hidden" name="revision" :value="server.revision">
-                                <button type="submit" :disabled="saving || !!edit"
-                                    :class="{ primary: server.state === 'NOT_AUTHORIZED'
-                                        || server.state === 'REAUTHORIZATION_REQUIRED'
-                                        || server.state === 'AUTHORIZATION_FAILED' }">
-                                    {{ server.state === 'NOT_AUTHORIZED' ? '连接并授权' : '重新授权' }}
-                                </button>
-                            </form>
-                            <button v-if="!server.enabled" type="button" :disabled="saving || !!edit"
-                                @click="setEnabled(server.connection, true)">启用</button>
-                            <button v-else-if="server.state === 'AUTHORIZING'" type="button" class="mcp-quiet"
-                                :disabled="saving || !!edit" @click="disconnect(server)">取消授权</button>
-                        </template>
-                        <button v-else type="button" :disabled="saving || !!edit"
-                            @click="setEnabled(server.connection, !server.enabled)">{{ server.enabled ? '断开' : '连接' }}</button>
-                        <details class="mcp-more">
-                            <summary :aria-label="'更多操作 ' + connectionName(server)">更多</summary>
-                            <div class="mcp-menu">
-                                <button type="button" :disabled="saving || !!edit"
-                                    @click="setup($event, server.connection)">编辑连接</button>
-                                <form v-if="server.connection.authentication === 'OAUTH' && server.state === 'READY'"
-                                    :action="'/api/workbench' + connectionUrl(server, 'authorize')"
-                                    method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
-                                    <input type="hidden" name="revision" :value="server.revision">
-                                    <button type="submit" :disabled="saving || !!edit">重新授权</button>
-                                </form>
-                                <button v-if="server.connection.authentication === 'OAUTH' && server.enabled
-                                        && server.state !== 'NOT_AUTHORIZED' && server.state !== 'AUTHORIZING'"
-                                    type="button" :disabled="saving || !!edit" @click="disconnect(server)">断开授权</button>
-                                <button v-if="server.connection.authentication === 'OAUTH' && server.enabled"
-                                    type="button" :disabled="saving || !!edit"
-                                    @click="setEnabled(server.connection, false)">禁用连接</button>
-                            </div>
-                        </details>
-                    </template>
                 </div>
+                <section v-else-if="isInspecting(server.id, 'diagnostics')" class="mcp-report"
+                    :aria-labelledby="'mcp-diagnostics-title-' + server.id">
+                    <h5 :id="'mcp-diagnostics-title-' + server.id">兼容诊断</h5>
+                    <p v-if="reachedConnectionLimit(server)" class="mcp-note">
+                        已达到单连接上限。后续候选未逐项检查。
+                    </p>
+                    <p class="mcp-note">已知 schema 拒绝 {{ schemaRejectionCount(server) }} 项</p>
+                    <ul v-if="toolIssues(server).length" class="mcp-issues">
+                        <li v-for="issue in toolIssues(server)" :key="issue.id + issue.detail">
+                            <code>{{ issue.id.replace('mcp:' + server.id + '/', '') }}</code>
+                            <small>{{ issue.detail }}</small>
+                        </li>
+                    </ul>
+                </section>
+                <section v-else-if="server.connection && isInspecting(server.id, 'connection')" class="mcp-report"
+                    :aria-labelledby="'mcp-connection-title-' + server.id">
+                    <h5 :id="'mcp-connection-title-' + server.id">连接详情</h5>
+                    <small>{{ authLabel(server.connection) }}</small>
+                    <small>{{ server.connection.url }}</small>
+                </section>
             </li>
         </ul>
         <p v-else-if="status && !status.configError" class="mcp-note">还没有 MCP 连接。</p>
