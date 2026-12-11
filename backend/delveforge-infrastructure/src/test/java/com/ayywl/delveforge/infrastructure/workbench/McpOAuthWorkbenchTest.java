@@ -178,14 +178,18 @@ class McpOAuthWorkbenchTest {
 
     @Test
     void rejectsInvalidTokenFieldsWithDistinctSafeReasonsAndNoGrant() throws Exception {
-        var cases = Map.of(
-                "token_type", McpAuthorizationResult.TOKEN_TYPE_INVALID,
-                "access_token", McpAuthorizationResult.ACCESS_TOKEN_FORMAT,
-                "missing_access_field", McpAuthorizationResult.ACCESS_TOKEN_MISSING,
-                "numeric_access_field", McpAuthorizationResult.ACCESS_TOKEN_TYPE,
-                "oversized_access_field", McpAuthorizationResult.ACCESS_TOKEN_LENGTH,
-                "refresh_token", McpAuthorizationResult.REFRESH_TOKEN_INVALID,
-                "resource", McpAuthorizationResult.TOKEN_RESOURCE_MISMATCH);
+        var cases = Map.ofEntries(
+                Map.entry("token_type", McpAuthorizationResult.TOKEN_TYPE_INVALID),
+                Map.entry("space_access_field", McpAuthorizationResult.ACCESS_TOKEN_FORMAT),
+                Map.entry("control_access_field", McpAuthorizationResult.ACCESS_TOKEN_FORMAT),
+                Map.entry("newline_access_field", McpAuthorizationResult.ACCESS_TOKEN_FORMAT),
+                Map.entry("unicode_access_field", McpAuthorizationResult.ACCESS_TOKEN_FORMAT),
+                Map.entry("empty_access_field", McpAuthorizationResult.ACCESS_TOKEN_LENGTH),
+                Map.entry("missing_access_field", McpAuthorizationResult.ACCESS_TOKEN_MISSING),
+                Map.entry("numeric_access_field", McpAuthorizationResult.ACCESS_TOKEN_TYPE),
+                Map.entry("oversized_access_field", McpAuthorizationResult.ACCESS_TOKEN_LENGTH),
+                Map.entry("refresh_token", McpAuthorizationResult.REFRESH_TOKEN_INVALID),
+                Map.entry("resource", McpAuthorizationResult.TOKEN_RESOURCE_MISMATCH));
         for (var entry : cases.entrySet()) {
             alpha.tokenMode = entry.getKey();
             var callback = begin(alpha);
@@ -199,6 +203,7 @@ class McpOAuthWorkbenchTest {
             assertTrue(status.discoveredTools().isEmpty());
         }
         assertEquals(cases.size(), alpha.exchanges.get());
+        assertEquals(0, alpha.credentialRequests.get());
         alpha.tokenMode = "";
         assertTrue(begin(alpha).finish(manager, "alpha"));
         assertEquals(McpConnectionState.READY, server("alpha").state());
@@ -284,11 +289,74 @@ class McpOAuthWorkbenchTest {
     }
 
     @Test
-    void staleChallengeScopeCannotFallBackToBroaderMetadata() {
-        assertThrows(WorkbenchRejection.class,
-                () -> manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT));
-        assertEquals(0, alpha.registrations.get());
+    void usesChallengeScopeAbsentFromBothAdvertisedLists() {
+        alpha.challengeScope = "issues:read";
+        URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+
+        assertEquals("issues:read", McpOAuthFixture.fields(login.getRawQuery()).get("scope"));
+        assertEquals(1, alpha.registrations.get());
         assertEquals(0, alpha.exchanges.get());
+    }
+
+    @Test
+    void missingChallengeScopeFallsBackOnlyToProtectedResourceMetadata() {
+        alpha.challengeScope = null;
+        alpha.resourceScopes = List.of("issues:read");
+        URI fallback = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+        assertEquals("issues:read", McpOAuthFixture.fields(fallback.getRawQuery()).get("scope"));
+
+        var noScopes = fixture.tenant("no-scopes", true);
+        noScopes.challengeScope = null;
+        noScopes.resourceScopes = List.of();
+        URI noFallback = manager.connect(noScopes.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+        assertFalse(McpOAuthFixture.fields(noFallback.getRawQuery()).containsKey("scope"));
+    }
+
+    @Test
+    void challengeCannotWidenExplicitScopes() {
+        alpha.challengeScope = "read write";
+        assertThrows(WorkbenchRejection.class,
+                () -> manager.authorize("alpha", server("alpha").revision(), CALLBACK_PORT));
+        assertEquals(0, alpha.registrations.get());
+
+        alpha.challengeScope = "read";
+        alpha.resourceScopes = List.of("write");
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+    }
+
+    @Test
+    void opaqueAccessTokenIsSentUnchangedAfterExchangeAndRefresh() {
+        alpha.accessTokenPrefix = "fixture:access:";
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        RemoteTool read = tool("alpha", READ);
+        String firstToken = alpha.accessToken;
+        assertEquals("Bearer " + firstToken, alpha.lastAuthorization);
+
+        assertTrue(manager.execute(read, arguments()).get("text").toString().contains("alpha"));
+        clock.advance(100);
+        assertTrue(manager.execute(read, arguments()).get("text").toString().contains("alpha"));
+
+        assertEquals(1, alpha.refreshes.get());
+        assertNotEquals(firstToken, alpha.accessToken);
+        assertEquals("Bearer " + alpha.accessToken, alpha.lastAuthorization);
+    }
+
+    @Test
+    void rejectedOpaqueTokenDoesNotExposeToolsOrAffectOtherConnections() {
+        alpha.accessTokenPrefix = "fixture:access:";
+        alpha.revoked = true;
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+
+        var rejected = server("alpha");
+        assertTrue(alpha.credentialRequests.get() > 0);
+        assertFalse(rejected.ready());
+        assertTrue(rejected.discoveredTools().isEmpty());
+        assertTrue(manager.discover().stream().noneMatch(tool -> "alpha".equals(tool.server())));
+        assertEquals(McpConnectionState.READY, server("beta").state());
+        assertTrue(manager.execute(tool("beta", READ), arguments()).get("text").toString().contains("beta"));
     }
 
     @Test

@@ -54,12 +54,15 @@ final class McpOAuthFixture implements AutoCloseable {
         final AtomicInteger registrations = new AtomicInteger();
         final AtomicInteger exchanges = new AtomicInteger();
         final AtomicInteger challenges = new AtomicInteger();
+        final AtomicInteger credentialRequests = new AtomicInteger();
         final AtomicInteger refreshes = new AtomicInteger();
         final AtomicInteger writes = new AtomicInteger();
         final Set<String> accessTokens = ConcurrentHashMap.newKeySet();
         final Set<String> refreshTokens = ConcurrentHashMap.newKeySet();
         final Map<String, Code> codes = new ConcurrentHashMap<>();
         volatile String accessToken;
+        volatile String accessTokenPrefix = "fixture-access-";
+        volatile String lastAuthorization;
         volatile String refreshToken;
         volatile long expiry = 120;
         volatile boolean issueRefresh = true;
@@ -70,7 +73,8 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile String refreshMode = "";
         volatile String tokenMode = "";
         volatile String toolDescription = "";
-        volatile String challengeScope = "read write";
+        volatile String challengeScope = "read";
+        volatile List<String> resourceScopes = List.of("read");
         volatile URI foreign;
         volatile CountDownLatch initializeEntered = new CountDownLatch(0);
         volatile CountDownLatch initializeRelease = new CountDownLatch(0);
@@ -144,7 +148,7 @@ final class McpOAuthFixture implements AutoCloseable {
             }
             if (resource) {
                 send(request, 200, Map.of("resource", resource() + ("resource".equals(metadataMode) ? "/other" : ""),
-                        "authorization_servers", List.of(issuer().toString()), "scopes_supported", List.of("read")));
+                        "authorization_servers", List.of(issuer().toString()), "scopes_supported", resourceScopes));
                 return;
             }
             send(request, 200, Map.of(
@@ -155,6 +159,7 @@ final class McpOAuthFixture implements AutoCloseable {
                     "response_types_supported", List.of("code"),
                     "grant_types_supported", List.of("authorization_code", "refresh_token"),
                     "code_challenge_methods_supported", List.of("pkce".equals(metadataMode) ? "plain" : "S256"),
+                    "scopes_supported", List.of("read"),
                     "authorization_response_iss_parameter_supported", dynamic,
                     "token_endpoint_auth_methods_supported", dynamic ? List.of("none") : List.of("client_secret_basic")));
         }
@@ -210,7 +215,7 @@ final class McpOAuthFixture implements AutoCloseable {
                 return;
             }
             int version = exchanges.get() + refreshes.get();
-            accessToken = "fixture-access-" + id + "-" + version;
+            accessToken = accessTokenPrefix + id + "-" + version;
             accessTokens.add(accessToken);
             var tokens = new LinkedHashMap<String, Object>();
             tokens.put("access_token", accessToken);
@@ -224,7 +229,11 @@ final class McpOAuthFixture implements AutoCloseable {
             }
             switch (tokenMode) {
                 case "token_type" -> tokens.remove("token_type");
-                case "access_token" -> tokens.put("access_token", ",");
+                case "space_access_field" -> tokens.put("access_token", "private fixture value");
+                case "control_access_field" -> tokens.put("access_token", "fixture\u0001value");
+                case "newline_access_field" -> tokens.put("access_token", "fixture\r\nvalue");
+                case "unicode_access_field" -> tokens.put("access_token", "fixtureé");
+                case "empty_access_field" -> tokens.put("access_token", "");
                 case "missing_access_field" -> tokens.remove("access_token");
                 case "numeric_access_field" -> tokens.put("access_token", 17);
                 case "oversized_access_field" -> tokens.put("access_token", "x".repeat(16385));
@@ -237,6 +246,10 @@ final class McpOAuthFixture implements AutoCloseable {
 
         private void mcp(HttpExchange request) throws IOException {
             String auth = request.getRequestHeaders().getFirst("Authorization");
+            if (auth != null) {
+                lastAuthorization = auth;
+                credentialRequests.incrementAndGet();
+            }
             if (auth == null || !auth.startsWith("Bearer ") || !accessTokens.contains(auth.substring(7)) || revoked) {
                 challenges.incrementAndGet();
                 String challenge = "fallback".equals(metadataMode) ? "Bearer scope=\"read\""

@@ -118,29 +118,24 @@ final class McpOAuthProtocol {
             registration = requiredUri(text(authorizationServer, "registration_endpoint"), issuerOrigin, local);
         }
 
-        Set<String> scopes = new LinkedHashSet<>(server.oauth().scopes());
-        List<String> resourceScopes = strings(protectedResource, "scopes_supported");
-        if (resourceScopes.stream().anyMatch(scope -> !SCOPE.matcher(scope).matches())) {
-            throw incompatible("MCP 资源返回了无效的 scope");
-        }
-        if (scopes.isEmpty()) {
-            if (challenge.containsKey("scope")) {
-                scopes.addAll(scopes(challenge.get("scope")));
-                if (!resourceScopes.isEmpty() && !resourceScopes.containsAll(scopes)) {
-                    throw incompatible("MCP 认证挑战与资源元数据的 scope 不一致，连接已暂停，请联系服务提供方");
-                }
-            } else {
-                scopes.addAll(resourceScopes);
+        List<String> requestedScopes = server.oauth().scopes();
+        if (challenge.containsKey("scope")) {
+            List<String> requiredScopes = scopes(challenge.get("scope"));
+            if (requestedScopes.isEmpty()) {
+                requestedScopes = requiredScopes;
+            } else if (!requestedScopes.containsAll(requiredScopes)) {
+                throw incompatible("MCP 认证挑战所需的 scope 超出连接的显式配置");
             }
-        }
-        List<String> serverScopes = strings(authorizationServer, "scopes_supported");
-        if (!serverScopes.isEmpty() && !serverScopes.containsAll(scopes)) {
-            throw incompatible("OAuth scope 与授权服务器公布的权限不匹配");
+        } else if (requestedScopes.isEmpty()) {
+            requestedScopes = strings(protectedResource, "scopes_supported");
+            if (requestedScopes.stream().anyMatch(scope -> !SCOPE.matcher(scope).matches())) {
+                throw incompatible("MCP 资源返回了无效的 scope");
+            }
         }
         return new Metadata(resource, issuer, authorization, token, registration,
                 grants.contains("refresh_token"),
                 authorizationServer.path("authorization_response_iss_parameter_supported").asBoolean(false),
-                Set.copyOf(scopes));
+                Set.copyOf(requestedScopes));
     }
 
     private static URI selectIssuer(Server server, List<String> advertised) {
@@ -372,7 +367,8 @@ final class McpOAuthProtocol {
         if (access.isEmpty() || access.length() > 16384) {
             throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_LENGTH);
         }
-        if (!access.matches("[A-Za-z0-9._~+/-]+=*")) {
+        // 不透明令牌原样进入 Authorization 请求头，范围限于可安全发送的非空白 ASCII。
+        if (!access.matches("[!-~]+")) {
             throw tokenResponse(McpAuthorizationResult.ACCESS_TOKEN_FORMAT);
         }
         return access;
