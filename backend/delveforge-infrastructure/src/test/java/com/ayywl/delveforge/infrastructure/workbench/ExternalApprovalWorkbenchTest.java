@@ -1,6 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.agent.AgentContextBudget;
+import com.ayywl.delveforge.application.agent.AgentModelPort;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.ConversationAgent;
 import com.ayywl.delveforge.application.workbench.ExternalAction;
@@ -38,12 +39,14 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -70,6 +73,7 @@ class ExternalApprovalWorkbenchTest {
     private ExecutorService workers;
     private McpClientManager mcp;
     private SQLiteDataSource database;
+    private WorkbenchModels models;
     private SqliteWorkbench store;
     private ConversationAgent agent;
     private String project;
@@ -85,6 +89,8 @@ class ExternalApprovalWorkbenchTest {
     private volatile boolean merged;
     private volatile JsonNode dispatched;
     private volatile String proposalArguments;
+    private volatile AgentModelPort catalogueModel;
+    private volatile boolean revisedSchema;
     private volatile McpConfiguration.FileReplacement fileReplacement = McpConfiguration::atomicReplace;
     private volatile CountDownLatch writeGate = new CountDownLatch(0);
 
@@ -113,13 +119,13 @@ class ExternalApprovalWorkbenchTest {
         chat = previous.conversation(project, "approval validation");
         Flyway.configure().dataSource(database).locations("classpath:db/workbench").load().migrate();
 
-        var models = mock(WorkbenchModels.class);
+        models = mock(WorkbenchModels.class);
         var choice = new WorkbenchModels.Choice("fixture", "local", "off");
         var frozen = new WorkbenchModels.Frozen(choice, "fixture", "", "", "fixture",
                 new AgentContextBudget(32_000, 2000, .9), "fixture");
         when(models.initialChoice()).thenReturn(choice);
         when(models.freeze(choice)).thenReturn(frozen);
-        when(models.bind(frozen)).thenReturn(new WorkbenchModels.Binding((history, tools) -> {
+        AgentModelPort approvalModel = (history, tools) -> {
             if (history.getLast().role().equals("user") && history.getLast().text().equals("merge!")) {
                 var definition = tools.stream().filter(tool -> tool.name().contains(TOOL)).findFirst();
                 if (definition.isPresent()) {
@@ -129,11 +135,17 @@ class ExternalApprovalWorkbenchTest {
                 }
             }
             return new AgentProtocol.Reply("Fixture recorded the result", List.of(), 1L);
-        }, (messages, tools) -> 120));
+        };
+        when(models.bind(frozen)).thenAnswer(invocation -> new WorkbenchModels.Binding(
+                catalogueModel == null ? approvalModel : catalogueModel, (messages, tools) -> 120));
         mcp = new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
                 name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? McpOAuthFixture.MASTER : null,
                 json, Duration.ofSeconds(2), database, Clock.systemUTC(),
                 (staged, target) -> fileReplacement.replace(staged, target));
+        openAgent();
+    }
+
+    private void openAgent() throws IOException {
         store = new SqliteWorkbench(database, json, 2, models, new WorkbenchSkills(root), mcp);
         agent = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")),
                 new WorkbenchIntegrationTest.Guest(), models, json, 12, mcp);
@@ -170,6 +182,157 @@ class ExternalApprovalWorkbenchTest {
     private com.fasterxml.jackson.databind.node.ObjectNode arguments() {
         return json.createObjectNode().put("owner", "fixture").put("repo", "test").put("pullNumber", 7)
                 .put("expectedHeadSha", HEAD).put("merge_method", "squash");
+    }
+
+    private void configureCatalogue() throws IOException {
+        var connection = Map.of("enabled", true, "transport", "streamable-http", "allowLoopbackHttp", true,
+                "url", "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp", "discoverTools", true);
+        json.writeValue(root.resolve("mcp.json").toFile(), Map.of("mcpServers", Map.of("fixture", connection)));
+    }
+
+    private static AgentProtocol.Reply searchTail() {
+        var search = new AgentProtocol.ToolCall("find", "search_mcp_tools", "{\"query\":\"tail_item\"}");
+        return new AgentProtocol.Reply("", List.of(search), 1L);
+    }
+
+    @Test
+    void correctedReplyCannotRediscloseConsumedHitsAndTransportRetryUsesSameDecision() throws Exception {
+        configureCatalogue();
+        var requests = new CopyOnWriteArrayList<List<AgentProtocol.ToolSpec>>();
+        catalogueModel = new AgentModelPort() {
+            @Override
+            public AgentProtocol.Reply call(List<AgentProtocol.Message> history, List<AgentProtocol.ToolSpec> tools) {
+                requests.add(tools);
+                if (requests.size() == 1) {
+                    return searchTail();
+                }
+                if (requests.size() == 2) {
+                    agent.receive(chat, "correction", "updated request");
+                    return new AgentProtocol.Reply("superseded", List.of(), 1L);
+                }
+                return new AgentProtocol.Reply("finished", List.of(), 1L);
+            }
+
+            @Override
+            public AgentProtocol.Reply call(List<AgentProtocol.Message> history, List<AgentProtocol.ToolSpec> tools,
+                    BooleanSupplier admit) {
+                if (requests.size() == 1) {
+                    // 同一逻辑决策的首次传输与重试各申请一次额度。
+                    assertTrue(admit.getAsBoolean());
+                }
+                return AgentModelPort.super.call(history, tools, admit);
+            }
+        };
+        var tail = mcp.discover().stream().filter(tool -> tool.name().equals("tail_item"))
+                .findFirst().orElseThrow().definition();
+        String run = agent.receive(chat, "initial", "search catalogue").runId();
+        finished(run);
+        assertEquals(List.of(false, true, false), requests.stream().map(tools -> tools.contains(tail)).toList());
+        var jdbc = new JdbcTemplate(database);
+        assertEquals(4, jdbc.queryForObject("SELECT requests FROM run WHERE id=?", Integer.class, run));
+        assertEquals(0, jdbc.queryForObject("SELECT accepted FROM model_turn WHERE run_id=? AND text='superseded'",
+                Integer.class, run));
+        assertTrue(store.searchHits(run).ids().isEmpty());
+    }
+
+    @Test
+    void rejectedAdmissionAndSummaryPreserveHitsButAdmittedFailureConsumesAcrossRestart() throws Exception {
+        configureCatalogue();
+        var requests = new CopyOnWriteArrayList<List<AgentProtocol.ToolSpec>>();
+        catalogueModel = (history, tools) -> {
+            requests.add(tools);
+            return switch (requests.size()) {
+                case 1 -> searchTail();
+                case 2 -> throw new IllegalStateException("fixture interrupted after admission");
+                default -> new AgentProtocol.Reply("finished", List.of(), 1L);
+            };
+        };
+        var tail = mcp.discover().stream().filter(tool -> tool.name().equals("tail_item"))
+                .findFirst().orElseThrow().definition();
+        String run = agent.receive(chat, "initial", "search catalogue", 1).runId();
+        await(() -> store.run(run).state() == RunState.PAUSED);
+        var pending = store.searchHits(run);
+        assertEquals(List.of(tail.name()), pending.ids());
+        assertEquals(run, store.start(chat, 12, 5));
+        assertTrue(store.requestModel(run)); // 摘要只扣额度。
+        assertEquals(pending, store.searchHits(run));
+        store.state(run, RunState.PAUSED, "fixture paused");
+        assertEquals(run, agent.start(chat));
+        await(() -> requests.size() == 2 && store.run(run).state() == RunState.PAUSED);
+        agent.close();
+        openAgent();
+        assertTrue(store.searchHits(run).ids().isEmpty());
+        assertEquals(run, agent.start(chat));
+        finished(run);
+        assertEquals(List.of(false, true, false), requests.stream().map(tools -> tools.contains(tail)).toList());
+        assertEquals(0, writes.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void searchDisclosesPageTwoOnlyOnNextDecisionAndApprovalRechecksSchema(boolean change) throws Exception {
+        configureCatalogue();
+        var requests = new CopyOnWriteArrayList<List<AgentProtocol.ToolSpec>>();
+        var replies = new CopyOnWriteArrayList<AgentProtocol.Message>();
+        catalogueModel = (history, tools) -> new AgentProtocol.Reply("setup", List.of(), 1L);
+        var status = mcp.status().servers().stream().filter(item -> item.id().equals("fixture")).findFirst().orElseThrow();
+        assertEquals(37, status.toolCount());
+        assertEquals(37, status.discoveredTools().size());
+        var expected = mcp.discover().stream().filter(tool -> tool.name().equals("tail_item"))
+                .findFirst().orElseThrow().definition();
+        assertTrue(expected.schema().contains("9007199254740993"));
+        var candidate = new AgentProtocol.ToolCall("guessed", expected.name(), "{\"key\":\"sample\"}");
+        catalogueModel = (history, tools) -> {
+            requests.add(tools);
+            replies.add(history.getLast());
+            return switch (requests.size()) {
+                case 1 -> new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("search", "search_mcp_tools",
+                        "{\"query\":\"rare keyword\",\"server\":\"fixture\"}"), candidate), 1L);
+                case 2 -> new AgentProtocol.Reply("", List.of(
+                        new AgentProtocol.ToolCall("confirmed", candidate.name(), candidate.arguments())), 1L);
+                default -> new AgentProtocol.Reply("finished", List.of(), 1L);
+            };
+        };
+        String run = agent.receive(chat, UUID.randomUUID().toString(), "find fixture").runId();
+        var pending = awaiting(run);
+        assertEquals("confirmed", pending.providerId());
+        assertEquals(0, writes.get());
+        assertEquals(2, requests.size());
+        assertTrue(requests.getFirst().stream().anyMatch(spec -> spec.name().equals("search_mcp_tools")));
+        assertFalse(requests.getFirst().contains(expected));
+        assertTrue(requests.get(1).contains(expected));
+        assertTrue(json.readTree(replies.get(1).text()).path("notStarted").asBoolean());
+        var jdbc = new JdbcTemplate(database);
+        String result = jdbc.queryForObject("SELECT result FROM invocation WHERE provider_id='search'", String.class);
+        assertEquals(expected.name(), json.readTree(result).at("/value/0/id").asText());
+        assertFalse(result.contains("schema"));
+        assertFalse(result.contains("9007199254740993"));
+        assertFalse(store.capabilities(run).tools().contains(expected));
+        assertTrue(store.decisionCapabilities(run, pending.id()).tools().contains(expected));
+
+        revisedSchema = change;
+        agent.decideApproval(chat, pending.id(), true);
+        finished(run);
+        assertEquals(3, requests.size());
+        assertFalse(requests.getLast().contains(expected));
+        assertEquals(change ? 0 : 1, writes.get());
+        assertEquals(change ? ExternalAction.State.STALE : ExternalAction.State.SUCCEEDED, state(pending));
+        if (!change) {
+            assertEquals("sample", dispatched.path("key").asText());
+            assertTrue(replies.getLast().text().contains("tail response"));
+        }
+    }
+
+    private Object cataloguePage(JsonNode request) {
+        if (!request.path("params").hasNonNull("cursor")) {
+            var tools = IntStream.range(0, 36).mapToObj(index -> Map.of("name", "item_" + index,
+                    "inputSchema", Map.of("type", "object", "properties", Map.of()))).toList();
+            return Map.of("tools", tools, "nextCursor", "tail");
+        }
+        assertEquals("tail", request.at("/params/cursor").asText());
+        var fields = Map.of("key", STRING, "value", decimalBound(revisedSchema ? "100" : "9007199254740993.0"));
+        return Map.of("tools", List.of(Map.of("name", "tail_item", "description", "rare keyword",
+                "inputSchema", Map.of("type", "object", "properties", fields, "required", List.of("key")))));
     }
 
     @Test
@@ -756,10 +919,17 @@ class ExternalApprovalWorkbenchTest {
             Object result = switch (method) {
                 case "initialize" -> Map.of("protocolVersion", request.at("/params/protocolVersion").asText(),
                         "capabilities", Map.of("tools", Map.of()), "serverInfo", Map.of("name", "fixture", "version", "1"));
-                case "tools/list" -> Map.of("tools", List.of(
+                case "tools/list" -> catalogueModel != null ? cataloguePage(request) : Map.of("tools", List.of(
                         Map.of("name", "review_item", "inputSchema", schema("method", STRING)),
                         Map.of("name", TOOL, "inputSchema", schema("expectedHeadSha", STRING, "merge_method", STRING))));
-                case "tools/call" -> request.at("/params/name").asText().equals(TOOL) ? write(args) : read(args);
+                case "tools/call" -> {
+                    if (request.at("/params/name").asText().equals("tail_item")) {
+                        writes.incrementAndGet();
+                        dispatched = args;
+                        yield Map.of("content", List.of(Map.of("type", "text", "text", "tail response")));
+                    }
+                    yield request.at("/params/name").asText().equals(TOOL) ? write(args) : read(args);
+                }
                 default -> throw new AssertionError(method);
             };
             if (result == null) {

@@ -1,6 +1,8 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
@@ -170,6 +172,31 @@ class McpGithubIssuesPresetTest {
         assertTrue(bodies.stream().noneMatch(body -> body.contains(token)));
         assertFalse(json.writeValueAsString(allowed).contains(token));
         assertFalse(json.writeValueAsString(client.githubStatus()).contains(token));
+    }
+
+    @Test
+    void presetRoutesBindHostIdentityAcrossRestartAndDoNotAdoptReplacementCredentials() throws Exception {
+        RemoteTool original = client.discover().getFirst();
+        var args = json.readTree("{\"method\":\"get\",\"owner\":\"o\",\"repo\":\"r\",\"issue_number\":1}");
+        client.close();
+        client = client(Duration.ofSeconds(3));
+        assertEquals(original, client.discover().getFirst());
+        assertEquals("issue [已隐藏]", client.execute(original, args).get("text"));
+        client.close();
+
+        String replacement = "rotated-fixture-credential";
+        client = new McpClientManager(root, true, endpoint, ignored -> replacement, json, Duration.ofSeconds(3));
+        int before = methods.size();
+        assertThrows(WorkbenchRejection.class, () -> client.execute(original, args));
+        var historical = new RemoteTool(original.server(), original.name(), original.definition());
+        assertThrows(WorkbenchRejection.class, () -> client.execute(historical, args));
+        assertEquals(before, methods.size());
+        RemoteTool current = client.discover().getFirst();
+        assertNotEquals(original.revision(), current.revision());
+        assertFalse(json.writeValueAsString(current).contains(replacement));
+        client.execute(current, args);
+        assertEquals("Bearer " + replacement, authHeaders.getLast());
+        assertEquals(2, methods.stream().filter("tools/call"::equals).count());
     }
 
     @Test

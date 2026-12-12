@@ -10,11 +10,11 @@ import com.ayywl.delveforge.application.workbench.ExternalAction.SessionAccess;
 import com.ayywl.delveforge.application.workbench.ExternalAction.State;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.McpApprovalSessions;
+import com.ayywl.delveforge.application.workbench.McpToolSelection;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RemoteTools.SessionPermit;
 import com.ayywl.delveforge.application.workbench.RemoteTools.SessionScope;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
-import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.ExecutionPolicy;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Selection;
@@ -434,13 +434,12 @@ public final class SqliteWorkbench implements Workbench {
         SkillCatalog catalog = skills == null ? new SkillCatalog(List.of(), List.of())
                 : skills.inspectCatalog(project, directory);
         RemoteTools.Discovery discovery = remote.snapshot();
-        if (model != null && !discovery.tools().isEmpty()) {
-            AgentTokenCounter counter = models.bind(model).counter();
-            long allowance = Math.min(12_000, model.budget().usableInputTokens() / 6);
-            discovery = boundRemoteSchemas(discovery, counter, allowance);
-        }
         var caps = RunCapabilities.freeze(skills == null ? "" : skills.instructions(project, directory),
                 catalog, discovery);
+        if (model != null && !discovery.tools().isEmpty()) {
+            var selection = new McpToolSelection(models.bind(model).counter(), model.budget().usableInputTokens());
+            caps = selection.initial(caps);
+        }
         if (catalog.skills().isEmpty()) {
             return new PreparedRun(project, model, caps);
         }
@@ -450,24 +449,6 @@ public final class SqliteWorkbench implements Workbench {
             throw new WorkbenchRejection(Kind.INVALID, "启用的 Skills 目录超过 " + catalogLimit + " tokens，请减少启用项");
         }
         return new PreparedRun(project, model, caps);
-    }
-
-    private static RemoteTools.Discovery boundRemoteSchemas(RemoteTools.Discovery discovery,
-            AgentTokenCounter counter, long allowance) {
-        var definitions = new ArrayList<RemoteTool>();
-        var diagnostics = new ArrayList<>(discovery.diagnostics());
-        long baseline = counter.countPromptTokens(List.of(), List.of());
-        for (RemoteTool tool : discovery.tools()) {
-            long cost = Math.max(0, counter.countPromptTokens(List.of(), List.of(tool.definition())) - baseline);
-            if (cost <= allowance) {
-                definitions.add(tool);
-                allowance -= cost;
-            } else if (diagnostics.size() < 24) {
-                diagnostics.add(new Diagnostic("mcp:" + tool.server() + "/" + tool.name(),
-                        "工具定义超过当前模型的 MCP 容量"));
-            }
-        }
-        return new RemoteTools.Discovery(definitions, diagnostics);
     }
 
     private WorkbenchModels.Frozen currentModel(String conversation) {
@@ -872,20 +853,21 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     @Override
-    public boolean requestModel(String id) {
+    public boolean requestModel(String id, long searchBatch) {
         return tx(
                 () -> {
-                    if (jdbc.update(
-                                    "UPDATE run SET requests=requests+1 WHERE id=? AND"
-                                            + " state='RUNNING' AND stop=0 AND requests<allowance",
-                                    id)
-                            == 1) {
+                    // 请求即使没有可采纳的回复也已经消费命中。额度不足、停止或过期视图均不推进游标。
+                    if (jdbc.update("""
+                            UPDATE run SET requests=requests+1, mcp_search_through=max(mcp_search_through,?)
+                            WHERE id=? AND state='RUNNING' AND stop=0 AND requests<allowance
+                              AND (?=0 OR mcp_search_through<?)
+                            """, searchBatch, id, searchBatch, searchBatch) == 1) {
                         changes.mark(Part.RUN, run(id).conversationId(), id);
                         return true;
                     }
                     int paused = jdbc.update(
                             "UPDATE run SET state='PAUSED', detail='已达到本任务的模型请求总上限' WHERE id=? AND"
-                                    + " state='RUNNING' AND stop=0",
+                                    + " state='RUNNING' AND stop=0 AND requests>=allowance",
                             id);
                     if (paused != 0) {
                         changedState(run(id).conversationId(), id, true);
@@ -895,7 +877,42 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     @Override
-    public boolean assistant(String id, AgentProtocol.Reply reply) {
+    public SearchHits searchHits(String run) {
+        // 仅读取上一个决策批次中宿主已成功配对的候选标识。摘要、历史文本和远端输出不能引入候选。
+        return jdbc.query("""
+                SELECT i.assistant_seq, json_extract(hit.value,'$.id')
+                FROM invocation i JOIN run r ON r.id=i.run_id, json_each(i.result,'$.value') hit
+                WHERE i.run_id=? AND i.assistant_seq>r.mcp_search_through
+                  AND i.assistant_seq=(SELECT max(assistant_seq) FROM invocation WHERE run_id=?)
+                  AND i.name=? AND i.executor='HOST' AND i.state='FINISHED'
+                  AND json_extract(i.result,'$.operationStatus')='SUCCEEDED'
+                ORDER BY i.position,hit.key LIMIT 32
+                """, rows -> {
+                    long batch = 0;
+                    var ids = new ArrayList<String>();
+                    while (rows.next()) {
+                        batch = rows.getLong(1);
+                        ids.add(rows.getString(2));
+                    }
+                    return new SearchHits(batch, ids);
+                }, run, run, McpToolSelection.NAME);
+    }
+
+    @Override
+    public RunCapabilities decisionCapabilities(String run, String invocation) {
+        var frozen = capabilities(run);
+        if (frozen.mcpCatalogues().isEmpty()) {
+            return frozen;
+        }
+        var routes = jdbc.queryForObject("""
+                SELECT r.mcp_routes FROM invocation i JOIN record r ON i.assistant_seq=r.seq AND i.run_id=r.run_id
+                WHERE i.run_id=? AND i.id=?
+                """, String.class, run, invocation);
+        return frozen.withRoutes(List.of(read(routes, RemoteTool[].class)));
+    }
+
+    @Override
+    public boolean assistant(String id, AgentProtocol.Reply reply, List<RemoteTool> routes) {
         return tx(
                 () -> {
                     Run run = run(id);
@@ -925,7 +942,11 @@ public final class SqliteWorkbench implements Workbench {
                     if (stored != null) {
                         jdbc.update("UPDATE record SET model_message=? WHERE seq=?", stored, seq);
                     }
-                    var remoteNames = reply.calls().isEmpty() ? Set.<String>of() : capabilities(id).remoteTools().stream()
+                    // 与提议同一事务记录实际请求视图。批次中的搜索不能补充本批次的路由。
+                    if (!reply.calls().isEmpty() && !capabilities(id).mcpCatalogues().isEmpty()) {
+                        jdbc.update("UPDATE record SET mcp_routes=? WHERE seq=?", encode(routes), seq);
+                    }
+                    var remoteNames = routes.stream()
                             .map(tool -> tool.definition().name()).collect(java.util.stream.Collectors.toSet());
                     int ordinal = 0;
                     for (var call : reply.calls()) {
@@ -941,7 +962,8 @@ public final class SqliteWorkbench implements Workbench {
                                 call.name(),
                                 call.arguments(),
                                 remoteNames.contains(call.name()) ? "MCP" :
-                                        Set.of("Lookup", "Preview").contains(call.name()) ? "HOST" : "CONTAINER");
+                                        Set.of("Lookup", "Preview", McpToolSelection.NAME).contains(call.name())
+                                                ? "HOST" : "CONTAINER");
                     }
                     if (reply.calls().isEmpty()) {
                         jdbc.update(
@@ -1038,12 +1060,12 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     private Optional<RemoteTool> approvalRoute(Call call) {
-        return capabilities(call.runId()).remoteTools().stream().filter(route ->
+        return decisionCapabilities(call.runId(), call.id()).remoteTools().stream().filter(route ->
                 route.definition().name().equals(call.name()) && route.policy().requiresApproval()).findFirst();
     }
 
     private Optional<RemoteTool> sessionRoute(Approval approval) {
-        return capabilities(approval.runId()).remoteTools().stream().filter(route ->
+        return decisionCapabilities(approval.runId(), approval.callId()).remoteTools().stream().filter(route ->
                 route.policy() == ExecutionPolicy.ASK && route.server().equals(approval.action().server())
                         && route.name().equals(approval.action().tool())
                         && Objects.equals(route.revision(), approval.action().revision())).findFirst();
@@ -1206,7 +1228,7 @@ public final class SqliteWorkbench implements Workbench {
             throw new WorkbenchRejection(Kind.INVALID, "此操作仅可单次审批，或原会话已结束");
         }
         RemoteTool route = sessionRoute(approval).orElseThrow();
-        SessionScope scope = remote.sessionScope(route, capabilities(approval.runId()));
+        SessionScope scope = remote.sessionScope(route, decisionCapabilities(approval.runId(), invocation));
         return tx(() -> {
             Approval current = requirePendingApproval(conversation, invocation);
             Run run = run(approval.runId());

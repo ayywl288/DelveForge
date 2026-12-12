@@ -372,18 +372,19 @@ public final class ConversationAgent implements AutoCloseable {
             }
             var snapshot = store.next(id);
             var runtime = runModels.computeIfAbsent(id, resolveModel);
-            var messages = runtime.context().build(snapshot);
+            var decision = remote == RemoteTools.NONE ? runtime.context() : runtime.context().decision(id, remote);
+            var messages = decision.build(snapshot);
             if (messages.isEmpty()) {
                 continue;
             }
             var admitted =
-                    ModelRequests.call(store, runtime.model(), id, messages, runtime.context().tools());
+                    ModelRequests.call(store, runtime.model(), id, messages, decision.tools(), decision.searchBatch());
             if (admitted.isEmpty()) {
                 continue;
             }
             var reply = admitted.get();
             validate(reply);
-            store.assistant(id, reply);
+            store.assistant(id, reply, decision.routes());
         }
     }
 
@@ -408,12 +409,16 @@ public final class ConversationAgent implements AutoCloseable {
             reconcileRun(run.id());
             return false;
         }
-        var capabilities = store.capabilities(run.id());
+        var capabilities = store.decisionCapabilities(run.id(), call.id());
         if (capabilities.tools().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
             skip(call, "本任务未登记此工具，调用未开始");
             return true;
         }
         try {
+            if (call.name().equals(McpToolSelection.NAME)) {
+                search(call, capabilities);
+                return true;
+            }
             if (call.executor().equals("MCP")) {
                 if (call.arguments().length() > 64 * 1024) {
                     skip(call, "远端工具参数超出大小限制，未执行");
@@ -462,6 +467,22 @@ public final class ConversationAgent implements AutoCloseable {
             gap = true;
         }
         return finish(active, gap, timeout);
+    }
+
+    private void search(Workbench.Call call, RunCapabilities capabilities) {
+        if (call.arguments().length() > 1024 || !store.admitHost(call)) {
+            skip(call, "搜索参数过长或任务已改变，未执行");
+            return;
+        }
+        try {
+            var args = mcpArguments.readTree(call.arguments());
+            var catalogue = McpToolSelection.current(capabilities, remote, false);
+            var candidates = McpToolSelection.search(args, catalogue);
+            store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED",
+                    "value", candidates)), null, false);
+        } catch (IllegalArgumentException | JsonProcessingException invalid) {
+            hostFailure(call, "请提供搜索关键词 query，可用 server 指定连接 ID");
+        }
     }
 
     private boolean remoteTool(Workbench.Run run, Workbench.Call call, JsonNode arguments, RunCapabilities capabilities) {

@@ -45,6 +45,11 @@ public interface RemoteTools {
         return new Discovery(discover(), List.of());
     }
 
+    /** 只读取此 Run 在入队时获准的连接。重启或失效后按原发现边界重新核对。 */
+    default List<RemoteTool> catalogue(Set<String> servers, boolean refresh) {
+        return discover().stream().filter(tool -> servers.contains(tool.server())).toList();
+    }
+
     boolean valid(RemoteTool tool, JsonNode arguments);
 
     Map<String, Object> execute(RemoteTool tool, JsonNode arguments);

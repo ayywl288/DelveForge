@@ -68,9 +68,10 @@ public final class ConversationContext {
     private final AgentTokenCounter counter;
     private final AgentContextBudget budget;
     private final ConversationRetention retention;
+    private final long searchBatch;
 
     // 只在各 Run 内暂缓无效摘要。持久检查点由 SQLite 持有，关闭任务后可释放重试位置。
-    private final ConcurrentHashMap<String, Deferred> deferred = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deferred> deferred;
 
     private record Deferred(long version, long through, long tokens) {}
 
@@ -88,6 +89,14 @@ public final class ConversationContext {
 
     public ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
             AgentContextBudget budget, RunCapabilities capabilities) {
+        this(store, model, counter, budget, capabilities, new ConcurrentHashMap<>(), 0);
+    }
+
+    private ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
+            AgentContextBudget budget, RunCapabilities capabilities, ConcurrentHashMap<String, Deferred> deferred,
+            long searchBatch) {
+        this.searchBatch = searchBatch;
+        this.deferred = deferred;
         this.capabilities = capabilities;
         this.tools = capabilities.tools();
         this.store = store;
@@ -95,6 +104,26 @@ public final class ConversationContext {
         this.counter = counter;
         this.budget = budget;
         this.retention = new ConversationRetention(store, model, counter, budget, tools);
+    }
+
+    /** 摘要、历史裁剪和真正发出的请求共用本次工具视图。 */
+    ConversationContext decision(String run, RemoteTools remote) {
+        if (capabilities.mcpCatalogues().isEmpty()) {
+            return this;
+        }
+        var hits = store.searchHits(run);
+        var live = McpToolSelection.current(capabilities, remote, !hits.ids().isEmpty());
+        var selection = new McpToolSelection(counter, budget.usableInputTokens());
+        var selected = selection.select(capabilities, live, hits.ids());
+        return new ConversationContext(store, model, counter, budget, selected, deferred, hits.batch());
+    }
+
+    long searchBatch() {
+        return searchBatch;
+    }
+
+    List<RunCapabilities.RemoteTool> routes() {
+        return capabilities.remoteTools();
     }
 
     private static String schema(String properties, String required) {
@@ -240,7 +269,7 @@ public final class ConversationContext {
 
         AgentProtocol.Reply reply;
         try {
-            var admitted = ModelRequests.call(store, model, run.id(), request, List.of());
+            var admitted = ModelRequests.call(store, model, run.id(), request, List.of(), 0);
             if (admitted.isEmpty()) {
                 return Outcome.NOT_ADMITTED;
             }

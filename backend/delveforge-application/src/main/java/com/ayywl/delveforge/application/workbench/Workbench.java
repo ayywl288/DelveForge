@@ -159,9 +159,28 @@ public interface Workbench {
 
     Snapshot next(String run);
 
-    boolean requestModel(String run);
+    default boolean requestModel(String run) {
+        return requestModel(run, 0);
+    }
 
-    boolean assistant(String run, AgentProtocol.Reply reply);
+    /** 正数为本次决策采用的搜索批次。首个获准的传输尝试在扣减额度时一并消费。 */
+    boolean requestModel(String run, long searchBatch);
+
+    default boolean assistant(String run, AgentProtocol.Reply reply) {
+        return assistant(run, reply, capabilities(run).remoteTools());
+    }
+
+    boolean assistant(String run, AgentProtocol.Reply reply, List<RunCapabilities.RemoteTool> routes);
+
+    RunCapabilities decisionCapabilities(String run, String invocation);
+
+    record SearchHits(long batch, List<String> ids) {
+        public SearchHits {
+            ids = List.copyOf(ids);
+        }
+    }
+
+    SearchHits searchHits(String run);
 
     List<Call> pending(String run);
 

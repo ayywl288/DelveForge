@@ -2,6 +2,7 @@ package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.agent.AgentProtocol.ToolSpec;
 import com.ayywl.delveforge.application.workbench.ExternalAction;
+import com.ayywl.delveforge.application.workbench.McpToolSelection;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
@@ -67,7 +68,6 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     private static final long DISCOVERY_NANOS = TimeUnit.SECONDS.toNanos(8);
     private static final int MAX_PAGES = 8;
     private static final int MAX_DISCOVERED_TOOLS = 256;
-    private static final int MAX_EXPOSED_TOOLS = 32;
     private static final TypeReference<Map<String, Object>> ARGUMENTS = new TypeReference<>() {};
     private static final JacksonMcpJsonMapper SDK_JSON = new JacksonMcpJsonMapper(JsonMapper.builder()
             .enable(tools.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).build());
@@ -86,20 +86,21 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
     }
 
-    private record Catalogue(List<RemoteTool> tools, String version) {}
     private record Inspection(Status status, Discovery discovery) {}
 
-    private record Matched(Server server, Lease lease) {}
+    private record Matched(Server server, Lease lease, Report live) {}
 
-    private static final String APPROVED_DISPATCH = "delveforge.mcp.approved-dispatch";
-    private final ThreadLocal<ApprovedDispatch> approvedDispatch = new ThreadLocal<>();
+    private static final String TOOL_DISPATCH = "delveforge.mcp.tool-dispatch";
+    private final ThreadLocal<ToolDispatch> toolDispatch = new ThreadLocal<>();
 
-    private static final class ApprovedDispatch {
+    private static final class ToolDispatch {
+        final String catalogueVersion;
         final SessionPermit permit;
         // 发送与取消只能有一方取走这次机会。确认未发送后，迟到的请求定制器也不能继续。
         final AtomicBoolean pending = new AtomicBoolean(true);
 
-        ApprovedDispatch(SessionPermit permit) {
+        ToolDispatch(String catalogueVersion, SessionPermit permit) {
+            this.catalogueVersion = catalogueVersion;
             this.permit = permit;
         }
     }
@@ -314,7 +315,16 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         return inspect().discovery();
     }
 
+    @Override
+    public List<RemoteTool> catalogue(Set<String> servers, boolean refresh) {
+        return inspect(servers, refresh).discovery().tools();
+    }
+
     private Inspection inspect() {
+        return inspect(null, true);
+    }
+
+    private Inspection inspect(Set<String> scope, boolean refresh) {
         var observed = activeConnections();
         var loaded = configuration.load();
         Map<String, Server> servers = new TreeMap<>(loaded.servers());
@@ -323,6 +333,9 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         var pending = new LinkedHashMap<String, Future<Report>>();
         long deadline = System.nanoTime() + DISCOVERY_NANOS;
         for (Server server : servers.values()) {
+            if (scope != null && !scope.contains(server.id())) {
+                continue;
+            }
             boolean configured = configured(server);
             if (!server.enabled()) {
                 reports.put(server.id(), unavailable(server, configured, McpConnectionState.DISABLED, "连接未启用"));
@@ -344,7 +357,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 continue;
             }
             try {
-                pending.put(server.id(), discovery.submit(() -> discover(server)));
+                pending.put(server.id(), discovery.submit(() -> discover(server, refresh)));
             } catch (RejectedExecutionException busy) {
                 reports.put(server.id(), unavailable(server, true, McpConnectionState.NETWORK_FAILURE,
                         "发现队列繁忙，请重试"));
@@ -387,11 +400,11 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             var toolDiagnostics = new ArrayList<>(status.tools());
             int count = 0;
             for (RemoteTool tool : report.tools()) {
-                if (tools.size() < MAX_EXPOSED_TOOLS && names.add(tool.definition().name())) {
+                if (names.add(tool.definition().name())) {
                     tools.add(tool);
                     count++;
                 } else {
-                    toolDiagnostics.add(toolProblem(status.id(), tool.name(), "工具名重复或已达到全局公开数量上限"));
+                    toolDiagnostics.add(toolProblem(status.id(), tool.name(), "工具名重复"));
                 }
             }
             if (status.reason() != null) {
@@ -424,14 +437,21 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 state, List.of(), server.settings(), server.revision(), server.legacy()), List.of());
     }
 
-    private Report discover(Server server) {
+    private Report discover(Server server, boolean refresh) {
         Connection connection = null;
         Session session = null;
         RuntimeException failure = null;
         try {
             Lease lease = credentials.acquire(server);
             connection = connection(server);
+            if (!refresh) {
+                Report cached = connection.cached(lease);
+                if (cached != null) {
+                    return cached;
+                }
+            }
             session = connection.acquire(lease);
+            long epoch = connection.catalogueEpoch();
             initialise(session);
             Map<String, McpSchema.Tool> listed = new HashMap<>();
             Set<String> duplicates = new HashSet<>();
@@ -456,7 +476,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 cursor = page.nextCursor();
             } while (cursor != null && !cursor.isEmpty());
             Report adapted = adapt(server, lease, listed, duplicates);
-            return new Report(adapted.status(), adapted.tools(), connection.recordCatalogue(adapted.tools()));
+            credentials.requireCurrent(server, lease);
+            return connection.recordCatalogue(session, epoch, adapted);
         } catch (RuntimeException error) {
             failure = error;
             RuntimeException safe = connectionFailure(server, session, error);
@@ -482,10 +503,6 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             listed.keySet().stream().sorted().forEach(candidates::add);
         }
         for (String name : candidates) {
-            if (tools.size() == McpConfiguration.MAX_ALLOWED) {
-                problems.add(new Diagnostic("mcp:" + server.id(), "可用工具已达到单连接上限"));
-                break;
-            }
             if (server.policy(name) == ExecutionPolicy.DENY) {
                 problems.add(toolProblem(server.id(), name, "执行策略禁止调用该工具"));
                 continue;
@@ -579,8 +596,6 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         if (server == null || !server.enabled()) {
             throw invalid("远端连接 " + tool.server() + " 已禁用、移除或不可读取，调用未发送");
         }
-        boolean legacy = tool.revision() == null && server.legacy() && server.generation() == 0
-                && GithubIssuesPreset.EXPOSED.equals(tool.definition().name()) && GithubIssuesPreset.TOOL.equals(tool.name());
         if ((!server.entry().discoverTools() && !server.entry().allowedTools().contains(tool.name()))
                 || server.policy(tool.name()) != expected || tool.policy() != expected) {
             throw invalid("远端连接 " + tool.server() + " 的配置或执行权限已变更，请使用新的 Run");
@@ -591,10 +606,16 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
-        if (!legacy && !lease.revision(server).equals(tool.revision())) {
+        // 旧预设记录可以回放，但缺少凭据身份的路由不能继承当前宿主的访问权限。
+        if (!lease.revision(server).equals(tool.revision())) {
             throw invalid("远端连接 " + tool.server() + " 的配置或授权已变更，请使用新的 Run");
         }
-        return new Matched(server, lease);
+        // 在读操作、审批和已批准发送前核对远端最新定义。固定只读预设继续使用其专用约束。
+        Report live = server.legacy() ? null : discover(server, true);
+        if (live != null && !live.tools().contains(tool)) {
+            throw invalid("远端工具定义或授权已失效，调用未发送");
+        }
+        return new Matched(server, lease, live);
     }
 
     @Override
@@ -618,7 +639,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         ObjectNode target = policy.target(json, args);
         var review = policy.review(json, args, target, (probe, readArgs) -> {
             String readServer = probe.server() == null ? tool.server() : probe.server();
-            RemoteTool read = capabilities.remoteTools().stream()
+            RemoteTool read = McpToolSelection.current(capabilities, this, false).stream()
                     .filter(candidate -> candidate.server().equals(readServer) && candidate.name().equals(probe.tool())
                             && candidate.policy() == ExecutionPolicy.ALLOW)
                     .findFirst().orElseThrow(() -> invalid("当前 Run 缺少审阅依赖的只读工具"));
@@ -676,7 +697,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     @Override
     public SessionScope sessionScope(RemoteTool tool, RunCapabilities capabilities) {
         Matched matched = matching(tool, ExecutionPolicy.ASK);
-        Report live = discover(matched.server());
+        Report live = matched.live();
         var pinned = capabilities.remoteTools().stream()
                 .filter(candidate -> candidate.server().equals(tool.server())
                         && candidate.policy() == ExecutionPolicy.ASK)
@@ -716,7 +737,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         Connection connection = null;
         Session session = null;
         RuntimeException failure = null;
-        ApprovedDispatch dispatch = tool.policy().requiresApproval() ? new ApprovedDispatch(permit) : null;
+        ToolDispatch dispatch = matched.live() == null ? null
+                : new ToolDispatch(matched.live().catalogueVersion(), permit);
         try {
             if (!valid(tool, args)) {
                 throw invalid("此远端工具或参数未获准，调用未发送");
@@ -730,13 +752,13 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             requireSessionPermit(server.id(), permit);
             var request = new McpSchema.CallToolRequest(tool.name(), json.convertValue(args, ARGUMENTS), null);
             if (dispatch != null) {
-                approvedDispatch.set(dispatch);
+                toolDispatch.set(dispatch);
             }
             var result = session.sdk.callTool(request);
             return result(result, credentials.knownSecrets(lease));
         } catch (RuntimeException error) {
             failure = error;
-            if (dispatch != null && dispatch.pending.compareAndSet(true, false)) {
+            if (dispatch != null && dispatch.pending.compareAndSet(true, false) && tool.policy().requiresApproval()) {
                 for (Throwable cause = error; cause != null; cause = cause.getCause()) {
                     if (cause instanceof NotDispatched stale) {
                         throw stale;
@@ -746,7 +768,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             }
             throw sanitized(connectionFailure(server, session, error));
         } finally {
-            approvedDispatch.remove();
+            toolDispatch.remove();
             if (session != null) {
                 connection.release(session, failure, false);
             }
@@ -869,7 +891,10 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                         credentials.requireCurrent(live, lease);
                         lease.headers().forEach(request::setHeader);
                     }
-                    if (context.get(APPROVED_DISPATCH) instanceof ApprovedDispatch dispatch) {
+                    if (context.get(TOOL_DISPATCH) instanceof ToolDispatch dispatch) {
+                        if (!sessionScopeCurrent(server.id(), dispatch.catalogueVersion)) {
+                            throw new NotDispatched("远端工具目录已变更，操作未发送");
+                        }
                         requireSessionPermit(server.id(), dispatch.permit);
                         if (!dispatch.pending.compareAndSet(true, false)) {
                             throw new NotDispatched();
@@ -877,14 +902,14 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                     }
                 })
                 .connectTimeout(requestTimeout).maxResponseSize(512 * 1024).build();
-        return new Session(McpClient.sync(new ExplicitDiscoveryTransport(transport))
+        var explicit = new ExplicitDiscoveryTransport(transport, () -> invalidateCatalogue(server));
+        return new Session(McpClient.sync(explicit)
                 .requestTimeout(requestTimeout).initializationTimeout(requestTimeout)
                 .transportContextProvider(() -> {
-                    ApprovedDispatch dispatch = approvedDispatch.get();
+                    ToolDispatch dispatch = toolDispatch.get();
                     return dispatch == null ? McpTransportContext.EMPTY
-                            : McpTransportContext.create(Map.of(APPROVED_DISPATCH, dispatch));
+                            : McpTransportContext.create(Map.of(TOOL_DISPATCH, dispatch));
                 })
-                .toolsChangeConsumer(tools -> invalidateCatalogue(server))
                 .enableCallToolSchemaCaching(false).build(), lease);
     }
 
@@ -1025,7 +1050,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     private final class Connection {
         final Server server;
         Session current;
-        Catalogue catalogue;
+        Report catalogue;
+        long epoch;
         boolean retired;
         volatile boolean ready;
 
@@ -1033,21 +1059,38 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             this.server = server;
         }
 
-        synchronized String recordCatalogue(List<RemoteTool> tools) {
-            if (retired) {
-                throw invalid("宿主 MCP 连接已退役");
+        synchronized Report cached(Lease lease) {
+            if (retired || catalogue == null || catalogue.tools().isEmpty()
+                    || !catalogue.tools().getFirst().revision().equals(lease.revision(server))) {
+                return null;
             }
-            if (catalogue == null || !catalogue.tools().equals(tools)) {
-                catalogue = new Catalogue(List.copyOf(tools), UUID.randomUUID().toString());
+            return catalogue;
+        }
+
+        synchronized long catalogueEpoch() {
+            return epoch;
+        }
+
+        synchronized Report recordCatalogue(Session session, long observedEpoch, Report report) {
+            if (retired || current != session || epoch != observedEpoch) {
+                throw invalid("发现期间连接或目录已变更");
             }
-            return catalogue.version();
+            String version = catalogue == null ? UUID.randomUUID().toString() : catalogue.catalogueVersion();
+            if (catalogue != null && !catalogue.tools().equals(report.tools())) {
+                // 同一连接上较早开始的发现不能覆盖已经观察到的变化。
+                epoch++;
+                version = UUID.randomUUID().toString();
+            }
+            catalogue = new Report(report.status(), report.tools(), version);
+            return catalogue;
         }
 
         synchronized boolean catalogueCurrent(String version) {
-            return !retired && catalogue != null && catalogue.version().equals(version);
+            return !retired && catalogue != null && catalogue.catalogueVersion().equals(version);
         }
 
         synchronized void invalidateCatalogue() {
+            epoch++;
             catalogue = null;
         }
 
@@ -1074,6 +1117,9 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             synchronized (this) {
                 if (session == current && (discovering || failure != null)) {
                     ready = failure == null;
+                    if (discovering && failure != null) {
+                        invalidateCatalogue();
+                    }
                     if (interrupted(failure) || failure != null && session.sdk.getCurrentInitializationResult() == null) {
                         current = null;
                     }
