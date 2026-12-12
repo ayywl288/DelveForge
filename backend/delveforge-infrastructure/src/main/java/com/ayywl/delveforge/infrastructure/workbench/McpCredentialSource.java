@@ -6,6 +6,7 @@ import com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.Server;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.digest;
 import static com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.invalid;
@@ -35,7 +36,14 @@ final class McpCredentialSource {
             return oauth.acquire(server);
         }
         Map<String, String> headers = configuration.credentials(server);
-        return new Lease(null, headers, headerSecrets(headers));
+        // 宿主凭据没有 OAuth 授权 ID。按稳定请求头顺序绑定身份，替换凭据后旧 Run 不得复用。
+        String identity = null;
+        if (!headers.isEmpty() && !server.legacy()) {
+            var material = new StringBuilder();
+            new TreeMap<>(headers).forEach((name, value) -> material.append(name).append(':').append(value).append('\n'));
+            identity = digest(material.toString());
+        }
+        return new Lease(identity, headers, headerSecrets(headers));
     }
 
     void requireCurrent(Server server, Lease lease) {

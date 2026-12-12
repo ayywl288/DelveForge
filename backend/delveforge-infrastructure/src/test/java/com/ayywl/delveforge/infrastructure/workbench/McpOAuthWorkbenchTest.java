@@ -1,6 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.McpApprovalSessions;
+import com.ayywl.delveforge.application.workbench.McpToolSelection;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
@@ -99,6 +100,33 @@ class McpOAuthWorkbenchTest {
     void stop() {
         manager.close();
         fixture.close();
+    }
+
+    @Test
+    void runCatalogueSurvivesRefreshAndColdDiscoveryButRejectsReplacementAndDisconnect() {
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        var original = manager.discover();
+        var selection = new McpToolSelection((messages, tools) -> tools.size() * 100L, 1200);
+        var frozen = selection.initial(new RunCapabilities("", List.of(), original));
+        assertTrue(frozen.searchable());
+        int before = alpha.credentialRequests.get();
+        assertEquals(original, McpToolSelection.current(frozen, manager, false));
+        assertEquals(before, alpha.credentialRequests.get());
+        clock.advance(100);
+        assertEquals(original, McpToolSelection.current(frozen, manager, false));
+        assertEquals(1, alpha.refreshes.get());
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        assertEquals(original, McpToolSelection.current(frozen, manager, false));
+        assertEquals(1, alpha.exchanges.get());
+
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(original.stream().filter(tool -> !tool.server().equals("alpha")).toList(),
+                McpToolSelection.current(frozen, manager, false));
+        manager.disconnect("beta", server("beta").revision());
+        assertEquals(original.stream().filter(tool -> tool.server().equals("public")).toList(),
+                McpToolSelection.current(frozen, manager, false));
     }
 
     @Test

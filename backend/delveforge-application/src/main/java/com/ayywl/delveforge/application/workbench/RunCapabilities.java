@@ -6,11 +6,12 @@ import com.ayywl.delveforge.application.agent.AgentTokenCounter;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.TreeSet;
 
 /** 入队时冻结的宿主资料与有效工具。只持有容器路径和公开定义，凭据不属于快照。 */
 public record RunCapabilities(String instructions, List<Skill> catalog, List<RemoteTool> remoteTools,
-        List<ToolSpec> tools, List<Diagnostic> diagnostics) {
+        List<ToolSpec> tools, List<Diagnostic> diagnostics, Map<String, String> mcpCatalogues) {
     public static final RunCapabilities LEGACY = new RunCapabilities("", List.of(), List.of());
 
     public record Skill(String id, String name, String scope, String description, String path) {
@@ -54,6 +55,7 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
     }
 
     public RunCapabilities {
+        mcpCatalogues = mcpCatalogues == null ? Map.of() : Map.copyOf(mcpCatalogues);
         catalog = List.copyOf(catalog);
         remoteTools = List.copyOf(remoteTools);
         tools = List.copyOf(tools);
@@ -61,14 +63,26 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
     }
 
     public RunCapabilities(String instructions, List<Skill> catalog, List<RemoteTool> remoteTools) {
-        this(instructions, catalog, remoteTools, effectiveTools(remoteTools), List.of());
+        this(instructions, catalog, remoteTools, effectiveTools(remoteTools), List.of(), Map.of());
     }
 
     public static RunCapabilities freeze(String instructions, SkillCatalog skills, RemoteTools.Discovery remote) {
         var diagnostics = new ArrayList<>(remote.diagnostics());
         diagnostics.addAll(skills.diagnostics());
         return new RunCapabilities(instructions, skills.skills(), remote.tools(), effectiveTools(remote.tools()),
-                diagnostics);
+                diagnostics, Map.of());
+    }
+
+    public boolean searchable() {
+        return tools.contains(McpToolSelection.SEARCH);
+    }
+
+    public RunCapabilities withRoutes(List<RemoteTool> routes) {
+        var definitions = new ArrayList<>(effectiveTools(routes));
+        if (searchable()) {
+            definitions.add(McpToolSelection.SEARCH);
+        }
+        return new RunCapabilities(instructions, catalog, routes, definitions, diagnostics, mcpCatalogues);
     }
 
     private static List<ToolSpec> effectiveTools(List<RemoteTool> remoteTools) {

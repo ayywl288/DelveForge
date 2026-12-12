@@ -1,6 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.agent.AgentContextBudget;
+import com.ayywl.delveforge.application.agent.AgentModelPort;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.ConversationAgent;
 import com.ayywl.delveforge.application.workbench.ExternalAction;
@@ -38,12 +39,14 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -85,6 +88,8 @@ class ExternalApprovalWorkbenchTest {
     private volatile boolean merged;
     private volatile JsonNode dispatched;
     private volatile String proposalArguments;
+    private volatile AgentModelPort catalogueModel;
+    private volatile boolean revisedSchema;
     private volatile McpConfiguration.FileReplacement fileReplacement = McpConfiguration::atomicReplace;
     private volatile CountDownLatch writeGate = new CountDownLatch(0);
 
@@ -120,6 +125,9 @@ class ExternalApprovalWorkbenchTest {
         when(models.initialChoice()).thenReturn(choice);
         when(models.freeze(choice)).thenReturn(frozen);
         when(models.bind(frozen)).thenReturn(new WorkbenchModels.Binding((history, tools) -> {
+            if (catalogueModel != null) {
+                return catalogueModel.call(history, tools);
+            }
             if (history.getLast().role().equals("user") && history.getLast().text().equals("merge!")) {
                 var definition = tools.stream().filter(tool -> tool.name().contains(TOOL)).findFirst();
                 if (definition.isPresent()) {
@@ -170,6 +178,75 @@ class ExternalApprovalWorkbenchTest {
     private com.fasterxml.jackson.databind.node.ObjectNode arguments() {
         return json.createObjectNode().put("owner", "fixture").put("repo", "test").put("pullNumber", 7)
                 .put("expectedHeadSha", HEAD).put("merge_method", "squash");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void searchDisclosesPageTwoOnlyOnNextDecisionAndApprovalRechecksSchema(boolean change) throws Exception {
+        var connection = Map.of("enabled", true, "transport", "streamable-http", "allowLoopbackHttp", true,
+                "url", "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp", "discoverTools", true);
+        json.writeValue(root.resolve("mcp.json").toFile(), Map.of("mcpServers", Map.of("fixture", connection)));
+        var requests = new CopyOnWriteArrayList<List<AgentProtocol.ToolSpec>>();
+        var replies = new CopyOnWriteArrayList<AgentProtocol.Message>();
+        catalogueModel = (history, tools) -> new AgentProtocol.Reply("setup", List.of(), 1L);
+        var status = mcp.status().servers().stream().filter(item -> item.id().equals("fixture")).findFirst().orElseThrow();
+        assertEquals(37, status.toolCount());
+        assertEquals(37, status.discoveredTools().size());
+        var expected = mcp.discover().stream().filter(tool -> tool.name().equals("tail_item"))
+                .findFirst().orElseThrow().definition();
+        assertTrue(expected.schema().contains("9007199254740993"));
+        var candidate = new AgentProtocol.ToolCall("guessed", expected.name(), "{\"key\":\"sample\"}");
+        catalogueModel = (history, tools) -> {
+            requests.add(tools);
+            replies.add(history.getLast());
+            return switch (requests.size()) {
+                case 1 -> new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("search", "search_mcp_tools",
+                        "{\"query\":\"rare keyword\",\"server\":\"fixture\"}"), candidate), 1L);
+                case 2 -> new AgentProtocol.Reply("", List.of(
+                        new AgentProtocol.ToolCall("confirmed", candidate.name(), candidate.arguments())), 1L);
+                default -> new AgentProtocol.Reply("finished", List.of(), 1L);
+            };
+        };
+        String run = agent.receive(chat, UUID.randomUUID().toString(), "find fixture").runId();
+        var pending = awaiting(run);
+        assertEquals("confirmed", pending.providerId());
+        assertEquals(0, writes.get());
+        assertEquals(2, requests.size());
+        assertTrue(requests.getFirst().stream().anyMatch(spec -> spec.name().equals("search_mcp_tools")));
+        assertFalse(requests.getFirst().contains(expected));
+        assertTrue(requests.get(1).contains(expected));
+        assertTrue(json.readTree(replies.get(1).text()).path("notStarted").asBoolean());
+        var jdbc = new JdbcTemplate(database);
+        String result = jdbc.queryForObject("SELECT result FROM invocation WHERE provider_id='search'", String.class);
+        assertEquals(expected.name(), json.readTree(result).at("/value/0/id").asText());
+        assertFalse(result.contains("schema"));
+        assertFalse(result.contains("9007199254740993"));
+        assertFalse(store.capabilities(run).tools().contains(expected));
+        assertTrue(store.decisionCapabilities(run, pending.id()).tools().contains(expected));
+
+        revisedSchema = change;
+        agent.decideApproval(chat, pending.id(), true);
+        finished(run);
+        assertEquals(3, requests.size());
+        assertFalse(requests.getLast().contains(expected));
+        assertEquals(change ? 0 : 1, writes.get());
+        assertEquals(change ? ExternalAction.State.STALE : ExternalAction.State.SUCCEEDED, state(pending));
+        if (!change) {
+            assertEquals("sample", dispatched.path("key").asText());
+            assertTrue(replies.getLast().text().contains("tail response"));
+        }
+    }
+
+    private Object cataloguePage(JsonNode request) {
+        if (!request.path("params").hasNonNull("cursor")) {
+            var tools = IntStream.range(0, 36).mapToObj(index -> Map.of("name", "item_" + index,
+                    "inputSchema", Map.of("type", "object", "properties", Map.of()))).toList();
+            return Map.of("tools", tools, "nextCursor", "tail");
+        }
+        assertEquals("tail", request.at("/params/cursor").asText());
+        var fields = Map.of("key", STRING, "value", decimalBound(revisedSchema ? "100" : "9007199254740993.0"));
+        return Map.of("tools", List.of(Map.of("name", "tail_item", "description", "rare keyword",
+                "inputSchema", Map.of("type", "object", "properties", fields, "required", List.of("key")))));
     }
 
     @Test
@@ -756,10 +833,17 @@ class ExternalApprovalWorkbenchTest {
             Object result = switch (method) {
                 case "initialize" -> Map.of("protocolVersion", request.at("/params/protocolVersion").asText(),
                         "capabilities", Map.of("tools", Map.of()), "serverInfo", Map.of("name", "fixture", "version", "1"));
-                case "tools/list" -> Map.of("tools", List.of(
+                case "tools/list" -> catalogueModel != null ? cataloguePage(request) : Map.of("tools", List.of(
                         Map.of("name", "review_item", "inputSchema", schema("method", STRING)),
                         Map.of("name", TOOL, "inputSchema", schema("expectedHeadSha", STRING, "merge_method", STRING))));
-                case "tools/call" -> request.at("/params/name").asText().equals(TOOL) ? write(args) : read(args);
+                case "tools/call" -> {
+                    if (request.at("/params/name").asText().equals("tail_item")) {
+                        writes.incrementAndGet();
+                        dispatched = args;
+                        yield Map.of("content", List.of(Map.of("type", "text", "text", "tail response")));
+                    }
+                    yield request.at("/params/name").asText().equals(TOOL) ? write(args) : read(args);
+                }
                 default -> throw new AssertionError(method);
             };
             if (result == null) {

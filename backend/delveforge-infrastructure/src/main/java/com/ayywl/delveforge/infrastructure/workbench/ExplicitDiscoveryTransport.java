@@ -12,16 +12,23 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-/** 工具目录只由 Run 准备阶段显式分页。SDK 的缺省通知处理器会自行遍历全部目录。 */
-record ExplicitDiscoveryTransport(McpClientTransport delegate) implements McpClientTransport {
+/** 工具变化通知只使缓存失效。分页由宿主显式控制，避免 SDK 自动遍历全部目录。 */
+record ExplicitDiscoveryTransport(McpClientTransport delegate, Runnable invalidateTools) implements McpClientTransport {
     private static final Set<String> AUTOMATIC_READS = Set.of(McpSchema.METHOD_NOTIFICATION_TOOLS_LIST_CHANGED,
             McpSchema.METHOD_NOTIFICATION_RESOURCES_LIST_CHANGED, McpSchema.METHOD_NOTIFICATION_RESOURCES_UPDATED,
             McpSchema.METHOD_NOTIFICATION_PROMPTS_LIST_CHANGED);
 
     @Override
     public Mono<Void> connect(Function<Mono<JSONRPCMessage>, Mono<JSONRPCMessage>> handler) {
-        return delegate.connect(inbound -> handler.apply(inbound.filter(message ->
-                !(message instanceof JSONRPCNotification notice) || !AUTOMATIC_READS.contains(notice.method()))));
+        return delegate.connect(inbound -> handler.apply(inbound.filter(message -> {
+            if (!(message instanceof JSONRPCNotification notice)) {
+                return true;
+            }
+            if (McpSchema.METHOD_NOTIFICATION_TOOLS_LIST_CHANGED.equals(notice.method())) {
+                invalidateTools.run();
+            }
+            return !AUTOMATIC_READS.contains(notice.method());
+        })));
     }
 
     @Override

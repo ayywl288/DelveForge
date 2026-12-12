@@ -1,5 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.McpToolSelection;
+import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
@@ -139,6 +141,26 @@ class McpClientManagerTest {
     }
 
     @Test
+    void repeatedCursorRejectsPartialCatalogueAndOldCredentialsOrEndpointCannotSupplyHits() throws Exception {
+        var original = client.discover();
+        var selection = new McpToolSelection((messages, tools) -> tools.size() * 100L, 1200);
+        var frozen = selection.initial(new RunCapabilities("", List.of(), original));
+        var healthy = List.of(search(original, "server_a"));
+        modes.put("left", "repeat");
+        assertEquals(healthy, McpToolSelection.current(frozen, client, true));
+        assertEquals(healthy, McpToolSelection.current(frozen, client, false));
+        modes.remove("left");
+        assertEquals(original, McpToolSelection.current(frozen, client, false));
+        credentials.put(TOKEN_REF, "another-fixture-credential");
+        assertEquals(healthy, McpToolSelection.current(frozen, client, false));
+        assertThrows(WorkbenchRejection.class, () -> client.execute(search(original, "server-a"), ARGUMENTS));
+        credentials.put(TOKEN_REF, TOKEN);
+        config("replacement", true);
+        assertEquals(healthy, McpToolSelection.current(frozen, client, false));
+        assertTrue(calls.isEmpty());
+    }
+
+    @Test
     void frozenRouteCannotMoveAndCredentialRemovalStopsNetworkDispatch() throws Exception {
         var frozen = search(client.discover(), "server-a");
         credentials.clear();
@@ -201,7 +223,9 @@ class McpClientManagerTest {
             Object result = switch (method) {
                 case "initialize" -> Map.of("protocolVersion", request.at("/params/protocolVersion").asText(),
                         "capabilities", Map.of("tools", Map.of()), "serverInfo", Map.of("name", id, "version", "1"));
-                case "tools/list" -> Map.of("tools", List.of(tool("search-docs", SEARCH), tool("search.docs", SEARCH),
+                case "tools/list" -> mode.equals("repeat")
+                        ? Map.of("tools", List.of(tool("search-docs", SEARCH)), "nextCursor", "same")
+                        : Map.of("tools", List.of(tool("search-docs", SEARCH), tool("search.docs", SEARCH),
                         tool(LONG_NAME, SEARCH), tool("Lookup", SEARCH), tool("unclassified", SEARCH),
                         tool("broken", Map.of("type", "object", "properties", Map.of("data", Map.of("$ref", "#/data"))))));
                 case "tools/call" -> {

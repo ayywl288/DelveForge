@@ -70,7 +70,7 @@ public final class ConversationContext {
     private final ConversationRetention retention;
 
     // 只在各 Run 内暂缓无效摘要。持久检查点由 SQLite 持有，关闭任务后可释放重试位置。
-    private final ConcurrentHashMap<String, Deferred> deferred = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deferred> deferred;
 
     private record Deferred(long version, long through, long tokens) {}
 
@@ -88,6 +88,12 @@ public final class ConversationContext {
 
     public ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
             AgentContextBudget budget, RunCapabilities capabilities) {
+        this(store, model, counter, budget, capabilities, new ConcurrentHashMap<>());
+    }
+
+    private ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
+            AgentContextBudget budget, RunCapabilities capabilities, ConcurrentHashMap<String, Deferred> deferred) {
+        this.deferred = deferred;
         this.capabilities = capabilities;
         this.tools = capabilities.tools();
         this.store = store;
@@ -95,6 +101,22 @@ public final class ConversationContext {
         this.counter = counter;
         this.budget = budget;
         this.retention = new ConversationRetention(store, model, counter, budget, tools);
+    }
+
+    /** 摘要、历史裁剪和真正发出的请求共用本次工具视图。 */
+    ConversationContext decision(String run, RemoteTools remote) {
+        if (capabilities.mcpCatalogues().isEmpty()) {
+            return this;
+        }
+        List<String> hits = store.searchHits(run);
+        var live = McpToolSelection.current(capabilities, remote, !hits.isEmpty());
+        var selection = new McpToolSelection(counter, budget.usableInputTokens());
+        var selected = selection.select(capabilities, live, hits);
+        return new ConversationContext(store, model, counter, budget, selected, deferred);
+    }
+
+    List<RunCapabilities.RemoteTool> routes() {
+        return capabilities.remoteTools();
     }
 
     private static String schema(String properties, String required) {

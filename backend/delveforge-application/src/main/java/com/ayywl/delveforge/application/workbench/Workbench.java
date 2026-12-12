@@ -161,7 +161,15 @@ public interface Workbench {
 
     boolean requestModel(String run);
 
-    boolean assistant(String run, AgentProtocol.Reply reply);
+    default boolean assistant(String run, AgentProtocol.Reply reply) {
+        return assistant(run, reply, capabilities(run).remoteTools());
+    }
+
+    boolean assistant(String run, AgentProtocol.Reply reply, List<RunCapabilities.RemoteTool> routes);
+
+    RunCapabilities decisionCapabilities(String run, String invocation);
+
+    List<String> searchHits(String run);
 
     List<Call> pending(String run);
 
