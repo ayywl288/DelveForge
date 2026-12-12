@@ -853,20 +853,21 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     @Override
-    public boolean requestModel(String id) {
+    public boolean requestModel(String id, long searchBatch) {
         return tx(
                 () -> {
-                    if (jdbc.update(
-                                    "UPDATE run SET requests=requests+1 WHERE id=? AND"
-                                            + " state='RUNNING' AND stop=0 AND requests<allowance",
-                                    id)
-                            == 1) {
+                    // 请求即使没有可采纳的回复也已经消费命中。额度不足、停止或过期视图均不推进游标。
+                    if (jdbc.update("""
+                            UPDATE run SET requests=requests+1, mcp_search_through=max(mcp_search_through,?)
+                            WHERE id=? AND state='RUNNING' AND stop=0 AND requests<allowance
+                              AND (?=0 OR mcp_search_through<?)
+                            """, searchBatch, id, searchBatch, searchBatch) == 1) {
                         changes.mark(Part.RUN, run(id).conversationId(), id);
                         return true;
                     }
                     int paused = jdbc.update(
                             "UPDATE run SET state='PAUSED', detail='已达到本任务的模型请求总上限' WHERE id=? AND"
-                                    + " state='RUNNING' AND stop=0",
+                                    + " state='RUNNING' AND stop=0 AND requests>=allowance",
                             id);
                     if (paused != 0) {
                         changedState(run(id).conversationId(), id, true);
@@ -876,15 +877,25 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     @Override
-    public List<String> searchHits(String run) {
+    public SearchHits searchHits(String run) {
         // 仅读取上一个决策批次中宿主已成功配对的候选标识。摘要、历史文本和远端输出不能引入候选。
-        return jdbc.queryForList("""
-                SELECT json_extract(hit.value,'$.id') FROM invocation i, json_each(i.result,'$.value') hit
-                WHERE i.run_id=? AND i.assistant_seq=(SELECT max(assistant_seq) FROM invocation WHERE run_id=?)
+        return jdbc.query("""
+                SELECT i.assistant_seq, json_extract(hit.value,'$.id')
+                FROM invocation i JOIN run r ON r.id=i.run_id, json_each(i.result,'$.value') hit
+                WHERE i.run_id=? AND i.assistant_seq>r.mcp_search_through
+                  AND i.assistant_seq=(SELECT max(assistant_seq) FROM invocation WHERE run_id=?)
                   AND i.name=? AND i.executor='HOST' AND i.state='FINISHED'
                   AND json_extract(i.result,'$.operationStatus')='SUCCEEDED'
                 ORDER BY i.position,hit.key LIMIT 32
-                """, String.class, run, run, McpToolSelection.NAME);
+                """, rows -> {
+                    long batch = 0;
+                    var ids = new ArrayList<String>();
+                    while (rows.next()) {
+                        batch = rows.getLong(1);
+                        ids.add(rows.getString(2));
+                    }
+                    return new SearchHits(batch, ids);
+                }, run, run, McpToolSelection.NAME);
     }
 
     @Override

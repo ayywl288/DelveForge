@@ -378,7 +378,7 @@ public final class ConversationAgent implements AutoCloseable {
                 continue;
             }
             var admitted =
-                    ModelRequests.call(store, runtime.model(), id, messages, decision.tools());
+                    ModelRequests.call(store, runtime.model(), id, messages, decision.tools(), decision.searchBatch());
             if (admitted.isEmpty()) {
                 continue;
             }

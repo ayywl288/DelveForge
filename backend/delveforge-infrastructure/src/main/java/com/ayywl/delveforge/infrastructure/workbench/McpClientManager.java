@@ -596,8 +596,6 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         if (server == null || !server.enabled()) {
             throw invalid("远端连接 " + tool.server() + " 已禁用、移除或不可读取，调用未发送");
         }
-        boolean legacy = tool.revision() == null && server.legacy() && server.generation() == 0
-                && GithubIssuesPreset.EXPOSED.equals(tool.definition().name()) && GithubIssuesPreset.TOOL.equals(tool.name());
         if ((!server.entry().discoverTools() && !server.entry().allowedTools().contains(tool.name()))
                 || server.policy(tool.name()) != expected || tool.policy() != expected) {
             throw invalid("远端连接 " + tool.server() + " 的配置或执行权限已变更，请使用新的 Run");
@@ -608,7 +606,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
-        if (!legacy && !lease.revision(server).equals(tool.revision())) {
+        // 旧预设记录可以回放，但缺少凭据身份的路由不能继承当前宿主的访问权限。
+        if (!lease.revision(server).equals(tool.revision())) {
             throw invalid("远端连接 " + tool.server() + " 的配置或授权已变更，请使用新的 Run");
         }
         // 在读操作、审批和已批准发送前核对远端最新定义。固定只读预设继续使用其专用约束。

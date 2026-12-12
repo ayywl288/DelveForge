@@ -38,7 +38,7 @@ final class McpCredentialSource {
         Map<String, String> headers = configuration.credentials(server);
         // 宿主凭据没有 OAuth 授权 ID。按稳定请求头顺序绑定身份，替换凭据后旧 Run 不得复用。
         String identity = null;
-        if (!headers.isEmpty() && !server.legacy()) {
+        if (!headers.isEmpty()) {
             var material = new StringBuilder();
             new TreeMap<>(headers).forEach((name, value) -> material.append(name).append(':').append(value).append('\n'));
             identity = digest(material.toString());
