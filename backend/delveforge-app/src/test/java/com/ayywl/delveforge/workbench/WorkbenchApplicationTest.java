@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorkbenchApplicationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -114,6 +115,48 @@ class WorkbenchApplicationTest {
             assertEquals("COMPLETED", view.at("/runs/0/state").asText());
             assertEquals(0, view.at("/runs/0/requests").asInt());
             assertFalse(view.toString().contains("private-reason"));
+        }
+    }
+
+    @Test
+    void crossSiteNavigationReachesOnlyTheOAuthReturnWithoutExposingCallbackMaterial() throws Exception {
+        try (var client = HttpClient.newHttpClient(); var app = start(directory.resolve("retired.db"))) {
+            URI base = base(app);
+            URI callback = base.resolve("/api/workbench/mcp/oauth/callback/fixture/" + "a".repeat(32)
+                    + "?code=private-fixture-code");
+            var request = HttpRequest.newBuilder(callback).header("Sec-Fetch-Site", "cross-site")
+                    .header("Sec-Fetch-Mode", "navigate").GET().build();
+            var rejected = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertEquals(303, rejected.statusCode());
+            assertEquals("/api/workbench/mcp/oauth/result/failed", rejected.headers().firstValue("Location").orElseThrow());
+            assertEquals("no-referrer", rejected.headers().firstValue("Referrer-Policy").orElseThrow());
+            assertFalse(rejected.body().contains("private-fixture-code"));
+
+            var crossSiteFetch = HttpRequest.newBuilder(callback).header("Sec-Fetch-Site", "cross-site")
+                    .header("Sec-Fetch-Mode", "cors").GET().build();
+            assertEquals(403, client.send(crossSiteFetch, HttpResponse.BodyHandlers.discarding()).statusCode());
+            var crossSiteEdit = HttpRequest.newBuilder(base.resolve("/api/workbench/mcp/connections"))
+                    .header("Sec-Fetch-Site", "cross-site").POST(HttpRequest.BodyPublishers.noBody()).build();
+            assertEquals(403, client.send(crossSiteEdit, HttpResponse.BodyHandlers.discarding()).statusCode());
+        }
+    }
+
+    @Test
+    void removesInvalidLocalConfigurationThroughWorkbenchApi() throws Exception {
+        Path root = Files.createDirectories(directory.resolve("workbench"));
+        Files.writeString(root.resolve("mcp.json"), """
+                {"mcpServers":{"broken":42,"disabled":{"enabled":false}}}
+                """);
+        try (var client = HttpClient.newHttpClient(); var app = start(directory.resolve("retired.db"))) {
+            URI base = base(app);
+            String revision = JSON.readTree(get(client, base, "/api/workbench/mcp").body()).get("configRevision").asText();
+            String path = "/api/workbench/mcp/connections/broken/remove";
+            assertEquals(409, post(client, base, path, Map.of("revision", "stale")).statusCode());
+            assertEquals(204, post(client, base, path, Map.of("revision", revision)).statusCode());
+            JsonNode current = JSON.readTree(root.resolve("mcp.json").toFile()).get("mcpServers");
+            assertEquals(1, current.size());
+            assertTrue(current.has("disabled"));
+            assertEquals(409, post(client, base, path, Map.of("revision", revision)).statusCode());
         }
     }
 

@@ -398,13 +398,19 @@ async def mcp_settings_and_approval(browser, url, session, loop, db):
     chat = (await api(session, url, f"/projects/{project}/conversations", {"title": "configured MCP"}))["id"]
     context, page = await browser_page(browser, url, project, chat)
     try:
-        await page.get_by_role("button", name="用户指令与 MCP").click()
-        panel = page.get_by_role("region", name="MCP 连接")
+        await page.get_by_role("button", name="设置", exact=True).click()
+        await page.get_by_role("button", name="MCP 服务", exact=True).click()
+        panel = page.get_by_role("region", name="MCP 服务")
         await expect(panel.get_by_text("github-issues", exact=True)).to_be_visible()
         await expect(panel.get_by_text("fixture-second", exact=True)).to_be_visible()
-        await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()
-        await panel.get_by_role("button", name="刷新状态").click()
-        await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()
+        connection = panel.locator('[data-connection="fixture-second"]')
+        await expect(connection.locator(".mcp-state")).to_have_attribute("data-state", "READY")
+        await expect(connection.locator(".mcp-counts")).to_contain_text("可用 2")
+        refresh = panel.get_by_role("button", name="刷新状态")
+        await refresh.click()
+        await expect(refresh).to_be_enabled()
+        await expect(connection.locator(".mcp-state")).to_have_attribute("data-state", "READY")
+        await expect(connection.locator(".mcp-counts")).to_contain_text("可用 2")
         await page.keyboard.press("Escape")
         picker = page.locator(".skill-picker summary")
         await picker.click()
@@ -427,7 +433,7 @@ async def mcp_settings_and_approval(browser, url, session, loop, db):
         for decision, state in (("拒绝操作", "REJECTED"), ("批准这一次操作", "SUCCEEDED")):
             await page.locator("#task").fill("fixture-approval!")
             await page.locator(".send-btn").click()
-            approval = page.get_by_role("region", name="外部操作审批")
+            approval = page.get_by_role("region", name="外部操作", exact=True)
             await expect(approval).to_contain_text("isolated-fixture")
             await expect(approval).to_contain_text("reviewable value")
             assert not any(name == "publish_artifact" for name, _ in loop.other_calls)
@@ -589,7 +595,7 @@ async def main(chromium):
                 if vite.returncode is not None:
                     raise RuntimeError(f"Vite exited during startup (code {vite.returncode})")
                 versions = dbrows(db, "SELECT version FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank")
-                assert [v for (v,) in versions] == [str(v) for v in range(1, 14)]
+                assert [v for (v,) in versions] == [str(v) for v in range(1, 18)]
                 await direct_vite(session, loop.backend, env, vite_log)
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)

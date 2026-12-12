@@ -8,6 +8,7 @@ import ExternalApproval from './ExternalApproval.vue'
 import ProjectForm from './ProjectForm.vue'
 import ModelPicker from './ModelPicker.vue'
 import InstructionSettings from './InstructionSettings.vue'
+import McpSettings from './McpSettings.vue'
 import { rememberModel } from './modelPreferences'
 import ProviderSettings from './ProviderSettings.vue'
 import Transcript from './Transcript.vue'
@@ -15,9 +16,10 @@ import WorkbenchDetails from './WorkbenchDetails.vue'
 import WorkbenchDialog from './WorkbenchDialog.vue'
 import WorkbenchNavigation from './WorkbenchNavigation.vue'
 import { previewPresentation, recordedChanges, timeline } from './activity'
-import { request, stateText, type ModelCatalog, type ModelChoice } from './api'
+import { endMcpApprovalSession, request, stateText, type ModelCatalog, type ModelChoice } from './api'
 import { useWorkbench } from './useWorkbench'
 import { publicRead } from './publicRead'
+import './workbench-settings.css'
 
 const { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
     loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit, reconnecting,
@@ -32,7 +34,10 @@ const refreshCatalog = catalogRead.refresh
 watch(catalogRevision, () => loadCatalog())
 onUnmounted(catalogRead.close)
 function loadCatalog() { void refreshCatalog().catch(e => { error.value = e.message }) }
-function providerSettings(provider: string) { settingsProvider.value = provider; panel.value = 'model'; loadCatalog() }
+function providerSettings(provider: string) {
+    settingsProvider.value = provider
+    openSettings('model')
+}
 async function chooseModel(choice: ModelChoice) {
     const id = conversationId.value, previous = feed.value.model
     await action(async () => {
@@ -47,13 +52,46 @@ const changes = computed(() => recordedChanges(entries.value))
 const links = computed(() => previews.value.links)
 const queued = computed(() => run.value?.state === 'QUEUED')
 const approvalPending = ref(false)
+const approvalRevision = ref(0)
 const starting = computed(() => !!conversation.value && !loading.value && !entries.value.length && !run.value)
 const media = window.matchMedia('(max-width: 860px)')
 const narrow = ref(media.matches), expanded = ref(true), mobileNav = ref(false)
 const setWidth = () => { narrow.value = media.matches; mobileNav.value = false }
 onMounted(() => media.addEventListener('change', setWidth))
 onUnmounted(() => media.removeEventListener('change', setWidth))
-const panel = ref<'' | 'project' | 'conversation' | 'workspace' | 'model' | 'instructions'>('')
+const categories = {
+    preferences: '用户偏好', model: '模型与用量', mcp: 'MCP 服务', workspace: '工作副本',
+} as const
+type Category = keyof typeof categories
+const parameters = new URLSearchParams(window.location.search)
+const requestedCategory = parameters.get('settings') ?? (parameters.get('panel') === 'mcp' ? 'mcp' : '')
+const initialCategory = Object.hasOwn(categories, requestedCategory) ? requestedCategory as Category : null
+const settingsCategory = ref<Category | null>(initialCategory)
+const settingsLauncher = ref<HTMLButtonElement>()
+const panel = ref<'' | 'project' | 'conversation'>('')
+onMounted(() => {
+    if (initialCategory === 'model') loadCatalog()
+    window.addEventListener('pagehide', endMcpApprovalSession)
+})
+onUnmounted(() => window.removeEventListener('pagehide', endMcpApprovalSession))
+
+function openSettings(category: Category = 'preferences') {
+    settingsCategory.value = category
+    const url = new URL(window.location.href)
+    url.searchParams.delete('panel')
+    url.searchParams.set('settings', category)
+    window.history.replaceState(window.history.state, '', url)
+    if (category === 'model') loadCatalog()
+}
+
+function closeSettings() {
+    settingsCategory.value = null
+    const url = new URL(window.location.href)
+    url.searchParams.delete('settings')
+    url.searchParams.delete('panel')
+    window.history.replaceState(window.history.state, '', url)
+    void nextTick(() => settingsLauncher.value?.focus())
+}
 const formName = ref(''), importing = ref(false)
 const navToggle = ref<HTMLButtonElement>(), scroll = ref<HTMLElement>()
 const composer = ref<InstanceType<typeof ConversationComposer>>()
@@ -96,10 +134,10 @@ function backToRun() {
     if (elsewhere.value) void selectProject(elsewhere.value.projectId, elsewhere.value.conversationId)
 }
 const navProps = computed(() => ({ projects: projects.value, conversations: conversations.value, projectId: projectId.value,
-    conversationId: conversationId.value, foregrounds: feed.value.foregrounds ?? [], settings: settings.value }))
+    conversationId: conversationId.value, foregrounds: feed.value.foregrounds ?? [] }))
 const navEvents = { project: (id: string) => navigate(id, true), conversation: (id: string) => navigate(id, false),
     newProject: () => form('project'), newConversation: () => form('conversation'),
-    model: () => { mobileNav.value = false; providerSettings(feed.value.model?.provider ?? 'deepseek') }, collapse: () => { expanded.value = false; nextTick(() => navToggle.value?.focus()) } }
+    collapse: () => { expanded.value = false; nextTick(() => navToggle.value?.focus()) } }
 </script>
 <template>
     <div class="workbench" :class="{ 'with-rail': expanded && !narrow }">
@@ -114,12 +152,11 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             </div>
             <div class="top-actions">
                 <span v-if="run" class="state-chip" :data-state="run.state" role="status"><i aria-hidden="true" />{{ stateText[run.state] || run.state }}</span>
-                <button v-if="project?.workcopy" class="workspace-btn" aria-label="查看工作副本" title="查看工作副本" @click="panel = 'workspace'"><Icon name="layers" /><span>工作副本</span></button>
-                <button class="workspace-btn" title="用户指令与 MCP" aria-label="用户指令与 MCP" @click="panel = 'instructions'">
-                    <Icon name="sliders" /><span>指令</span></button>
+                <button ref="settingsLauncher" class="workspace-btn" title="设置" aria-label="设置"
+                    @click="openSettings()"><Icon name="sliders" /><span>设置</span></button>
                 <AppearanceSwitcher />
             </div></header>
-            <div v-if="error && !panel" class="error-banner" role="alert">{{ error }}<button class="icon-btn" aria-label="关闭提示" @click="error = ''"><Icon name="close" /></button></div>
+            <div v-if="error && !panel && !settingsCategory" class="error-banner" role="alert">{{ error }}<button class="icon-btn" aria-label="关闭提示" @click="error = ''"><Icon name="close" /></button></div>
             <p v-if="reconnecting" class="muted" role="status">正在重新连接对话…</p>
             <section v-if="!conversation" class="welcome-page">
                 <div v-if="loading" role="status" class="muted">正在载入工作台…</div>
@@ -143,7 +180,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         <div v-if="starting" class="greeting"><span class="welcome-mark"><BrandSymbol /></span>
                             <h2>想在这个项目里做什么？</h2></div>
                         <button v-if="!following && !starting" class="jump" @click="latest"><Icon name="down" />回到最新</button>
-                        <ExternalApproval v-if="conversationId" :key="`${conversationId}:${run?.id}:${run?.state}:${run?.detail}`"
+                        <ExternalApproval v-if="conversationId" :key="`${conversationId}:${run?.id}:${run?.state}:${run?.detail}:${approvalRevision}`"
                             :conversation="conversationId" :run="run?.state === 'PAUSED' ? run.id : undefined"
                             @waiting="approvalPending = $event" />
                         <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" v-model:selected="selectedSkillIds"
@@ -167,8 +204,33 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
         <WorkbenchDialog v-if="narrow && mobileNav" title="项目与对话" drawer class="navigation-dialog" @close="closeNavigation">
             <WorkbenchNavigation v-bind="navProps" mobile v-on="navEvents" />
         </WorkbenchDialog>
-        <WorkbenchDialog v-if="panel" :key="panel" :drawer="panel === 'workspace' || panel === 'model'"
-            :title="panel === 'instructions' ? '用户指令与 MCP' : panel === 'project' ? '新建或导入项目' : panel === 'conversation' ? '新建对话' : panel === 'workspace' ? '工作副本' : '模型与用量'" @close="panel = ''">
+        <WorkbenchDialog v-if="settingsCategory" title="设置" class="settings-dialog" @close="closeSettings">
+            <div class="settings-layout">
+                <nav class="settings-categories" aria-label="设置分类">
+                    <button v-for="(label, category) in categories" :key="category" type="button"
+                        :aria-current="settingsCategory === category ? 'page' : undefined"
+                        @click="openSettings(category)">{{ label }}</button>
+                </nav>
+                <div :key="settingsCategory" class="settings-content" role="region"
+                    :aria-label="categories[settingsCategory]" tabindex="0">
+                    <h3 v-if="settingsCategory !== 'mcp'" id="settings-category-title">{{ categories[settingsCategory] }}</h3>
+                    <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+                    <InstructionSettings v-if="settingsCategory === 'preferences'" />
+                    <McpSettings v-else-if="settingsCategory === 'mcp'" :show-on-return="initialCategory === 'mcp'"
+                        @updated="approvalRevision++" />
+                    <ProviderSettings v-else-if="settingsCategory === 'model'" :catalog="catalog"
+                        :initial="settingsProvider" :choice="feed.model" :refresh="refreshCatalog" />
+                    <p v-else-if="!project" class="muted">选择项目后可查看工作副本。</p>
+                    <p v-else class="settings-project">{{ project.name }}</p>
+                    <WorkbenchDetails v-if="settingsCategory === 'model' || settingsCategory === 'workspace'"
+                        :mode="settingsCategory" :project="project" :environment-revision="environmentRevision"
+                        :changes="changes" :previews="links" :settings="conversationSettings" :run="run"
+                        :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />
+                </div>
+            </div>
+        </WorkbenchDialog>
+        <WorkbenchDialog v-if="panel" :key="panel" :title="panel === 'project' ? '新建或导入项目' : '新建对话'"
+            @close="panel = ''">
             <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
             <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"
                 @submit="(name, path) => finishForm(createProject(name, path))" />
@@ -177,10 +239,6 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                 <div class="form-actions"><button type="button" @click="panel = ''">取消</button>
                     <button class="primary" :disabled="pending || !formName.trim()">{{ pending ? '正在创建…' : '创建对话' }}</button></div>
             </form>
-            <InstructionSettings v-if="panel === 'instructions'" />
-            <ProviderSettings v-if="panel === 'model'" :catalog="catalog" :initial="settingsProvider"
-                :choice="feed.model" :refresh="refreshCatalog" />
-            <WorkbenchDetails v-if="panel === 'model' || panel === 'workspace'" :mode="panel" :project="project" :environment-revision="environmentRevision" :changes="changes" :previews="links" :settings="conversationSettings" :run="run" :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />
         </WorkbenchDialog>
     </div>
 </template>

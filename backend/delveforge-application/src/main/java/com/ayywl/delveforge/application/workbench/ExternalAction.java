@@ -13,6 +13,8 @@ public record ExternalAction(String server, String tool, String revision, String
 
     public record Approval(String callId, String runId, ExternalAction action, State state) {}
 
+    public record SessionAccess(String server, int toolCount, String expiresAt) {}
+
     /** 用户独立核对远端后记录的事实，原审批和回执仍保留 UNKNOWN。 */
     public record Resolution(Outcome outcome, String resolvedAt) {}
 

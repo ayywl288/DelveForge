@@ -6,9 +6,13 @@ import com.ayywl.delveforge.application.workbench.ExternalAction;
 import com.ayywl.delveforge.application.workbench.ExternalAction.Approval;
 import com.ayywl.delveforge.application.workbench.ExternalAction.Outcome;
 import com.ayywl.delveforge.application.workbench.ExternalAction.Resolution;
+import com.ayywl.delveforge.application.workbench.ExternalAction.SessionAccess;
 import com.ayywl.delveforge.application.workbench.ExternalAction.State;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
+import com.ayywl.delveforge.application.workbench.McpApprovalSessions;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
+import com.ayywl.delveforge.application.workbench.RemoteTools.SessionPermit;
+import com.ayywl.delveforge.application.workbench.RemoteTools.SessionScope;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.Diagnostic;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.ExecutionPolicy;
@@ -27,6 +31,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
@@ -36,6 +42,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -58,6 +65,7 @@ public final class SqliteWorkbench implements Workbench {
             new TypeReference<>() {};
     private final WorkbenchSkills skills;
     private final RemoteTools remote;
+    private final McpApprovalSessions sessions = new McpApprovalSessions(Clock.systemUTC());
     private final WorkbenchModels models;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
@@ -121,6 +129,15 @@ public final class SqliteWorkbench implements Workbench {
         synchronized (writes) {
             return transactions.execute(status -> operation.get());
         }
+    }
+
+    private static void afterCommit(Runnable action) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                action.run();
+            }
+        });
     }
 
     /** 所有公开 SELECT（含同 DataSource 的模型元数据）共享一个 WAL 读快照。 */
@@ -518,6 +535,12 @@ public final class SqliteWorkbench implements Workbench {
     @Override
     public Ack receive(String conversation, String request, String text, int defaultLimit, Integer limit,
             List<String> selectedSkillIds) {
+        return receive(conversation, request, text, defaultLimit, limit, selectedSkillIds, null);
+    }
+
+    @Override
+    public Ack receive(String conversation, String request, String text, int defaultLimit, Integer limit,
+            List<String> selectedSkillIds, String browserSession) {
         String project = projectOf(conversation);
         List<String> ids = RunCapabilities.normalize(selectedSkillIds);
         Intent intent = new Intent(request, text, limit, ids);
@@ -567,6 +590,9 @@ public final class SqliteWorkbench implements Workbench {
                 String messageId = jdbc.queryForObject("SELECT " + publicTimeline.ackIdentityColumn()
                         + " FROM input WHERE seq=?", String.class, seq);
                 jdbc.update("UPDATE input SET acknowledged_run=?,accepted_message_id=? WHERE seq=?", run, messageId, seq);
+                if (target == null && browserSession != null) {
+                    afterCommit(() -> sessions.bind(run, conversation, browserSession));
+                }
                 return new Ack(seq, run, target == null && claim(run).isPresent(), request, messageId);
             });
             if (result != null) {
@@ -639,6 +665,11 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public String start(String conversation, int defaultLimit, Integer newLimit) {
+        return start(conversation, defaultLimit, newLimit, null);
+    }
+
+    @Override
+    public String start(String conversation, int defaultLimit, Integer newLimit, String browserSession) {
         String projectId = projectOf(conversation);
         PreparedRun candidate = activeRun(conversation) == null
                 && count("SELECT count(*) FROM input WHERE conversation_id=? AND consumed=0", conversation) != 0
@@ -677,6 +708,9 @@ public final class SqliteWorkbench implements Workbench {
                 throw new WorkbenchRejection(Kind.BUSY, "对话任务已改变，请重新继续");
             }
             String id = enqueue(conversation, candidate, newLimit == null ? pendingLimit(conversation, defaultLimit) : newLimit);
+            if (browserSession != null) {
+                afterCommit(() -> sessions.bind(id, conversation, browserSession));
+            }
             jdbc.update("UPDATE input SET acknowledged_run=? WHERE conversation_id=? AND consumed=0 AND acknowledged_run IS NULL", id, conversation);
             claim(id);
             return id;
@@ -1005,8 +1039,14 @@ public final class SqliteWorkbench implements Workbench {
 
     private Optional<RemoteTool> approvalRoute(Call call) {
         return capabilities(call.runId()).remoteTools().stream().filter(route ->
-                route.definition().name().equals(call.name()) && route.policy() == ExecutionPolicy.REQUIRE_APPROVAL)
-                .findFirst();
+                route.definition().name().equals(call.name()) && route.policy().requiresApproval()).findFirst();
+    }
+
+    private Optional<RemoteTool> sessionRoute(Approval approval) {
+        return capabilities(approval.runId()).remoteTools().stream().filter(route ->
+                route.policy() == ExecutionPolicy.ASK && route.server().equals(approval.action().server())
+                        && route.name().equals(approval.action().tool())
+                        && Objects.equals(route.revision(), approval.action().revision())).findFirst();
     }
 
     @Override
@@ -1078,24 +1118,41 @@ public final class SqliteWorkbench implements Workbench {
                 State.valueOf(rs.getString("state"))), parameters);
     }
 
+    private Optional<RemoteTool> currentApprovalRoute(Call call, Run run, ExternalAction action) {
+        if (!currentDecision(run) || pending(run.id()).stream().findFirst().filter(call::equals).isEmpty()
+                || !call.state().equals("PROPOSED") || !call.executor().equals("MCP")) {
+            return Optional.empty();
+        }
+        return approvalRoute(call).filter(route -> route.server().equals(action.server())
+                && route.name().equals(action.tool()) && Objects.equals(route.revision(), action.revision()));
+    }
+
+    private boolean insertApproval(Call call, ExternalAction action, State state) {
+        String at = now();
+        return jdbc.update("""
+                INSERT INTO external_approval(invocation_id,run_id,server,remote_tool,connection_revision,
+                    normalized_args,target,review,state,requested_at,decided_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(invocation_id) DO NOTHING
+                """, call.id(), call.runId(), action.server(), action.tool(), action.revision(), action.arguments(),
+                action.target(), action.review() == null ? null : encode(action.review()), state.name(), at,
+                state == State.PENDING ? null : at) == 1;
+    }
+
+    private static boolean pendingMatch(Approval approval, ExternalAction action) {
+        return approval.state() == State.PENDING && approval.action().equals(action);
+    }
+
     @Override
     public boolean requestApproval(Call call, ExternalAction action) {
         return tx(() -> {
             Run run = run(call.runId());
-            if (!currentDecision(run) || pending(run.id()).stream().findFirst().filter(call::equals).isEmpty()
-                    || !call.state().equals("PROPOSED") || !call.executor().equals("MCP")
-                    || approvalRoute(call).filter(route -> route.server().equals(action.server())
-                        && route.name().equals(action.tool()) && Objects.equals(route.revision(), action.revision())).isEmpty()) {
+            if (currentApprovalRoute(call, run, action).isEmpty()) {
                 return false;
             }
+            McpLifecycle.requireInstance(jdbc, action.server(), action.revision());
             checkUnknownAction(action);
-            int saved = jdbc.update("""
-                    INSERT INTO external_approval(invocation_id,run_id,server,remote_tool,connection_revision,
-                        normalized_args,target,review,state,requested_at)
-                    VALUES(?,?,?,?,?,?,?,?,'PENDING',?) ON CONFLICT(invocation_id) DO NOTHING
-                    """, call.id(), run.id(), action.server(), action.tool(), action.revision(), action.arguments(),
-                    action.target(), action.review() == null ? null : encode(action.review()), now());
-            if (saved == 0) {
+            if (!insertApproval(call, action, State.PENDING)
+                    && approval(call).filter(existing -> pendingMatch(existing, action)).isEmpty()) {
                 return false;
             }
             jdbc.update("UPDATE run SET state='PAUSED',detail=? WHERE id=?", APPROVAL_PENDING, run.id());
@@ -1107,22 +1164,120 @@ public final class SqliteWorkbench implements Workbench {
     @Override
     public State decideApproval(String conversation, String invocation, boolean approve) {
         return tx(() -> {
-            var approval = pendingApproval(conversation).filter(candidate -> candidate.callId().equals(invocation))
-                    .orElseThrow(() -> new WorkbenchRejection(Kind.BUSY, "审批已处理、已失效或不属于当前对话"));
+            Approval approval = requirePendingApproval(conversation, invocation);
             Run run = run(approval.runId());
             var call = pending(run.id()).stream().findFirst()
                     .filter(candidate -> candidate.id().equals(invocation) && candidate.state().equals("PROPOSED"))
                     .orElseThrow(() -> new WorkbenchRejection(Kind.BUSY, "审批对应的原调用已不可执行"));
-            State state = corrected(run) || run.stop() ? State.STALE : approve ? State.APPROVED : State.REJECTED;
+            boolean stale = corrected(run) || run.stop()
+                    || approve && !McpLifecycle.isCurrent(jdbc, approval.action().server(), approval.action().revision());
+            State state = stale ? State.STALE : approve ? State.APPROVED : State.REJECTED;
             jdbc.update("UPDATE external_approval SET state=?,decided_at=? WHERE invocation_id=? AND state='PENDING'",
                     state.name(), now(), invocation);
             if (state != State.APPROVED) {
                 skipApproval(call, state == State.REJECTED ? "用户拒绝了外部操作" : "审批对应的任务已改变");
             }
-            jdbc.update("UPDATE run SET state='QUEUED',detail=NULL,queue_order=? WHERE id=? AND state='PAUSED'",
-                    nextOrder(), run.id());
-            changedState(conversation, run.id(), false);
+            queueAfterApproval(run);
             return state;
+        });
+    }
+
+    private Approval requirePendingApproval(String conversation, String invocation) {
+        return pendingApproval(conversation).filter(candidate -> candidate.callId().equals(invocation))
+                .orElseThrow(() -> new WorkbenchRejection(Kind.BUSY, "审批已处理、已失效或不属于当前对话"));
+    }
+
+    private void queueAfterApproval(Run run) {
+        jdbc.update("UPDATE run SET state='QUEUED',detail=NULL,queue_order=? WHERE id=? AND state='PAUSED'",
+                nextOrder(), run.id());
+        changedState(run.conversationId(), run.id(), false);
+    }
+
+    @Override
+    public boolean canApproveForSession(String conversation, Approval approval, String browserSession) {
+        return approval != null && sessions.owns(approval.runId(), conversation, browserSession)
+                && sessionRoute(approval).isPresent();
+    }
+
+    @Override
+    public State approveForSession(String conversation, String invocation, String browserSession) {
+        Approval approval = requirePendingApproval(conversation, invocation);
+        if (!canApproveForSession(conversation, approval, browserSession)) {
+            throw new WorkbenchRejection(Kind.INVALID, "此操作仅可单次审批，或原会话已结束");
+        }
+        RemoteTool route = sessionRoute(approval).orElseThrow();
+        SessionScope scope = remote.sessionScope(route, capabilities(approval.runId()));
+        return tx(() -> {
+            Approval current = requirePendingApproval(conversation, invocation);
+            Run run = run(approval.runId());
+            if (!current.equals(approval) || !sessions.owns(run.id(), conversation, browserSession)
+                    || !scope.tools().contains(route) || !remote.sessionScopeCurrent(scope.server(), scope.version())
+                    || run.stop() || corrected(run)) {
+                throw new WorkbenchRejection(Kind.BUSY, "任务、工具或会话已变更，请重新核对审批");
+            }
+            McpLifecycle.requireInstance(jdbc, approval.action().server(), approval.action().revision());
+            // 排队后重新在执行准入事务中检查会话授权；重启后同一条 PENDING 仍可重新询问。
+            afterCommit(() -> sessions.grant(run.id(), conversation, browserSession, scope));
+            queueAfterApproval(run);
+            return State.APPROVED;
+        });
+    }
+
+    @Override
+    public List<SessionAccess> sessionApprovals(String conversation, String browserSession) {
+        projectOf(conversation);
+        return sessions.grants(conversation, browserSession, remote);
+    }
+
+    @Override
+    public void revokeSessionApproval(String conversation, String browserSession, String server) {
+        projectOf(conversation);
+        sessions.revoke(conversation, browserSession, server);
+    }
+
+    @Override
+    public void endApprovalSession(String browserSession) {
+        sessions.end(browserSession);
+    }
+
+    @Override
+    public Optional<SessionPermit> admitWithSession(Call call, ExternalAction checked, SessionScope live) {
+        return tx(() -> {
+            Run run = run(call.runId());
+            Optional<RemoteTool> route = currentApprovalRoute(call, run, checked)
+                    .filter(candidate -> candidate.policy() == ExecutionPolicy.ASK);
+            Optional<Approval> prior = approval(call);
+            if (route.isEmpty() || prior.isPresent() && !pendingMatch(prior.get(), checked)) {
+                return Optional.empty();
+            }
+            Optional<SessionPermit> permit = sessions.permit(run.id(), run.conversationId(), route.get(), live);
+            if (permit.isEmpty() || !remote.sessionScopeCurrent(live.server(), live.version())) {
+                return Optional.empty();
+            }
+            McpLifecycle.requireInstance(jdbc, checked.server(), checked.revision());
+            checkUnknownAction(checked);
+            if (!admitHostInTransaction(call, run)) {
+                return Optional.empty();
+            }
+            if (prior.isEmpty()) {
+                if (!insertApproval(call, checked, State.EXECUTING)) {
+                    throw new WorkbenchRejection(Kind.BUSY, "审批已改变，操作未发送");
+                }
+            } else {
+                jdbc.update("UPDATE external_approval SET state='EXECUTING',decided_at=? WHERE invocation_id=?",
+                        now(), call.id());
+            }
+            return permit;
+        });
+    }
+
+    @Override
+    public void remoteNotDispatched(Call call, String receipt) {
+        tx(() -> {
+            jdbc.update("UPDATE external_approval SET state='STALE' WHERE invocation_id=? AND state='EXECUTING'",
+                    call.id());
+            writeResult(call, receipt, null, false);
+            return null;
         });
     }
 
@@ -1134,6 +1289,7 @@ public final class SqliteWorkbench implements Workbench {
                     && approval.action().equals(checked)).isEmpty()) {
                 return false;
             }
+            McpLifecycle.requireInstance(jdbc, checked.server(), checked.revision());
             checkUnknownAction(checked);
             if (!admitHostInTransaction(call, run)) {
                 return false;

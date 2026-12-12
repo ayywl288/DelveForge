@@ -20,10 +20,12 @@ final class McpToolSchema {
     private static final Map<String, Set<String>> KEYWORDS = Map.of(
             "object", Set.of("properties", "required", "additionalProperties"),
             "array", Set.of("items", "minItems", "maxItems"),
-            "string", Set.of("minLength", "maxLength"),
-            "integer", Set.of("minimum", "maximum"),
-            "number", Set.of("minimum", "maximum"),
+            "string", Set.of("minLength", "maxLength", "format"),
+            "integer", Set.of("minimum", "maximum", "exclusiveMinimum"),
+            "number", Set.of("minimum", "maximum", "exclusiveMinimum"),
             "boolean", Set.of());
+    private static final String DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema";
+    private static final Set<String> NUMERIC_BOUNDS = Set.of("minimum", "maximum", "exclusiveMinimum");
     private static final int MAX_BYTES = 8 * 1024;
 
     private McpToolSchema() {}
@@ -31,6 +33,11 @@ final class McpToolSchema {
     static ObjectNode adapt(ObjectMapper json, JsonNode raw, Map<String, List<JsonNode>> constraints) {
         checkSize(raw);
         require("object".equals(raw.path("type").asText()));
+        // MCP 未指定方言时使用 2020-12，其标准方言将 format 作为注解。
+        if (raw.has("$schema")) {
+            String dialect = raw.get("$schema").textValue();
+            require(DRAFT_2020_12.equals(dialect) || (DRAFT_2020_12 + "#").equals(dialect));
+        }
         ObjectNode schema = portable(json, raw, 0);
         for (var entry : constraints.entrySet()) {
             JsonNode property = schema.path("properties").path(entry.getKey());
@@ -51,6 +58,7 @@ final class McpToolSchema {
     }
 
     private static ObjectNode portable(ObjectMapper json, JsonNode raw, int depth) {
+        require(depth == 0 || !raw.has("$schema"));
         String type = raw.path("type").asText("");
         require(depth <= 6 && raw.isObject() && TYPES.contains(type));
         ObjectNode schema = json.createObjectNode().put("type", type);
@@ -64,8 +72,11 @@ final class McpToolSchema {
                 require(field.getValue().isIntegralNumber() && field.getValue().canConvertToInt()
                         && field.getValue().intValue() >= 0);
                 schema.set(key, field.getValue());
-            } else if (key.equals("minimum") || key.equals("maximum")) {
-                require(field.getValue().isNumber());
+            } else if (key.equals("format")) {
+                require(field.getValue().isTextual());
+                schema.set(key, field.getValue());
+            } else if (NUMERIC_BOUNDS.contains(key)) {
+                require(exactNumber(field.getValue()));
                 schema.set(key, field.getValue());
             }
         }
@@ -114,20 +125,32 @@ final class McpToolSchema {
             case "string" -> value.isTextual() && within(value.textValue().codePointCount(0, value.textValue().length()),
                     schema.path("minLength"), schema.path("maxLength"));
             case "integer" -> value.isIntegralNumber() && numericRange(value, schema);
-            case "number" -> value.isNumber() && numericRange(value, schema);
+            case "number" -> exactNumber(value) && numericRange(value, schema);
             case "boolean" -> value.isBoolean();
             default -> false;
         };
     }
 
     private static boolean sameValue(JsonNode first, JsonNode second) {
-        return first.isNumber() && second.isNumber()
+        return exactNumber(first) && exactNumber(second)
                 ? first.decimalValue().compareTo(second.decimalValue()) == 0 : first.equals(second);
     }
 
+    private static boolean exactNumber(JsonNode value) {
+        // 不接受已经转成二进制浮点的数值。工具传输和提议读取均直接解析十进制。
+        return value.isIntegralNumber() || value.isBigDecimal();
+    }
+
     private static boolean numericRange(JsonNode value, JsonNode schema) {
-        return (!schema.has("minimum") || value.decimalValue().compareTo(schema.get("minimum").decimalValue()) >= 0)
-                && (!schema.has("maximum") || value.decimalValue().compareTo(schema.get("maximum").decimalValue()) <= 0);
+        for (String key : NUMERIC_BOUNDS) {
+            if (schema.has(key) && !exactNumber(schema.get(key))) {
+                return false;
+            }
+        }
+        var decimal = value.decimalValue();
+        return (!schema.has("minimum") || decimal.compareTo(schema.get("minimum").decimalValue()) >= 0)
+                && (!schema.has("exclusiveMinimum") || decimal.compareTo(schema.get("exclusiveMinimum").decimalValue()) > 0)
+                && (!schema.has("maximum") || decimal.compareTo(schema.get("maximum").decimalValue()) <= 0);
     }
 
     private static boolean within(int value, JsonNode min, JsonNode max) {

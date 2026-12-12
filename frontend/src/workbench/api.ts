@@ -63,9 +63,25 @@ export function isTransportError(failure: unknown): boolean {
         || failure instanceof HttpError && (failure.status === 408 || failure.status >= 500)
 }
 
+const approvalSession = globalThis.crypto?.randomUUID?.()
+const approvalSessionHeader = 'X-Workbench-Session'
+
+export function endMcpApprovalSession() {
+    if (approvalSession) {
+        void fetch('/api/workbench/mcp/session/end', {
+            method: 'POST', headers: { [approvalSessionHeader]: approvalSession }, keepalive: true,
+        }).catch(() => { /* 宿主也会使未显式结束的会话到期。 */ })
+    }
+}
+
 export async function request<T>(path: string, body?: unknown): Promise<T> {
-    const options = body === undefined ? { method: 'GET' } : {
+    const sessionRequest = /^\/conversations\/[^/]+\/(?:messages|continue|external-approval|mcp-session)(?:\/|$)/
+        .test(path)
+    const options: RequestInit = body === undefined ? { method: 'GET' } : {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }
+    if (sessionRequest && approvalSession) {
+        options.headers = { ...options.headers, [approvalSessionHeader]: approvalSession }
     }
     let response: Response | undefined, text: string
     try {

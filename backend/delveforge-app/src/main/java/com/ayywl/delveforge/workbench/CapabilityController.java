@@ -9,12 +9,14 @@ import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.infrastructure.workbench.McpClientManager;
 import com.ayywl.delveforge.infrastructure.workbench.WorkbenchSkills;
 
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -25,8 +27,11 @@ import java.util.Map;
 @RequestMapping("/api/workbench")
 public final class CapabilityController {
     public record Instructions(String text) {}
-    public record ExternalApprovals(ExternalAction.Approval approval, List<ExternalAction.Approval> unresolved) {}
-    public record Decision(Boolean approve) {}
+    public record ExternalApprovals(ExternalAction.Approval approval, List<ExternalAction.Approval> unresolved,
+            boolean sessionAllowed, List<ExternalAction.SessionAccess> sessions) {}
+    public record Decision(Boolean approve, Boolean forSession) {}
+
+    static final String SESSION_HEADER = "X-Workbench-Session";
     public record ResolutionRequest(ExternalAction.Outcome outcome) {}
 
     private final Workbench store;
@@ -67,22 +72,40 @@ public final class CapabilityController {
     }
 
     @GetMapping("/mcp")
-    public McpClientManager.Status mcp() {
-        return mcp.status();
+    public McpClientManager.Status mcp(HttpServletRequest request) {
+        return mcp.status(request.getLocalPort());
     }
 
     @GetMapping("/conversations/{id}/external-approval")
-    public ExternalApprovals externalApprovals(@PathVariable String id) {
-        return new ExternalApprovals(store.pendingApproval(id).orElse(null), store.unresolvedApprovals(id));
+    public ExternalApprovals externalApprovals(@PathVariable String id,
+            @RequestHeader(name = SESSION_HEADER, required = false) String browserSession) {
+        ExternalAction.Approval approval = store.pendingApproval(id).orElse(null);
+        return new ExternalApprovals(approval, store.unresolvedApprovals(id),
+                store.canApproveForSession(id, approval, browserSession), store.sessionApprovals(id, browserSession));
+    }
+
+    @PostMapping("/conversations/{id}/mcp-session/{server}/revoke")
+    public void revokeSession(@PathVariable String id, @PathVariable String server,
+            @RequestHeader(SESSION_HEADER) String browserSession) {
+        store.revokeSessionApproval(id, browserSession, server);
+    }
+
+    @PostMapping("/mcp/session/end")
+    public void endSession(@RequestHeader(SESSION_HEADER) String browserSession) {
+        store.endApprovalSession(browserSession);
     }
 
     @PostMapping("/conversations/{id}/external-approval/{invocation}")
     public Map<String, String> decide(@PathVariable String id, @PathVariable String invocation,
-            @RequestBody Decision decision) {
-        if (decision.approve() == null) {
+            @RequestBody Decision decision,
+            @RequestHeader(name = SESSION_HEADER, required = false) String browserSession) {
+        if (decision.approve() == null || Boolean.TRUE.equals(decision.forSession()) && !decision.approve()) {
             throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "请选择批准或拒绝");
         }
-        return Map.of("state", agent.decideApproval(id, invocation, decision.approve()).name());
+        ExternalAction.State result = Boolean.TRUE.equals(decision.forSession())
+                ? agent.approveForSession(id, invocation, browserSession)
+                : agent.decideApproval(id, invocation, decision.approve());
+        return Map.of("state", result.name());
     }
 
     @PostMapping("/conversations/{id}/external-approval/{invocation}/resolution")

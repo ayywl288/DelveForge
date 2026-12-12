@@ -2,14 +2,14 @@
 import { computed } from 'vue'
 import Icon from '../components/NavigationIcon.vue'
 import BrandSymbol from '../components/BrandSymbol.vue'
-import { stateText, type Conversation, type Foreground, type Project, type RuntimeSettings } from './api'
+import { stateText, type Conversation, type Foreground, type Project } from './api'
 const props = defineProps<{ projects: Project[]; conversations: Conversation[]; projectId: string; conversationId: string;
-    foregrounds?: Foreground[]; settings?: RuntimeSettings; mobile?: boolean }>()
+    foregrounds?: Foreground[]; mobile?: boolean }>()
 const projectRows = computed(() => {
     const owners = new Map(props.foregrounds?.map(owner => [owner.projectId, owner]))
     return props.projects.map(project => ({ project, owner: owners.get(project.id) }))
 })
-const emit = defineEmits<{ project: [id: string]; conversation: [id: string]; newProject: []; newConversation: []; model: []; collapse: [] }>()
+const emit = defineEmits<{ project: [id: string]; conversation: [id: string]; newProject: []; newConversation: []; collapse: [] }>()
 </script>
 <template>
     <div class="navigation-content">
@@ -42,6 +42,5 @@ const emit = defineEmits<{ project: [id: string]; conversation: [id: string]; ne
             </div>
         </nav>
         <div class="nav-bottom"><Icon name="terminal" /><div><strong>本机工作台</strong><small>各项目独立的 Linux 环境</small></div></div>
-        <button v-if="settings" class="model-button" @click="emit('model')"><Icon name="sliders" /><span>模型与用量</span><Icon name="chevron" /></button>
     </div>
 </template>

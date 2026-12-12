@@ -4,22 +4,15 @@ import com.ayywl.delveforge.application.agent.AgentException;
 import com.ayywl.delveforge.application.workbench.WorkbenchChanges;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Frozen;
 import com.ayywl.delveforge.infrastructure.workbench.CommittedChanges;
+import com.ayywl.delveforge.infrastructure.workbench.HostCredentialProtection;
 
-import com.sun.jna.Platform;
-import com.sun.jna.platform.win32.Crypt32Util;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -34,7 +27,7 @@ final class ProviderCredentials {
     private final CommittedChanges changes;
     private final TransactionTemplate transactions;
     private final Function<String, String> environment;
-    private final SecureRandom random = new SecureRandom();
+    private final HostCredentialProtection protection;
 
     ProviderCredentials(JdbcTemplate jdbc, Function<String, String> environment) {
         this(jdbc, environment, WorkbenchChanges.NONE);
@@ -46,6 +39,7 @@ final class ProviderCredentials {
         this.transactions = new TransactionTemplate(new DataSourceTransactionManager(
                 Objects.requireNonNull(jdbc.getDataSource())));
         this.environment = environment;
+        this.protection = new HostCredentialProtection(environment);
     }
 
     Reference reference(ProviderFamily family) {
@@ -173,45 +167,11 @@ final class ProviderCredentials {
     }
 
     private byte[] protect(byte[] value, ProviderFamily family, Reference ref, boolean encrypt) {
-        byte[] scope = String.join("|", family.id(), ref.preset(), ref.workspace(), ref.id())
-                .getBytes(StandardCharsets.UTF_8);
+        String scope = String.join("|", family.id(), ref.preset(), ref.workspace(), ref.id());
         try {
-            if (Platform.isWindows()) {
-                return encrypt ? Crypt32Util.cryptProtectData(value, scope, 1, "DelveForge", null)
-                        : Crypt32Util.cryptUnprotectData(value, scope, 1, null);
-            }
-            String master = environment.apply("DELVEFORGE_CREDENTIAL_MASTER_KEY");
-            if (master == null || master.isBlank()) {
-                throw ProviderFamily.invalid("请配置宿主密钥 DELVEFORGE_CREDENTIAL_MASTER_KEY，或使用提供方环境变量");
-            }
-            byte[] key = Base64.getDecoder().decode(master);
-            if (key.length != 32) {
-                throw ProviderFamily.invalid("宿主加密密钥须为 32 字节的 Base64 编码");
-            }
-            try {
-                byte[] iv = encrypt ? new byte[12] : Arrays.copyOf(value, 12);
-                if (encrypt) {
-                    random.nextBytes(iv);
-                }
-                var cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(encrypt ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
-                        new GCMParameterSpec(128, iv));
-                cipher.updateAAD(scope);
-                if (!encrypt) {
-                    return cipher.doFinal(value, 12, value.length - 12);
-                }
-                byte[] sealed = cipher.doFinal(value);
-                return ByteBuffer.allocate(iv.length + sealed.length).put(iv).put(sealed).array();
-            } finally {
-                Arrays.fill(key, (byte) 0);
-            }
-        } catch (java.security.GeneralSecurityException | IllegalArgumentException | LinkageError
-                | com.sun.jna.platform.win32.Win32Exception unavailable) {
-            throw ProviderFamily.invalid("宿主凭据存储不可用，请检查当前系统账户或使用提供方环境变量");
-        } finally {
-            if (encrypt) {
-                Arrays.fill(value, (byte) 0);
-            }
+            return protection.transform(value, scope, encrypt);
+        } catch (IllegalStateException unavailable) {
+            throw ProviderFamily.invalid(unavailable.getMessage());
         }
     }
 }

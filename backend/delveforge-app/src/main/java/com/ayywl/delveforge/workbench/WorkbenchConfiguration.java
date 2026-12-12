@@ -86,11 +86,11 @@ public class WorkbenchConfiguration {
     }
 
     @Bean
-    McpClientManager mcp(Path root, ObjectMapper json,
+    McpClientManager mcp(Path root, ObjectMapper json, DataSource database,
             @Value("${delveforge.workbench.github-issues.enabled:false}") boolean enabled) {
         // SDK 协议日志可含远端错误和请求数据，适配器仅向工作台返回去敏诊断。
         LoggingSystem.get(getClass().getClassLoader()).setLogLevel("io.modelcontextprotocol", LogLevel.OFF);
-        return new McpClientManager(root, enabled, json);
+        return new McpClientManager(root, enabled, json, database);
     }
 
     @Bean

@@ -16,7 +16,10 @@ import org.springframework.context.annotation.Primary;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
+import javax.sql.DataSource;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -36,9 +39,12 @@ public class BrowserIntegrationFixture {
 
     @Bean
     @Primary
-    McpClientManager fixtureGithub(@Value("${fixture.port}") int port, Path root, ObjectMapper json) {
+    McpClientManager fixtureGithub(@Value("${fixture.port}") int port, Path root, ObjectMapper json,
+            DataSource database) {
         return new McpClientManager(root, true, URI.create("http://127.0.0.1:" + port + "/fixture/mcp"),
-                ignored -> "synthetic-browser-fixture", json, Duration.ofSeconds(15));
+                name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name)
+                        ? "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" : "synthetic-browser-fixture",
+                json, Duration.ofSeconds(15), database, Clock.systemUTC());
     }
 
     @Bean
@@ -62,6 +68,29 @@ public class BrowserIntegrationFixture {
                             new AgentProtocol.ToolCall("docs", search, "{\"query\":\"fixture docs\"}"),
                             new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")
                     ), 1L);
+                }
+                if (last.text().startsWith("fixture-session! ")) {
+                    String[] selection = last.text().split(" ", 3);
+                    String serverName = selection[1];
+                    String remoteName = selection[2];
+                    String route = tools.stream().filter(tool ->
+                            tool.description().contains(serverName + " / " + remoteName + "。"))
+                            .map(AgentProtocol.ToolSpec::name).findFirst().orElseThrow();
+                    String arguments = remoteName.equals("write_fixture")
+                            ? json.createObjectNode().put("target", "sandbox").put("value", "reversible").toString()
+                            : "{}";
+                    return new AgentProtocol.Reply("", List.of(
+                            new AgentProtocol.ToolCall("session-tool", route, arguments),
+                            new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")), 1L);
+                }
+                if (last.text().contains("fixture-oauth!")) {
+                    var calls = new ArrayList<AgentProtocol.ToolCall>();
+                    tools.stream().map(AgentProtocol.ToolSpec::name)
+                            .filter(name -> name.startsWith("mcp_oauth_dcr_read_fixture_")
+                                    || name.startsWith("mcp_oauth_public_read_fixture_"))
+                            .forEach(name -> calls.add(new AgentProtocol.ToolCall("oauth-" + calls.size(), name, "{}")));
+                    calls.add(new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}"));
+                    return new AgentProtocol.Reply("", calls, 1L);
                 }
                 if (last.text().contains("fixture-approval!")) {
                     String publish = tools.stream().map(AgentProtocol.ToolSpec::name)

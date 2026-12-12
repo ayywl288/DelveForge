@@ -162,6 +162,20 @@ class ProviderProtocolTest {
                 ModelTransport.client(timeout), 500000, 500000);
     }
 
+    @Test
+    void googleTypedDeclarationOmitsExclusiveMinimumAtTheWire() {
+        responses.add(reply(ProviderFamily.GOOGLE, false));
+        var bounded = new AgentProtocol.ToolSpec("fixture_quantity", "fixture", """
+                {"type":"object","properties":{"quantity":{"type":"number","exclusiveMinimum":5}}}
+                """);
+        adapter(ProviderFamily.GOOGLE).call(List.of(AgentProtocol.Message.text("user", "fixture")), List.of(bounded));
+        var declaration = requests.getFirst().at("/tools/0/functionDeclarations/0");
+        assertEquals("fixture_quantity", declaration.path("name").asText());
+        var field = declaration.at("/parameters/properties/quantity");
+        assertTrue(field.isObject());
+        assertFalse(field.has("exclusiveMinimum"));
+    }
+
     private static String reply(ProviderFamily family, boolean tool) {
         String arguments = "{\\\"path\\\":\\\"README.md\\\"}";
         if (family == ProviderFamily.OPENAI) {

@@ -6,8 +6,10 @@ import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.domain.workbench.RunState;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -31,6 +33,7 @@ public final class ConversationAgent implements AutoCloseable {
     private final java.util.function.Function<String, RunModel> resolveModel;
     private final ConcurrentHashMap<String, RunModel> runModels = new ConcurrentHashMap<>();
     private final ObjectMapper json;
+    private final ObjectReader mcpArguments;
     private final int allowance;
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final Set<String> scheduled = ConcurrentHashMap.newKeySet();
@@ -70,6 +73,8 @@ public final class ConversationAgent implements AutoCloseable {
         this.environment = environment;
         this.resolveModel = resolveModel;
         this.json = json;
+        this.mcpArguments = json.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         this.allowance = requestLimit(allowance);
     }
 
@@ -133,9 +138,14 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public Workbench.Ack receive(String conversation, String request, String text, Integer limit, List<String> ids) {
+        return receive(conversation, request, text, limit, ids, null);
+    }
+
+    public Workbench.Ack receive(String conversation, String request, String text, Integer limit, List<String> ids,
+            String browserSession) {
         var ack = store.receive(
                         conversation, required(request, 120), required(text, 64000),
-                        allowance, limit == null ? null : requestLimit(limit), ids);
+                        allowance, limit == null ? null : requestLimit(limit), ids, browserSession);
         if (ack.newlyStarted()) {
             schedule(ack.runId(), false);
         }
@@ -148,7 +158,11 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public String start(String conversation, Integer limit) {
-        String id = store.start(conversation, allowance, limit == null ? null : requestLimit(limit));
+        return start(conversation, limit, null);
+    }
+
+    public String start(String conversation, Integer limit, String browserSession) {
+        String id = store.start(conversation, allowance, limit == null ? null : requestLimit(limit), browserSession);
         if (store.run(id).state() == RunState.RUNNING) {
             schedule(id, false);
         }
@@ -158,6 +172,12 @@ public final class ConversationAgent implements AutoCloseable {
 
     public ExternalAction.State decideApproval(String conversation, String invocation, boolean approve) {
         ExternalAction.State state = store.decideApproval(conversation, invocation, approve);
+        dispatch();
+        return state;
+    }
+
+    public ExternalAction.State approveForSession(String conversation, String invocation, String browserSession) {
+        ExternalAction.State state = store.approveForSession(conversation, invocation, browserSession);
         dispatch();
         return state;
     }
@@ -394,10 +414,14 @@ public final class ConversationAgent implements AutoCloseable {
             return true;
         }
         try {
-            var a = json.readTree(call.arguments());
             if (call.executor().equals("MCP")) {
-                return remoteTool(run, call, a, capabilities);
+                if (call.arguments().length() > 64 * 1024) {
+                    skip(call, "远端工具参数超出大小限制，未执行");
+                    return true;
+                }
+                return remoteTool(run, call, mcpArguments.readTree(call.arguments()), capabilities);
             }
+            var a = json.readTree(call.arguments());
             if (a != null && a.isObject() && call.name().equals("Lookup")) {
                 lookup(call, a);
                 return true;
@@ -449,7 +473,7 @@ public final class ConversationAgent implements AutoCloseable {
             return true;
         }
         var route = tool.get();
-        if (route.policy() == RunCapabilities.ExecutionPolicy.REQUIRE_APPROVAL) {
+        if (route.policy().requiresApproval()) {
             return approvedTool(run, call, arguments, capabilities, route);
         }
         if (store.admitHost(call)) {
@@ -470,7 +494,17 @@ public final class ConversationAgent implements AutoCloseable {
         var approval = store.approval(call);
         try {
             checked = awaitRemote(call, () -> remote.approval(route, arguments, capabilities));
-            if (approval.isEmpty() && store.requestApproval(call, checked)) {
+            if (route.policy() == RunCapabilities.ExecutionPolicy.ASK) {
+                var scope = awaitRemote(call, () -> remote.sessionScope(route, capabilities));
+                var permit = store.admitWithSession(call, checked, scope);
+                if (permit.isPresent()) {
+                    completeRemote(call, () -> remote.executeSessionApproved(route, arguments, checked, permit.get()),
+                            true);
+                    return true;
+                }
+            }
+            if ((approval.isEmpty() || approval.get().state() == ExternalAction.State.PENDING)
+                    && store.requestApproval(call, checked)) {
                 return false;
             }
             if (approval.isEmpty() || !store.admitApproved(call, checked)) {
@@ -491,7 +525,7 @@ public final class ConversationAgent implements AutoCloseable {
         Thread request = Thread.ofVirtual().unstarted(() -> {
             try {
                 if (workers.isShutdown() || store.run(call.runId()).stop()) {
-                    throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "发送前任务已停止");
+                    throw new RemoteTools.NotDispatched("发送前任务已停止，操作未发送");
                 }
                 completed.complete(operation.get());
             } catch (Throwable failure) {
@@ -522,6 +556,11 @@ public final class ConversationAgent implements AutoCloseable {
             }
             store.hostResult(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED", "value", value)), captured);
         } catch (java.util.concurrent.CompletionException failure) {
+            if (failure.getCause() instanceof RemoteTools.NotDispatched stale) {
+                store.remoteNotDispatched(call, serialize(Map.of("invocation", call.id(),
+                        "operationStatus", "SKIPPED", "detail", stale.getMessage())));
+                return;
+            }
             String detail = remoteDetail(failure, "远端请求中断，结果未知");
             hostFailure(call, externalWrite ? detail + "；外部状态待核对，请先使用只读工具查询结果。" : detail);
         }
@@ -529,7 +568,8 @@ public final class ConversationAgent implements AutoCloseable {
 
     private static String remoteDetail(RuntimeException failure, String fallback) {
         Throwable cause = failure instanceof java.util.concurrent.CompletionException ? failure.getCause() : failure;
-        return cause instanceof WorkbenchRejection safe ? safe.getMessage() : fallback;
+        return cause instanceof WorkbenchRejection || cause instanceof RemoteTools.NotDispatched
+                ? cause.getMessage() : fallback;
     }
 
     private void lookup(Workbench.Call call, JsonNode arguments) {

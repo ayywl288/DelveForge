@@ -177,7 +177,7 @@ class McpGithubIssuesPresetTest {
         var environment = new HashMap<>(Map.of("DELVEFORGE_GITHUB_MCP_TOKEN", "synthetic-1",
                 "DelveForge_GitHub_MCP_Token", "synthetic-2", "delveforge_github_mcp_token", "synthetic-3",
                 "DelveForge_Mcp_Context7_Key", "synthetic-4", "DELVEFORGE_MCP_GITHUB_WRITE_TOKEN", "synthetic-5",
-                "Path", "keep"));
+                "DelveForge_Credential_Master_Key", "synthetic-6", "Path", "keep"));
         McpConfiguration.removeCredentialsFrom(environment);
         assertEquals(Map.of("Path", "keep"), environment);
     }

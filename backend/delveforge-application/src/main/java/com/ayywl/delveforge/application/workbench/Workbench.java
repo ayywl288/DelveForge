@@ -109,11 +109,20 @@ public interface Workbench {
         return new RunCapabilities.SkillCatalog(skillCatalog(conversation), List.of());
     }
 
+    default Ack receive(String conversation, String requestId, String text, int defaultLimit, Integer requestLimit,
+            List<String> selectedSkillIds, String browserSession) {
+        return receive(conversation, requestId, text, defaultLimit, requestLimit, selectedSkillIds);
+    }
+
     default String start(String conversation, int allowance) {
         return start(conversation, allowance, null);
     }
 
     String start(String conversation, int defaultLimit, Integer newLimit);
+
+    default String start(String conversation, int defaultLimit, Integer newLimit, String browserSession) {
+        return start(conversation, defaultLimit, newLimit);
+    }
 
     Run run(String id);
 
@@ -180,6 +189,31 @@ public interface Workbench {
     ExternalAction.State decideApproval(String conversation, String invocation, boolean approve);
 
     boolean admitApproved(Call call, ExternalAction checked);
+
+    default boolean canApproveForSession(String conversation, ExternalAction.Approval approval, String browserSession) {
+        return false;
+    }
+
+    default ExternalAction.State approveForSession(String conversation, String invocation, String browserSession) {
+        throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "当前会话不能批准此操作");
+    }
+
+    default List<ExternalAction.SessionAccess> sessionApprovals(String conversation, String browserSession) {
+        return List.of();
+    }
+
+    default void revokeSessionApproval(String conversation, String browserSession, String server) {}
+
+    default void endApprovalSession(String browserSession) {}
+
+    default Optional<RemoteTools.SessionPermit> admitWithSession(Call call, ExternalAction checked,
+            RemoteTools.SessionScope live) {
+        return Optional.empty();
+    }
+
+    default void remoteNotDispatched(Call call, String receipt) {
+        result(call, receipt, null, false);
+    }
 
     Optional<PreviewChange> previewChange(Call call);
 

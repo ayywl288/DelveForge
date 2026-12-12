@@ -1,0 +1,95 @@
+package com.ayywl.delveforge.infrastructure.workbench;
+
+import java.io.IOException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpResponse.BodySubscriber;
+import java.net.http.HttpResponse.BodySubscribers;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.incompatible;
+import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.network;
+
+/** 限制元数据、注册和令牌响应的总耗时与正文尺寸，同时拒绝所有重定向。 */
+final class McpOAuthHttp {
+    private static final int MAX_BYTES = 64 * 1024;
+
+    private final HttpClient client;
+    private final Duration timeout;
+
+    McpOAuthHttp(Duration timeout) {
+        this.timeout = timeout;
+        client = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
+    }
+
+    HttpResponse<byte[]> send(HttpRequest.Builder request) {
+        var response = client.sendAsync(request.timeout(timeout).build(), ignored -> new BoundedBody());
+        try {
+            return response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            response.cancel(true);
+            Thread.currentThread().interrupt();
+            throw network("OAuth 请求已中断");
+        } catch (TimeoutException timeout) {
+            response.cancel(true);
+            throw network("OAuth 请求超时，请检查网络与远端服务");
+        } catch (ExecutionException failure) {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof BodyTooLarge) {
+                    throw incompatible("OAuth 服务响应超过 64 KiB");
+                }
+            }
+            throw network("OAuth 请求失败，请检查网络与远端服务");
+        }
+    }
+
+    private static final class BodyTooLarge extends IOException {}
+
+    private static final class BoundedBody implements BodySubscriber<byte[]> {
+        private final BodySubscriber<byte[]> body = BodySubscribers.ofByteArray();
+        private Flow.Subscription subscription;
+        private long received;
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return body.getBody();
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            body.onSubscribe(subscription);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> buffers) {
+            for (ByteBuffer buffer : buffers) {
+                received += buffer.remaining();
+            }
+            if (received > MAX_BYTES) {
+                subscription.cancel();
+                body.onError(new BodyTooLarge());
+                return;
+            }
+            body.onNext(buffers);
+        }
+
+        @Override
+        public void onError(Throwable failure) {
+            body.onError(failure);
+        }
+
+        @Override
+        public void onComplete() {
+            body.onComplete();
+        }
+    }
+}
