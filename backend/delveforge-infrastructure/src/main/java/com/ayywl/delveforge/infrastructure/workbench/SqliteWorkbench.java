@@ -1149,6 +1149,7 @@ public final class SqliteWorkbench implements Workbench {
             if (currentApprovalRoute(call, run, action).isEmpty()) {
                 return false;
             }
+            McpLifecycle.requireInstance(jdbc, action.server(), action.revision());
             checkUnknownAction(action);
             if (!insertApproval(call, action, State.PENDING)
                     && approval(call).filter(existing -> pendingMatch(existing, action)).isEmpty()) {
@@ -1168,7 +1169,9 @@ public final class SqliteWorkbench implements Workbench {
             var call = pending(run.id()).stream().findFirst()
                     .filter(candidate -> candidate.id().equals(invocation) && candidate.state().equals("PROPOSED"))
                     .orElseThrow(() -> new WorkbenchRejection(Kind.BUSY, "审批对应的原调用已不可执行"));
-            State state = corrected(run) || run.stop() ? State.STALE : approve ? State.APPROVED : State.REJECTED;
+            boolean stale = corrected(run) || run.stop()
+                    || approve && !McpLifecycle.isCurrent(jdbc, approval.action().server(), approval.action().revision());
+            State state = stale ? State.STALE : approve ? State.APPROVED : State.REJECTED;
             jdbc.update("UPDATE external_approval SET state=?,decided_at=? WHERE invocation_id=? AND state='PENDING'",
                     state.name(), now(), invocation);
             if (state != State.APPROVED) {
@@ -1212,6 +1215,7 @@ public final class SqliteWorkbench implements Workbench {
                     || run.stop() || corrected(run)) {
                 throw new WorkbenchRejection(Kind.BUSY, "任务、工具或会话已变更，请重新核对审批");
             }
+            McpLifecycle.requireInstance(jdbc, approval.action().server(), approval.action().revision());
             // 排队后重新在执行准入事务中检查会话授权；重启后同一条 PENDING 仍可重新询问。
             afterCommit(() -> sessions.grant(run.id(), conversation, browserSession, scope));
             queueAfterApproval(run);
@@ -1250,6 +1254,7 @@ public final class SqliteWorkbench implements Workbench {
             if (permit.isEmpty() || !remote.sessionScopeCurrent(live.server(), live.version())) {
                 return Optional.empty();
             }
+            McpLifecycle.requireInstance(jdbc, checked.server(), checked.revision());
             checkUnknownAction(checked);
             if (!admitHostInTransaction(call, run)) {
                 return Optional.empty();
@@ -1284,6 +1289,7 @@ public final class SqliteWorkbench implements Workbench {
                     && approval.action().equals(checked)).isEmpty()) {
                 return false;
             }
+            McpLifecycle.requireInstance(jdbc, checked.server(), checked.revision());
             checkUnknownAction(checked);
             if (!admitHostInTransaction(call, run)) {
                 return false;

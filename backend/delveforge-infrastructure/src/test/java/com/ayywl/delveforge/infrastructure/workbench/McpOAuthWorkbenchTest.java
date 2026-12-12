@@ -8,6 +8,7 @@ import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.Authentication;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.Callback;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.flywaydb.core.Flyway;
@@ -16,17 +17,23 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.logging.LogLevel;
 import org.springframework.boot.logging.LoggingSystem;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteDataSource;
 
+import javax.sql.DataSource;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -39,6 +46,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
@@ -46,6 +54,7 @@ import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.MAST
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.READ;
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.UNKNOWN;
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFixture.WRITE;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -513,15 +522,15 @@ class McpOAuthWorkbenchTest {
                 alpha.initializeRelease.countDown();
             }
             var failure = assertThrows(ExecutionException.class, () -> old.get(5, TimeUnit.SECONDS));
-            assertInstanceOf(WorkbenchRejection.class, failure.getCause());
+            assertInstanceOf(RemoteTools.NotDispatched.class, failure.getCause());
         }
         assertEquals(0, alpha.writes.get());
         RemoteTool replacement = tool("alpha", WRITE);
         assertNotEquals(frozen.revision(), replacement.revision());
-        assertThrows(WorkbenchRejection.class, () -> manager.executeApproved(replacement, arguments(), approval));
+        assertThrows(RemoteTools.NotDispatched.class, () -> manager.executeApproved(replacement, arguments(), approval));
         manager.disconnect("alpha", revision);
         assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
-        assertThrows(WorkbenchRejection.class, () -> manager.executeApproved(replacement, arguments(), approval));
+        assertThrows(RemoteTools.NotDispatched.class, () -> manager.executeApproved(replacement, arguments(), approval));
         assertEquals(0, alpha.writes.get());
     }
 
@@ -572,23 +581,221 @@ class McpOAuthWorkbenchTest {
     }
 
     @Test
+    void exactDiscoveryBoundsReachFrozenDefinitionAndDispatch() throws Exception {
+        RemoteTool route = tool("public", READ);
+        var exact = fixture.json.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        JsonNode schema = exact.readTree(route.definition().schema());
+        for (var bound : Map.of("large", "9007199254740993.0", "huge", "1e400",
+                "fraction", "0.99999999999999999").entrySet()) {
+            JsonNode minimum = schema.at("/properties/" + bound.getKey() + "/exclusiveMinimum");
+            assertTrue(minimum.isNumber());
+            assertEquals(0, minimum.decimalValue().compareTo(new java.math.BigDecimal(bound.getValue())));
+            JsonNode equal = exact.readTree("{\"" + bound.getKey() + "\":" + bound.getValue() + "}");
+            assertThrows(WorkbenchRejection.class, () -> manager.execute(route, equal));
+        }
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(route, exact.readTree("{\"huge\":1}")));
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(route, exact.readTree("{\"fixtureDate\":1}")));
+        assertTrue(manager.execute(route, exact.readTree("{\"fraction\":1,\"fixtureDate\":\"annotation\"}"))
+                .containsKey("structuredContent"));
+    }
+
+    @Test
+    void restoredFileCannotRestoreConfigRevisionOrFrozenRoute() throws Exception {
+        var original = manager.status();
+        var route = tool("public", READ);
+        Path file = root.resolve("mcp.json");
+        byte[] old = Files.readAllBytes(file);
+        var settings = server("public").connection();
+        manager.removeConnection("public", original.configRevision());
+        Files.write(file, old);
+        assertNotEquals(original.configRevision(), manager.status().configRevision());
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(route, arguments()));
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(route, arguments()));
+        assertThrows(WorkbenchRejection.class, () -> manager.saveConnection(settings, original.configRevision(), true));
+        assertTrue(manager.execute(tool("public", READ), arguments()).containsKey("structuredContent"));
+    }
+
+    @Test
     void preservesFormatAnnotationAndChecksExclusiveBounds() throws Exception {
-        var raw = fixture.json.readTree("""
+        var exact = fixture.json.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        var raw = (ObjectNode) exact.readTree("""
                 {"type":"object","properties":{"quantity":{"type":"number","exclusiveMinimum":0.5},
                 "label":{"type":"string","format":"date"}}}
                 """);
         var schema = McpToolSchema.adapt(fixture.json, raw, Map.of());
         assertEquals(raw.get("properties"), schema.get("properties"));
-        assertFalse(McpToolSchema.valid(schema, fixture.json.readTree("{\"quantity\":0.5}")));
-        assertTrue(McpToolSchema.valid(schema, fixture.json.readTree("{\"quantity\":0.51,\"label\":\"sample\"}")));
-        ((ObjectNode) raw).put("$schema", "https://example.invalid/assertion-dialect");
+        assertFalse(McpToolSchema.valid(schema, exact.readTree("{\"quantity\":0.5}")));
+        assertTrue(McpToolSchema.valid(schema, exact.readTree("{\"quantity\":0.51,\"label\":\"sample\"}")));
+        raw.put("$schema", 2020);
         assertThrows(WorkbenchRejection.class, () -> McpToolSchema.adapt(fixture.json, raw, Map.of()));
+        raw.put("$schema", "https://example.invalid/assertion-dialect");
+        assertThrows(WorkbenchRejection.class, () -> McpToolSchema.adapt(fixture.json, raw, Map.of()));
+        raw.put("$schema", "https://json-schema.org/draft/2020-12/schema");
+        assertEquals(schema, McpToolSchema.adapt(fixture.json, raw, Map.of()));
+        var property = (ObjectNode) raw.at("/properties/label");
+        property.put("$schema", "https://json-schema.org/draft/2020-12/schema");
+        assertThrows(WorkbenchRejection.class, () -> McpToolSchema.adapt(fixture.json, raw, Map.of()));
+        property.remove("$schema");
+        property.put("format", 1);
+        assertThrows(WorkbenchRejection.class, () -> McpToolSchema.adapt(fixture.json, raw, Map.of()));
+        ((ObjectNode) schema.at("/properties/quantity")).put("exclusiveMinimum", "Infinity");
+        assertFalse(McpToolSchema.valid(schema, exact.readTree("{\"quantity\":1}")));
+    }
+
+    @Test
+    void staleCreateCannotReplayEvenWhenDeletionRestoresExactlyTheSameFile() throws Exception {
+        Path file = root.resolve("mcp.json");
+        byte[] before = fixture.json.writerWithDefaultPrettyPrinter().writeValueAsBytes(
+                fixture.json.readTree(file.toFile()));
+        Files.write(file, before);
+        String revision = manager.status().configRevision();
+        var settings = new McpConnectionSettings("new", false, fixture.url("/public"), true,
+                Authentication.NONE, null, Map.of(), null);
+        manager.saveConnection(settings, revision, true);
+        manager.removeConnection("new", manager.status().configRevision());
+
+        assertArrayEquals(before, Files.readAllBytes(file));
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        assertNotEquals(revision, manager.status().configRevision());
+        assertEquals(WorkbenchRejection.Kind.BUSY, assertThrows(WorkbenchRejection.class,
+                () -> manager.saveConnection(settings, revision, true)).kind());
+    }
+
+    @Test
+    void fileReplacementFailureKeepsConfigurationAndGrantAndPermitsAnExplicitRetry() throws Exception {
+        manager.close();
+        manager = manager(Duration.ofSeconds(3), database, (staged, target) -> {
+            throw new IOException("fixture atomic move failure");
+        });
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        Path file = root.resolve("mcp.json");
+        byte[] before = Files.readAllBytes(file);
+        var frozen = tool("alpha", READ);
+        String revision = manager.status().configRevision();
+
+        assertThrows(WorkbenchRejection.class, () -> manager.removeConnection("alpha", revision));
+        assertArrayEquals(before, Files.readAllBytes(file));
+        assertEquals(frozen, tool("alpha", READ));
+        assertNotEquals(revision, manager.status().configRevision());
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        assertEquals(frozen, tool("alpha", READ));
+
+        manager.removeConnection("alpha", manager.status().configRevision());
+        assertEquals(McpOAuthStore.Stored.EMPTY, new McpOAuthStore(database, fixture.json, name -> MASTER).read("alpha"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoveringAPersistedDeletionUsesTheVisibleFileAndNeverRestoresOldRoutes(boolean moved) throws Exception {
+        manager.close();
+        manager = manager(Duration.ofSeconds(3), database, (staged, target) -> {
+            if (moved) {
+                McpConfiguration.atomicReplace(staged, target);
+            }
+            throw new AssertionError("fixture interruption at the file replacement");
+        });
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        RemoteTool before = tool("alpha", READ);
+        RemoteTool unrelated = tool("beta", READ);
+        String revision = manager.status().configRevision();
+        assertThrows(AssertionError.class, () -> manager.removeConnection("alpha", revision));
+
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        var status = manager.status();
+        assertNotEquals(revision, status.configRevision());
+        var grants = new McpOAuthStore(database, fixture.json, name -> MASTER);
+        if (moved) {
+            assertTrue(status.servers().stream().noneMatch(connection -> connection.id().equals("alpha")));
+            assertEquals(McpOAuthStore.Stored.EMPTY, grants.read("alpha"));
+        } else {
+            assertEquals(McpConnectionState.READY, server("alpha").state());
+            assertNotEquals(before.revision(), tool("alpha", READ).revision());
+        }
+        assertEquals(unrelated, tool("beta", READ));
+        assertThrows(WorkbenchRejection.class, () -> manager.execute(before, arguments()));
+        assertTrue(manager.execute(unrelated, arguments()).containsKey("structuredContent"));
+        assertEquals(0L, new JdbcTemplate(database).queryForObject(
+                "SELECT count(*) FROM mcp_connection_lifecycle WHERE deleting_revision IS NOT NULL", Long.class));
+    }
+
+    @Test
+    void externalEditWhileWaitingOnReservationIsPreservedByTheFinalRevisionCheck() throws Exception {
+        var entered = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var armed = new AtomicBoolean();
+        var gated = new DelegatingDataSource(database) {
+            @Override
+            public Connection getConnection() throws SQLException {
+                if (armed.compareAndSet(true, false)) {
+                    entered.countDown();
+                    try {
+                        if (!proceed.await(5, TimeUnit.SECONDS)) {
+                            throw new SQLException("fixture did not release reservation");
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new SQLException("fixture reservation interrupted", interrupted);
+                    }
+                }
+                return super.getConnection();
+            }
+        };
+        manager.close();
+        manager = manager(Duration.ofSeconds(3), gated, McpConfiguration::atomicReplace);
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        RemoteTool before = tool("alpha", READ);
+        String revision = manager.status().configRevision();
+        Path file = root.resolve("mcp.json");
+        var document = (ObjectNode) fixture.json.readTree(file.toFile());
+        ((ObjectNode) document.at("/mcpServers/beta")).put("enabled", false);
+        byte[] external = fixture.json.writeValueAsBytes(document);
+
+        try (var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
+            armed.set(true);
+            var removal = tasks.submit(() -> assertThrows(WorkbenchRejection.class,
+                    () -> manager.removeConnection("alpha", revision)));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                Files.write(file, external);
+            } finally {
+                proceed.countDown();
+            }
+            assertEquals(WorkbenchRejection.Kind.BUSY, removal.get(5, TimeUnit.SECONDS).kind());
+        }
+        assertArrayEquals(external, Files.readAllBytes(file));
+        assertEquals(before, tool("alpha", READ));
+        assertEquals(McpConnectionState.DISABLED, server("beta").state());
+    }
+
+    @Test
+    void deletingAnExplicitGithubIssuesEntryRevealsOnlyTheBuiltinPreset() throws Exception {
+        Path file = root.resolve("mcp.json");
+        var document = (ObjectNode) fixture.json.readTree(file.toFile());
+        ((ObjectNode) document.path("mcpServers")).putObject("github-issues").put("enabled", false);
+        fixture.json.writeValue(file.toFile(), document);
+        assertFalse(server("github-issues").preset());
+        manager.removeConnection("github-issues", manager.status().configRevision());
+        var fallback = server("github-issues");
+        assertTrue(fallback.preset());
+        assertEquals(McpConnectionState.DISABLED, fallback.state());
+        assertThrows(WorkbenchRejection.class,
+                () -> manager.removeConnection("github-issues", manager.status().configRevision()));
     }
 
     private McpClientManager manager(Duration timeout) {
+        return manager(timeout, database, McpConfiguration::atomicReplace);
+    }
+
+    private McpClientManager manager(Duration timeout, DataSource source, McpConfiguration.FileReplacement replacement) {
         return new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
                 name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? MASTER : null,
-                fixture.json, timeout, database, clock);
+                fixture.json, timeout, source, clock, replacement);
     }
 
     private Callback begin(McpOAuthFixture.Tenant tenant) {

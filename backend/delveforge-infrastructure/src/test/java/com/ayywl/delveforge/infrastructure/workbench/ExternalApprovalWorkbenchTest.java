@@ -4,13 +4,17 @@ import com.ayywl.delveforge.application.agent.AgentContextBudget;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.ConversationAgent;
 import com.ayywl.delveforge.application.workbench.ExternalAction;
+import com.ayywl.delveforge.application.workbench.RemoteTools;
+import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.domain.workbench.RunState;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.flywaydb.core.Flyway;
@@ -18,11 +22,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteDataSource;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -77,6 +84,8 @@ class ExternalApprovalWorkbenchTest {
     private volatile boolean unconfirmedWriteReply;
     private volatile boolean merged;
     private volatile JsonNode dispatched;
+    private volatile String proposalArguments;
+    private volatile McpConfiguration.FileReplacement fileReplacement = McpConfiguration::atomicReplace;
     private volatile CountDownLatch writeGate = new CountDownLatch(0);
 
     @BeforeEach
@@ -114,15 +123,17 @@ class ExternalApprovalWorkbenchTest {
             if (history.getLast().role().equals("user") && history.getLast().text().equals("merge!")) {
                 var definition = tools.stream().filter(tool -> tool.name().contains(TOOL)).findFirst();
                 if (definition.isPresent()) {
+                    String proposed = proposalArguments == null ? arguments().toString() : proposalArguments;
                     return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("propose",
-                            definition.get().name(), arguments().toString())), 1L);
+                            definition.get().name(), proposed)), 1L);
                 }
             }
             return new AgentProtocol.Reply("Fixture recorded the result", List.of(), 1L);
         }, (messages, tools) -> 120));
         mcp = new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
                 name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? McpOAuthFixture.MASTER : null,
-                json, Duration.ofSeconds(2), database, Clock.systemUTC());
+                json, Duration.ofSeconds(2), database, Clock.systemUTC(),
+                (staged, target) -> fileReplacement.replace(staged, target));
         store = new SqliteWorkbench(database, json, 2, models, new WorkbenchSkills(root), mcp);
         agent = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")),
                 new WorkbenchIntegrationTest.Guest(), models, json, 12, mcp);
@@ -189,7 +200,7 @@ class ExternalApprovalWorkbenchTest {
         var route = store.capabilities(run).remoteTools().stream().filter(tool -> tool.name().equals(TOOL))
                 .findFirst().orElseThrow();
         assertThrows(WorkbenchRejection.class, () -> mcp.execute(route, arguments()));
-        assertThrows(WorkbenchRejection.class,
+        assertThrows(RemoteTools.NotDispatched.class,
                 () -> mcp.executeApproved(route, arguments().put("merge_method", "merge"), approval.action()));
 
         var start = new CountDownLatch(1);
@@ -336,6 +347,8 @@ class ExternalApprovalWorkbenchTest {
             agent.decideApproval(chat, call.id(), true);
             await(() -> state(call) == ExternalAction.State.EXECUTING && writes.get() == 1);
             assertTrue(store.unresolvedApprovals(chat).isEmpty());
+            assertEquals(WorkbenchRejection.Kind.BUSY, assertThrows(WorkbenchRejection.class,
+                    () -> mcp.removeConnection("fixture", mcp.status().configRevision())).kind());
             assertThrows(WorkbenchRejection.class,
                     () -> store.resolveUnknownApproval(chat, call.id(), ExternalAction.Outcome.NOT_EXECUTED));
         } finally {
@@ -488,8 +501,199 @@ class ExternalApprovalWorkbenchTest {
             assertThrows(WorkbenchRejection.class, () -> mcp.removeConnection("fixture", revision));
             finished(submit(chat, client));
             assertEquals(1, connection.writes.get());
-            assertEquals(first.id(), store.unresolvedApprovals(chat).getFirst().callId());
+            var historical = store.unresolvedApprovals(chat).getFirst();
+            assertEquals(first.id(), historical.callId());
+            store.resolveUnknownApproval(chat, first.id(), ExternalAction.Outcome.EXECUTED);
+            mcp.removeConnection("fixture", mcp.status().configRevision());
+            assertEquals(historical, store.approval(first).orElseThrow());
+            assertEquals(1, connection.writes.get());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deletionFreezeWinsAgainstBothAdmissionsWhileAnotherConnectionDispatches(boolean session) throws Exception {
+        Path file = root.resolve("mcp.json");
+        var document = (ObjectNode) json.readTree(file.toFile());
+        var servers = (ObjectNode) document.path("mcpServers");
+        var target = (ObjectNode) servers.get("fixture");
+        servers.set("other", target.deepCopy());
+        if (session) {
+            ((ObjectNode) target.path("toolPolicies")).put(TOOL, "ASK");
+            target.remove("approvals");
+        }
+        json.writeValue(file.toFile(), document);
+
+        var deleting = approvedCall(chat, "fixture", session ? UUID.randomUUID().toString() : null);
+        String otherProject = store.beginProject("other project", null);
+        Path otherCopy = Files.createDirectories(root.resolve("projects").resolve(otherProject));
+        store.projectResult(otherProject, otherCopy.toString(), null);
+        var other = approvedCall(store.conversation(otherProject, "other"), "other", null);
+        String revision = mcp.status().configRevision();
+        var replacing = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        fileReplacement = (staged, destination) -> {
+            replacing.countDown();
+            try {
+                if (!proceed.await(10, TimeUnit.SECONDS)) {
+                    throw new IOException("fixture did not release replacement");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("fixture replacement interrupted", interrupted);
+            }
+            McpConfiguration.atomicReplace(staged, destination);
+        };
+
+        try (var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
+            var removal = tasks.submit(() -> mcp.removeConnection("fixture", revision));
+            try {
+                assertTrue(replacing.await(5, TimeUnit.SECONDS));
+                if (session) {
+                    assertTrue(mcp.sessionScopeCurrent("fixture", deleting.scope().version()));
+                    assertEquals(WorkbenchRejection.Kind.BUSY, assertThrows(WorkbenchRejection.class,
+                            () -> store.admitWithSession(deleting.call(), deleting.action(), deleting.scope())).kind());
+                } else {
+                    assertEquals(WorkbenchRejection.Kind.BUSY, assertThrows(WorkbenchRejection.class,
+                            () -> store.admitApproved(deleting.call(), deleting.action())).kind());
+                }
+                assertEquals("PROPOSED", store.pending(deleting.call().runId()).getFirst().state());
+                assertEquals(0, writes.get());
+                assertTrue(store.admitApproved(other.call(), other.action()));
+                var result = mcp.executeApproved(other.route(), arguments(), other.action());
+                store.hostResult(other.call(), json.writeValueAsString(Map.of("value", result)), null);
+                assertEquals(ExternalAction.State.SUCCEEDED, state(other.call()));
+                assertEquals(1, writes.get());
+            } finally {
+                proceed.countDown();
+            }
+            removal.get(5, TimeUnit.SECONDS);
+        }
+        assertFalse(json.readTree(file.toFile()).path("mcpServers").has("fixture"));
+        assertEquals(1, writes.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void admissionBeforeDispatchBlocksRemovalUntilKnownSkipIsPaired(boolean session) throws Exception {
+        String client = session ? UUID.randomUUID().toString() : null;
+        if (session) {
+            Path file = root.resolve("mcp.json");
+            var document = (ObjectNode) json.readTree(file.toFile());
+            var target = (ObjectNode) document.at("/mcpServers/fixture");
+            ((ObjectNode) target.path("toolPolicies")).put(TOOL, "ASK");
+            target.remove("approvals");
+            json.writeValue(file.toFile(), document);
+        }
+        var approved = approvedCall(chat, "fixture", client);
+        var call = approved.call();
+        RemoteTools.SessionPermit permit;
+        if (session) {
+            permit = store.admitWithSession(call, approved.action(), approved.scope()).orElseThrow();
+        } else {
+            assertTrue(store.admitApproved(call, approved.action()));
+            permit = null;
+        }
+        assertEquals(ExternalAction.State.EXECUTING, state(call));
+        String revision = mcp.status().configRevision();
+        assertEquals(WorkbenchRejection.Kind.BUSY, assertThrows(WorkbenchRejection.class,
+                () -> mcp.removeConnection("fixture", revision)).kind());
+        if (session) {
+            store.revokeSessionApproval(chat, client, "fixture");
+            assertThrows(RemoteTools.NotDispatched.class, () -> mcp.executeSessionApproved(
+                    approved.route(), arguments(), approved.action(), permit));
+        } else {
+            assertThrows(RemoteTools.NotDispatched.class, () -> mcp.executeApproved(
+                    approved.route(), arguments().put("merge_method", "merge"), approved.action()));
+        }
+        store.remoteNotDispatched(call, json.writeValueAsString(Map.of("invocation", call.id(),
+                "operationStatus", "SKIPPED")));
+        assertEquals(ExternalAction.State.STALE, state(call));
+        assertTrue(store.unresolvedApprovals(chat).isEmpty());
+        assertEquals(0, writes.get());
+        mcp.removeConnection("fixture", revision);
+        assertEquals(ExternalAction.State.STALE, state(call));
+    }
+
+    private record PreparedApproval(Workbench.Call call, RemoteTool route,
+            ExternalAction action, RemoteTools.SessionScope scope) {}
+
+    private PreparedApproval approvedCall(String conversation, String serverId, String browserSession) {
+        var accepted = store.receive(conversation, UUID.randomUUID().toString(), "fixture", 12, null,
+                List.of(), browserSession);
+        assertTrue(accepted.newlyStarted());
+        String run = accepted.runId();
+        store.next(run);
+        var frozen = store.capabilities(run);
+        RemoteTool route = frozen.remoteTools().stream()
+                .filter(tool -> tool.server().equals(serverId) && tool.name().equals(TOOL)).findFirst().orElseThrow();
+        assertTrue(store.assistant(run, new AgentProtocol.Reply("", List.of(
+                new AgentProtocol.ToolCall("proposal", route.definition().name(), arguments().toString())), 0L)));
+        Workbench.Call call = store.pending(run).getFirst();
+        ExternalAction action = mcp.approval(route, arguments(), frozen);
+        assertTrue(store.requestApproval(call, action));
+
+        RemoteTools.SessionScope scope = null;
+        if (browserSession == null) {
+            assertEquals(ExternalAction.State.APPROVED, store.decideApproval(conversation, call.id(), true));
+        } else {
+            scope = mcp.sessionScope(route, frozen);
+            assertEquals(ExternalAction.State.APPROVED, store.approveForSession(conversation, call.id(), browserSession));
+        }
+        assertEquals(run, store.claimNext().orElseThrow());
+        return new PreparedApproval(call, route, action, scope);
+    }
+
+    @Test
+    void manualRestoreOfRemovedConnectionCannotUseARecordedPendingApproval() throws Exception {
+        String run = submit();
+        Workbench.Call original = awaiting(run);
+        Path file = root.resolve("mcp.json");
+        byte[] previousConfig = Files.readAllBytes(file);
+        mcp.removeConnection("fixture", mcp.status().configRevision());
+        Files.write(file, previousConfig);
+        assertEquals(McpConnectionState.READY, mcp.status().servers().stream()
+                .filter(server -> server.id().equals("fixture")).findFirst().orElseThrow().state());
+
+        assertEquals(ExternalAction.State.STALE, agent.decideApproval(chat, original.id(), true));
+        finished(run);
+        assertEquals(ExternalAction.State.STALE, state(original));
+        String receipt = new JdbcTemplate(database).queryForObject(
+                "SELECT result FROM invocation WHERE id=?", String.class, original.id());
+        assertEquals("SKIPPED", json.readTree(receipt).path("operationStatus").asText());
+        assertEquals(0, writes.get());
+        assertTrue(store.unresolvedApprovals(chat).isEmpty());
+
+        String fresh = submit();
+        agent.decideApproval(chat, awaiting(fresh).id(), true);
+        finished(fresh);
+        assertEquals(1, writes.get());
+    }
+
+    @Test
+    void workbenchReadsOriginalDecimalArgumentsAndDispatchesOnlyAboveTheExclusiveBounds() throws Exception {
+        String base = arguments().toString();
+        base = base.substring(0, base.length() - 1);
+        for (String invalid : List.of(
+                ",\"large\":9007199254740993.0", ",\"huge\":1", ",\"huge\":1e400",
+                ",\"fraction\":0.99999999999999999", ",\"fixtureDate\":42")) {
+            proposalArguments = base + invalid + "}";
+            finished(submit());
+            assertEquals(0, writes.get(), invalid);
+        }
+
+        proposalArguments = base + """
+                ,"large":9007199254740993.1,"huge":1.01e400,"fraction":1,"fixtureDate":"annotation"}
+                """;
+        String run = submit();
+        var call = awaiting(run);
+        agent.decideApproval(chat, call.id(), true);
+        finished(run);
+        assertEquals(ExternalAction.State.SUCCEEDED, state(call));
+        assertEquals(1, writes.get());
+        assertEquals(new BigDecimal("9007199254740993.1"), dispatched.path("large").decimalValue());
+        assertEquals(new BigDecimal("1.01e400"), dispatched.path("huge").decimalValue());
+        assertEquals("annotation", dispatched.path("fixtureDate").asText());
     }
 
     private String submit(String conversation, String client) {
@@ -541,7 +745,8 @@ class ExternalApprovalWorkbenchTest {
                 exchange.sendResponseHeaders(405, -1);
                 return;
             }
-            JsonNode request = json.readTree(exchange.getRequestBody());
+            JsonNode request = json.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                    .readTree(exchange.getRequestBody());
             if (!request.has("id")) {
                 exchange.sendResponseHeaders(202, -1);
                 return;
@@ -582,8 +787,16 @@ class ExternalApprovalWorkbenchTest {
         properties.put(key, field);
         if (otherKey != null) {
             properties.put(otherKey, other);
+            properties.put("large", decimalBound("9007199254740993.0"));
+            properties.put("huge", decimalBound("1e400"));
+            properties.put("fraction", decimalBound("0.99999999999999999"));
+            properties.put("fixtureDate", Map.of("type", "string", "format", "date"));
         }
         return Map.of("type", "object", "properties", properties, "required", TARGET);
+    }
+
+    private static Map<String, Object> decimalBound(String bound) {
+        return Map.of("type", "number", "exclusiveMinimum", new BigDecimal(bound));
     }
 
     private Object read(JsonNode args) {

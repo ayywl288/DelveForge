@@ -177,6 +177,11 @@ def row(panel, name):
     return panel.locator(f'.mcp-list > li[data-connection="{name}"]')
 
 
+async def expect_ready(connection):
+    await expect(connection.locator(".mcp-state")).to_have_attribute("data-state", "READY")
+    await expect(connection.locator(".mcp-counts")).to_contain_text("可用 2")
+
+
 async def capture(page, evidence, name, surface):
     for width, height in ((1280, 850), (390, 844)):
         await page.set_viewport_size({"width": width, "height": height})
@@ -246,10 +251,10 @@ async def authorize(context, page, panel, name, evidence, action="连接并授�
     panel = consent.get_by_role("region", name="MCP 服务")
     await expect(panel.get_by_role("heading", name="MCP 服务")).to_be_focused()
     if valid:
-        await expect(row(panel, name)).to_contain_text("已就绪 · 2 个可用工具")
+        await expect_ready(row(panel, name))
     else:
         await expect(row(panel, name)).to_contain_text("令牌资源与连接不匹配")
-        await expect(row(panel, name).get_by_text("已发现工具", exact=False)).to_have_count(0)
+        await expect(row(panel, name).locator("button.mcp-counts")).to_have_count(0)
     await page.close()
     return consent, panel
 
@@ -323,6 +328,87 @@ async def verify_session(page, db, chat, dcr, public, oauth, evidence):
     await expect(session).to_be_visible()
     await session.press("Enter")
     await completed(page, db, chat, previous)
+
+
+async def delete_from_menu(page, connection, label, accept):
+    await connection.get_by_text("更多", exact=True).click()
+    async with page.expect_event("dialog") as shown:
+        click = asyncio.create_task(connection.get_by_role("button", name="删除连接").click())
+    dialog = await shown.value
+    try:
+        assert dialog.message.endswith(label)
+    finally:
+        if accept:
+            await dialog.accept()
+        else:
+            await dialog.dismiss()
+        await click
+
+
+async def verify_removal(page, panel, oauth, config, db, dcr, public):
+    document = json.loads(config.read_text(encoding="utf-8"))
+    paths = {"fixture": oauth.resource("missing-a"), "fixture-trigger": oauth.resource("missing-b")}
+    for name, url in paths.items():
+        document["mcpServers"][name] = {
+            "enabled": name == "fixture", "url": url, "transport": "streamable-http",
+            "allowLoopbackHttp": True, "oauth": {"registration": "DYNAMIC"},
+        }
+    document["mcpServers"]["broken"] = 42
+    config.write_text(json.dumps(document), encoding="utf-8")
+    refresh = panel.get_by_role("button", name="刷新状态")
+    await refresh.click()
+    left, right = row(panel, "fixture"), row(panel, "fixture-trigger")
+    await expect(left.locator(".mcp-state")).to_have_attribute("data-state", "NOT_AUTHORIZED")
+    await expect(right.locator(".mcp-state")).to_have_attribute("data-state", "DISABLED")
+    await expect(row(panel, "broken").locator(".mcp-state")).to_have_attribute("data-state", "INVALID_CONFIGURATION")
+    ids = await panel.locator("[id]").evaluate_all("(nodes) => nodes.map(node => node.id)")
+    assert len(ids) == len(set(ids))
+
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def capture_previous(route):
+        if waiting.is_set():
+            await route.continue_()
+            return
+        previous = await route.fetch()
+        assert any(server["id"] == "fixture" for server in (await previous.json())["servers"])
+        waiting.set()
+        await release.wait()
+        await route.fulfill(response=previous, headers={**previous.headers, "x-fixture-stale": "yes"})
+
+    pattern = "**/api/workbench/mcp"
+    await page.route(pattern, capture_previous)
+    try:
+        await refresh.click()
+        await asyncio.wait_for(waiting.wait(), 5)
+        await delete_from_menu(page, left, "fixture\n" + paths["fixture"], accept=False)
+        await expect(left).to_be_visible()
+        assert "fixture" in json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+        async with page.expect_response("**/api/workbench/mcp/connections/fixture/remove") as response:
+            await delete_from_menu(page, left, "fixture\n" + paths["fixture"], accept=True)
+        assert (await response.value).status == 204
+        await expect(left).to_have_count(0)
+        await expect(right).to_be_visible()
+        async with page.expect_response(lambda result: result.headers.get("x-fixture-stale") == "yes") as stale:
+            release.set()
+        assert any(server["id"] == "fixture" for server in (await (await stale.value).json())["servers"])
+        await page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        await expect(left).to_have_count(0)
+        await expect(right).to_be_visible()
+    finally:
+        release.set()
+        await page.unroute(pattern, capture_previous)
+
+    for name, label in [("fixture-trigger", "fixture-trigger\n" + paths["fixture-trigger"]),
+                        ("broken", "broken"), (public, public + "\n" + oauth.resource("public"))]:
+        connection = row(panel, name)
+        async with page.expect_response(f"**/api/workbench/mcp/connections/{name}/remove") as response:
+            await delete_from_menu(page, connection, label, accept=True)
+        assert (await response.value).status == 204
+        await expect(connection).to_have_count(0)
+        await expect(refresh).to_be_enabled()
+    assert dbrows(db, "SELECT connection FROM workbench_mcp_oauth ORDER BY connection") == [(dcr,)]
+    print("PASS Chromium local connection removal, same-host IDs, and delayed stale status", flush=True)
 
 
 async def verify(chromium, evidence):
@@ -403,7 +489,7 @@ async def verify(chromium, evidence):
                             for entry in document["mcpServers"].values():
                                 assert entry["discoverTools"] and "allowedTools" not in entry and "toolPolicies" not in entry
                             discovered = row(panel, dcr)
-                            await discovered.get_by_text("已发现工具（2）").click()
+                            await discovered.locator("button.mcp-counts").click()
                             await expect(discovered.get_by_text("read_fixture", exact=True)).to_be_visible()
                             await capture(page, evidence, "oauth-settings", page.get_by_role("dialog"))
                             print("PASS Chromium unified settings, URL-only DCR, pre-registration, and callback results", flush=True)
@@ -420,7 +506,7 @@ async def verify(chromium, evidence):
                             await settings(page)
                             panel = page.get_by_role("region", name="MCP 服务")
                             for name in (dcr, public):
-                                await expect(row(panel, name)).to_contain_text("已就绪 · 2 个可用工具")
+                                await expect_ready(row(panel, name))
                             assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
                             # 不重载页面，保持原浏览器会话标识，证明只有 OAuth 授权跨进程复用。
                             previous = await propose(page, db, chat, dcr, "read_fixture")
@@ -433,7 +519,7 @@ async def verify(chromium, evidence):
                             await row(panel, dcr).get_by_text("更多", exact=True).click()
                             await row(panel, dcr).get_by_role("button", name="断开授权").click()
                             await expect(row(panel, dcr)).to_contain_text("未授权")
-                            await expect(row(panel, public)).to_contain_text("已就绪 · 2 个可用工具")
+                            await expect_ready(row(panel, public))
                             previous = await propose(page, db, chat, public, "read_fixture")
                             await page.get_by_role("button", name="批准这一次操作").press("Enter")
                             await completed(page, db, chat, previous)
@@ -451,6 +537,10 @@ async def verify(chromium, evidence):
                             assert b"fixture-oauth-code-" not in public_data
                             assert b"private-fixture-resource" not in public_data
                             assert b"MCP OAuth callback result=token-resource-mismatch" in public_data
+                            await settings(page)
+                            panel = page.get_by_role("region", name="MCP 服务")
+                            await verify_removal(page, panel, oauth, config, db, dcr, public)
+                            assert set(json.loads(config.read_text(encoding="utf-8"))["mcpServers"]) == {dcr}
                         finally:
                             await browser.close()
                 except Exception as failure:

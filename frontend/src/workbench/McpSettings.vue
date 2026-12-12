@@ -128,16 +128,19 @@ function oauthDefaults(): NonNullable<Connection['oauth']> {
     return { registration: 'DYNAMIC', issuer: null, clientId: null, scopes: [], redirectHost: '127.0.0.1' }
 }
 
-async function load() {
-    if (loading.value) return
+let latestLoad = 0
+async function load(replacePending = false) {
+    if (loading.value && !replacePending) return
+    const sequence = ++latestLoad
     loading.value = true
     error.value = ''
     try {
-        status.value = await request<Status>('/mcp')
+        const response = await request<Status>('/mcp')
+        if (sequence === latestLoad) status.value = response
     } catch {
-        error.value = '无法读取 MCP 连接状态'
+        if (sequence === latestLoad) error.value = '无法读取 MCP 连接状态'
     } finally {
-        loading.value = false
+        if (sequence === latestLoad) loading.value = false
     }
 }
 
@@ -165,7 +168,7 @@ async function setup(event: MouseEvent, connection?: Connection, focusClientId =
     const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
     const menu = trigger?.closest('[popover]')
     opener = quick.value ? addButton.value
-        : menu ? document.getElementById(menu.id + '-trigger') ?? undefined : trigger
+        : menu && connection ? document.getElementById('mcp-more-trigger-' + connection.id) ?? undefined : trigger
     quick.value = false
     editRevision.value = status.value?.configRevision ?? null
     create.value = !connection
@@ -262,12 +265,13 @@ async function save(connection: Connection, revision: string | null, isNew: bool
     await request('/mcp/connections', { connection, configRevision: revision, create: isNew })
 }
 
-async function update(work: () => Promise<void>) {
+async function update(work: () => Promise<void>, afterSave?: () => void) {
     saving.value = true
     error.value = ''
     try {
         await work()
-        await load()
+        afterSave?.()
+        await load(true)
         emit('updated')
     } catch (failure) {
         error.value = failure instanceof Error ? failure.message : '无法更新 MCP 连接'
@@ -310,9 +314,17 @@ function setEnabled(connection: Connection, enabled: boolean) {
 
 function removeConnection(server: Server) {
     const revision = status.value?.configRevision
-    if (revision && window.confirm('删除连接“' + connectionName(server) + '”及其本地授权？')) {
-        void update(() => request(connectionUrl(server, 'remove'), { revision }))
-    }
+    const endpoint = server.connection?.url ?? ''
+    const target = endpoint ? server.id + '\n' + endpoint : server.id
+    if (!revision || !window.confirm('删除以下连接及其本地授权？\n' + target)) return
+    void update(() => request(connectionUrl(server, 'remove'), { revision }), () => {
+        const current = status.value
+        if (current) {
+            status.value = { ...current, configRevision: null,
+                servers: current.servers.filter(connection => connection.id !== server.id) }
+        }
+        if (inspection.value?.id === server.id) inspection.value = undefined
+    })
 }
 
 function disconnect(server: Server) {
@@ -347,7 +359,7 @@ onUnmounted(() => {
         <div class="mcp-heading">
             <h3 id="mcp-connection-heading" ref="heading" tabindex="-1">MCP 服务</h3>
             <div v-show="!quick && !edit" class="mcp-actions">
-                <button type="button" class="mcp-quiet" :disabled="loading || saving" @click="load">刷新状态</button>
+                <button type="button" class="mcp-quiet" :disabled="loading || saving" @click="load()">刷新状态</button>
                 <button ref="addButton" type="button" class="primary"
                     :disabled="!status?.configRevision || saving || !!edit || quick"
                     @click="showQuick">添加服务</button>
@@ -502,10 +514,10 @@ onUnmounted(() => {
                                 @click="setEnabled(server.connection, true)">连接</button>
                         </template>
                         <template v-if="!server.preset || server.connection || server.tools.length">
-                            <button :id="'mcp-more-' + server.id + '-trigger'" type="button" class="mcp-quiet"
-                                :popovertarget="'mcp-more-' + server.id"
+                            <button :id="'mcp-more-trigger-' + server.id" type="button" class="mcp-quiet"
+                                :popovertarget="'mcp-more-menu-' + server.id"
                                 :aria-label="'更多操作 ' + connectionName(server)">更多</button>
-                            <div :id="'mcp-more-' + server.id" class="mcp-menu" popover="auto"
+                            <div :id="'mcp-more-menu-' + server.id" class="mcp-menu" popover="auto"
                                 role="group" :aria-label="'连接操作 ' + connectionName(server)" @click="closeMenu">
                                 <button v-if="server.tools.length" type="button"
                                     @click="toggleInspection(server.id, 'diagnostics')">兼容诊断</button>
@@ -530,7 +542,7 @@ onUnmounted(() => {
                                     <button v-else-if="server.enabled" type="button" :disabled="saving || !!edit"
                                         @click="setEnabled(server.connection, false)">断开</button>
                                 </template>
-                                <button v-if="!server.preset" type="button" :disabled="saving || !!edit"
+                                <button v-if="!server.preset" type="button" :disabled="!status?.configRevision || saving || !!edit"
                                     @click="removeConnection(server)">删除连接</button>
                             </div>
                         </template>

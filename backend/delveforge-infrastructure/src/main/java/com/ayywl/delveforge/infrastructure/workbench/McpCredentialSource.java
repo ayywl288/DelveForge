@@ -15,7 +15,10 @@ final class McpCredentialSource {
     record Lease(String grant, Map<String, String> headers, Set<String> secrets) {
         String revision(Server server) {
             // 审批和 Run 保存同一个路由摘要。正常刷新不改变其授权身份。
-            return grant == null ? server.revision() : digest(server.revision() + "\n" + grant);
+            if (grant == null) {
+                return server.revision();
+            }
+            return McpLifecycle.versioned(server.generation(), digest(server.revision() + "\n" + grant));
         }
     }
 

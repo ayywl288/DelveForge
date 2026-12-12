@@ -12,6 +12,7 @@ import com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.Server;
 import com.ayywl.delveforge.infrastructure.workbench.McpCredentialSource.Lease;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -21,8 +22,10 @@ import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTranspor
 import io.modelcontextprotocol.client.transport.McpHttpClientTransportAuthorizationException;
 import io.modelcontextprotocol.client.transport.customizer.McpHttpClientTransportAuthorizationErrorHandler;
 import io.modelcontextprotocol.common.McpTransportContext;
+import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
+import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -52,6 +55,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
@@ -65,6 +69,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     private static final int MAX_DISCOVERED_TOOLS = 256;
     private static final int MAX_EXPOSED_TOOLS = 32;
     private static final TypeReference<Map<String, Object>> ARGUMENTS = new TypeReference<>() {};
+    private static final JacksonMcpJsonMapper SDK_JSON = new JacksonMcpJsonMapper(JsonMapper.builder()
+            .enable(tools.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).build());
 
     public record ServerStatus(String id, boolean enabled, boolean configured, boolean ready, int toolCount,
             String reason, List<Diagnostic> tools, McpConnectionState state, List<String> discoveredTools,
@@ -85,8 +91,18 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     private record Matched(Server server, Lease lease) {}
 
-    private static final String SESSION_PERMIT = "delveforge.mcp.session-permit";
-    private final ThreadLocal<SessionPermit> sessionPermit = new ThreadLocal<>();
+    private static final String APPROVED_DISPATCH = "delveforge.mcp.approved-dispatch";
+    private final ThreadLocal<ApprovedDispatch> approvedDispatch = new ThreadLocal<>();
+
+    private static final class ApprovedDispatch {
+        final SessionPermit permit;
+        // 发送与取消只能有一方取走这次机会。确认未发送后，迟到的请求定制器也不能继续。
+        final AtomicBoolean pending = new AtomicBoolean(true);
+
+        ApprovedDispatch(SessionPermit permit) {
+            this.permit = permit;
+        }
+    }
 
     private final McpConfiguration configuration;
     private final McpCredentialSource credentials;
@@ -115,13 +131,21 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     McpClientManager(Path root, boolean issuesEnabled, URI issuesEndpoint, Function<String, String> environment,
             ObjectMapper json, Duration requestTimeout, DataSource database, Clock clock) {
-        configuration = new McpConfiguration(root, json, issuesEnabled, issuesEndpoint, environment);
+        this(root, issuesEnabled, issuesEndpoint, environment, json, requestTimeout, database, clock,
+                McpConfiguration::atomicReplace);
+    }
+
+    McpClientManager(Path root, boolean issuesEnabled, URI issuesEndpoint, Function<String, String> environment,
+            ObjectMapper json, Duration requestTimeout, DataSource database, Clock clock,
+            McpConfiguration.FileReplacement replacement) {
+        configuration = new McpConfiguration(root, json, issuesEnabled, issuesEndpoint, environment,
+                database == null ? null : new McpLifecycle(database), replacement);
         var store = database == null ? null : new McpOAuthStore(database, json, environment);
         Duration oauthTimeout = requestTimeout.compareTo(Duration.ofSeconds(5)) < 0
                 ? requestTimeout : Duration.ofSeconds(5);
         oauth = new McpOAuthCredentials(configuration, store, new McpOAuthProtocol(json, oauthTimeout), clock);
         credentials = new McpCredentialSource(configuration, oauth);
-        this.json = json;
+        this.json = json.copy().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
         this.requestTimeout = requestTimeout;
     }
 
@@ -140,8 +164,9 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
         McpConnectionSettings.requireId(settings.id());
         try {
-            oauth.edit(settings.id(), () -> configuration.save(settings, expectedRevision, create));
-            retireChanged(configuration.load().servers());
+            var observed = activeConnections();
+            oauth.edit(settings.id(), () -> configuration.save(settings, expectedRevision, create, false));
+            retireChanged(observed, configuration.load().servers());
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
@@ -158,13 +183,12 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 null, null, List.of(), "127.0.0.1");
         var settings = new McpConnectionSettings(id, true, endpoint, allowLoopbackHttp,
                 McpConnectionSettings.Authentication.OAUTH, null, Map.of(), oauthSettings);
-        configuration.save(settings, expectedRevision, true, true);
-        var saved = configuration.load();
-        Server server = saved.servers().get(id);
-        if (server == null || !settings.equals(server.settings())) {
-            throw invalid("连接配置已更新，请刷新后重试");
+        try {
+            Server server = oauth.edit(id, () -> configuration.save(settings, expectedRevision, true, true));
+            return authorize(server, callbackPort);
+        } catch (McpOAuthFailure failure) {
+            throw invalid(failure.getMessage());
         }
-        return authorize(server, callbackPort);
     }
 
     public URI authorize(String id, String revision, int callbackPort) {
@@ -204,17 +228,21 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     public McpAuthorizationResult finishAuthorization(String id, URI redirect, String state, String issuer,
             String code, boolean denied) {
+        Connection previous = activeConnection(id);
         McpAuthorizationResult outcome = oauth.finish(id, redirect, state, issuer, code, denied);
         if (outcome == McpAuthorizationResult.SAVED) {
-            retireConnection(id);
+            retireConnection(previous);
         }
         return outcome;
     }
 
     public void removeConnection(String id, String configRevision) {
         try {
-            oauth.remove(id, configRevision);
-            retireConnection(id);
+            long removed = oauth.remove(id, configRevision);
+            Connection previous = activeConnection(id);
+            if (previous != null && previous.server.generation() <= removed) {
+                retireConnection(previous);
+            }
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
@@ -222,8 +250,9 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     public void disconnect(String id, String revision) {
         try {
+            Connection previous = activeConnection(id);
             oauth.disconnect(oauthServer(id, revision));
-            retireConnection(id);
+            retireConnection(previous);
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
@@ -286,9 +315,10 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     }
 
     private Inspection inspect() {
+        var observed = activeConnections();
         var loaded = configuration.load();
         Map<String, Server> servers = new TreeMap<>(loaded.servers());
-        retireChanged(servers);
+        retireChanged(observed, servers);
         var reports = new TreeMap<String, Report>();
         var pending = new LinkedHashMap<String, Future<Report>>();
         long deadline = System.nanoTime() + DISCOVERY_NANOS;
@@ -549,7 +579,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         if (server == null || !server.enabled()) {
             throw invalid("远端连接 " + tool.server() + " 已禁用、移除或不可读取，调用未发送");
         }
-        boolean legacy = tool.revision() == null && server.legacy()
+        boolean legacy = tool.revision() == null && server.legacy() && server.generation() == 0
                 && GithubIssuesPreset.EXPOSED.equals(tool.definition().name()) && GithubIssuesPreset.TOOL.equals(tool.name());
         if ((!server.entry().discoverTools() && !server.entry().allowedTools().contains(tool.name()))
                 || server.policy(tool.name()) != expected || tool.policy() != expected) {
@@ -614,6 +644,18 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
 
     private Map<String, Object> executeApproved(RemoteTool tool, JsonNode args, ExternalAction approved,
             SessionPermit permit) {
+        Matched matched;
+        try {
+            matched = confirmedRoute(tool, args, approved);
+        } catch (RuntimeException changed) {
+            throw new NotDispatched(sanitized(changed).getMessage());
+        }
+        Map<String, Object> result = invoke(matched, tool, args, permit);
+        matched.server().approval(tool.name()).confirmResult(json, result);
+        return result;
+    }
+
+    private Matched confirmedRoute(RemoteTool tool, JsonNode args, ExternalAction approved) {
         Matched matched = matchingForApproval(tool);
         Server server = matched.server();
         String arguments = approvedArguments(matched.lease(), tool, args);
@@ -628,9 +670,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                     || !approved.review().head().equals(args.path(guard.expectedHeadArgument()).asText()))) {
             throw invalid("操作参数、目标或预期版本与审批不符，调用未发送");
         }
-        Map<String, Object> result = invoke(matched, tool, args, permit);
-        policy.confirmResult(json, result);
-        return result;
+        return matched;
     }
 
     @Override
@@ -673,35 +713,40 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     private Map<String, Object> invoke(Matched matched, RemoteTool tool, JsonNode args, SessionPermit permit) {
         Server server = matched.server();
         Lease lease = matched.lease();
-        if (!valid(tool, args)) {
-            throw invalid("此远端工具或参数未获准，调用未发送");
-        }
-        Connection connection = connection(server);
+        Connection connection = null;
         Session session = null;
         RuntimeException failure = null;
+        ApprovedDispatch dispatch = tool.policy().requiresApproval() ? new ApprovedDispatch(permit) : null;
         try {
+            if (!valid(tool, args)) {
+                throw invalid("此远端工具或参数未获准，调用未发送");
+            }
+            connection = connection(server);
             if (!redactTree(args, credentials.knownSecrets(lease)).equals(args)) {
                 throw invalid("工具参数含宿主凭据，调用未发送");
             }
             session = connection.acquire(lease);
             initialise(session);
             requireSessionPermit(server.id(), permit);
-            if (permit != null) {
-                sessionPermit.set(permit);
+            var request = new McpSchema.CallToolRequest(tool.name(), json.convertValue(args, ARGUMENTS), null);
+            if (dispatch != null) {
+                approvedDispatch.set(dispatch);
             }
-            var result = session.sdk.callTool(new McpSchema.CallToolRequest(tool.name(),
-                    json.convertValue(args, ARGUMENTS), null));
+            var result = session.sdk.callTool(request);
             return result(result, credentials.knownSecrets(lease));
         } catch (RuntimeException error) {
             failure = error;
-            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-                if (cause instanceof NotDispatched stale) {
-                    throw stale;
+            if (dispatch != null && dispatch.pending.compareAndSet(true, false)) {
+                for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                    if (cause instanceof NotDispatched stale) {
+                        throw stale;
+                    }
                 }
+                throw new NotDispatched(sanitized(connectionFailure(server, session, error)).getMessage());
             }
             throw sanitized(connectionFailure(server, session, error));
         } finally {
-            sessionPermit.remove();
+            approvedDispatch.remove();
             if (session != null) {
                 connection.release(session, failure, false);
             }
@@ -809,6 +854,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     private Session newSession(Server server, Lease lease) {
         URI endpoint = server.endpoint();
         var transport = HttpClientStreamableHttpTransport.builder(endpoint.resolve("/").toString())
+                .jsonMapper(SDK_JSON)
                 .endpoint(endpoint.getRawPath()).resumableStreams(false).openConnectionOnStartup(false)
                 .clientBuilder(HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER))
                 .requestBuilder(HttpRequest.newBuilder().timeout(requestTimeout))
@@ -823,17 +869,20 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                         credentials.requireCurrent(live, lease);
                         lease.headers().forEach(request::setHeader);
                     }
-                    if (context.get(SESSION_PERMIT) instanceof SessionPermit permit) {
-                        requireSessionPermit(server.id(), permit);
+                    if (context.get(APPROVED_DISPATCH) instanceof ApprovedDispatch dispatch) {
+                        requireSessionPermit(server.id(), dispatch.permit);
+                        if (!dispatch.pending.compareAndSet(true, false)) {
+                            throw new NotDispatched();
+                        }
                     }
                 })
                 .connectTimeout(requestTimeout).maxResponseSize(512 * 1024).build();
         return new Session(McpClient.sync(new ExplicitDiscoveryTransport(transport))
                 .requestTimeout(requestTimeout).initializationTimeout(requestTimeout)
                 .transportContextProvider(() -> {
-                    SessionPermit permit = sessionPermit.get();
-                    return permit == null ? McpTransportContext.EMPTY
-                            : McpTransportContext.create(Map.of(SESSION_PERMIT, permit));
+                    ApprovedDispatch dispatch = approvedDispatch.get();
+                    return dispatch == null ? McpTransportContext.EMPTY
+                            : McpTransportContext.create(Map.of(APPROVED_DISPATCH, dispatch));
                 })
                 .toolsChangeConsumer(tools -> invalidateCatalogue(server))
                 .enableCallToolSchemaCaching(false).build(), lease);
@@ -896,8 +945,13 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 throw invalid("宿主 MCP 客户端已关闭");
             }
             prior = connections.get(server.id());
-            if (prior != null && prior.server.revision().equals(server.revision())) {
-                return prior;
+            if (prior != null) {
+                if (prior.server.generation() > server.generation()) {
+                    throw invalid("MCP 连接已更新，调用未发送");
+                }
+                if (prior.server.revision().equals(server.revision())) {
+                    return prior;
+                }
             }
             replacement = new Connection(server);
             connections.put(server.id(), replacement);
@@ -908,12 +962,19 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         return replacement;
     }
 
-    private void retireConnection(String server) {
-        Connection previous;
-        synchronized (this) {
-            previous = connections.remove(server);
-        }
+    private synchronized Connection activeConnection(String id) {
+        return connections.get(id);
+    }
+
+    private synchronized List<Connection> activeConnections() {
+        return List.copyOf(connections.values());
+    }
+
+    private void retireConnection(Connection previous) {
         if (previous != null) {
+            synchronized (this) {
+                connections.remove(previous.server.id(), previous);
+            }
             previous.retire();
         }
     }
@@ -927,20 +988,14 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
     }
 
-    private void retireChanged(Map<String, Server> current) {
-        var stale = new ArrayList<Connection>();
-        synchronized (this) {
-            connections.values().removeIf(connection -> {
-                Server server = current.get(connection.server.id());
-                if (server == null || !server.revision().equals(connection.server.revision()) || !server.enabled()
-                        || !configured(server)) {
-                    stale.add(connection);
-                    return true;
-                }
-                return false;
-            });
+    private void retireChanged(List<Connection> observed, Map<String, Server> current) {
+        for (Connection connection : observed) {
+            Server server = current.get(connection.server.id());
+            if (server == null || !server.revision().equals(connection.server.revision()) || !server.enabled()
+                    || !configured(server)) {
+                retireConnection(connection);
+            }
         }
-        stale.forEach(Connection::retire);
     }
 
     @Override

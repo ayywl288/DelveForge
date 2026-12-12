@@ -403,9 +403,14 @@ async def mcp_settings_and_approval(browser, url, session, loop, db):
         panel = page.get_by_role("region", name="MCP 服务")
         await expect(panel.get_by_text("github-issues", exact=True)).to_be_visible()
         await expect(panel.get_by_text("fixture-second", exact=True)).to_be_visible()
-        await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()
-        await panel.get_by_role("button", name="刷新状态").click()
-        await expect(panel.get_by_text("已就绪 · 2 个可用工具", exact=False)).to_be_visible()
+        connection = panel.locator('[data-connection="fixture-second"]')
+        await expect(connection.locator(".mcp-state")).to_have_attribute("data-state", "READY")
+        await expect(connection.locator(".mcp-counts")).to_contain_text("可用 2")
+        refresh = panel.get_by_role("button", name="刷新状态")
+        await refresh.click()
+        await expect(refresh).to_be_enabled()
+        await expect(connection.locator(".mcp-state")).to_have_attribute("data-state", "READY")
+        await expect(connection.locator(".mcp-counts")).to_contain_text("可用 2")
         await page.keyboard.press("Escape")
         picker = page.locator(".skill-picker summary")
         await picker.click()
@@ -590,7 +595,7 @@ async def main(chromium):
                 if vite.returncode is not None:
                     raise RuntimeError(f"Vite exited during startup (code {vite.returncode})")
                 versions = dbrows(db, "SELECT version FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank")
-                assert [v for (v,) in versions] == [str(v) for v in range(1, 16)]
+                assert [v for (v,) in versions] == [str(v) for v in range(1, 17)]
                 await direct_vite(session, loop.backend, env, vite_log)
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)

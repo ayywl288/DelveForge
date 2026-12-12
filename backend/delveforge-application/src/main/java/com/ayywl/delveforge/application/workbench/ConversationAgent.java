@@ -6,8 +6,10 @@ import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.domain.workbench.RunState;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -31,6 +33,7 @@ public final class ConversationAgent implements AutoCloseable {
     private final java.util.function.Function<String, RunModel> resolveModel;
     private final ConcurrentHashMap<String, RunModel> runModels = new ConcurrentHashMap<>();
     private final ObjectMapper json;
+    private final ObjectReader mcpArguments;
     private final int allowance;
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final Set<String> scheduled = ConcurrentHashMap.newKeySet();
@@ -70,6 +73,8 @@ public final class ConversationAgent implements AutoCloseable {
         this.environment = environment;
         this.resolveModel = resolveModel;
         this.json = json;
+        this.mcpArguments = json.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         this.allowance = requestLimit(allowance);
     }
 
@@ -409,10 +414,14 @@ public final class ConversationAgent implements AutoCloseable {
             return true;
         }
         try {
-            var a = json.readTree(call.arguments());
             if (call.executor().equals("MCP")) {
-                return remoteTool(run, call, a, capabilities);
+                if (call.arguments().length() > 64 * 1024) {
+                    skip(call, "远端工具参数超出大小限制，未执行");
+                    return true;
+                }
+                return remoteTool(run, call, mcpArguments.readTree(call.arguments()), capabilities);
             }
+            var a = json.readTree(call.arguments());
             if (a != null && a.isObject() && call.name().equals("Lookup")) {
                 lookup(call, a);
                 return true;
@@ -516,7 +525,7 @@ public final class ConversationAgent implements AutoCloseable {
         Thread request = Thread.ofVirtual().unstarted(() -> {
             try {
                 if (workers.isShutdown() || store.run(call.runId()).stop()) {
-                    throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "发送前任务已停止");
+                    throw new RemoteTools.NotDispatched("发送前任务已停止，操作未发送");
                 }
                 completed.complete(operation.get());
             } catch (Throwable failure) {
@@ -559,7 +568,8 @@ public final class ConversationAgent implements AutoCloseable {
 
     private static String remoteDetail(RuntimeException failure, String fallback) {
         Throwable cause = failure instanceof java.util.concurrent.CompletionException ? failure.getCause() : failure;
-        return cause instanceof WorkbenchRejection safe ? safe.getMessage() : fallback;
+        return cause instanceof WorkbenchRejection || cause instanceof RemoteTools.NotDispatched
+                ? cause.getMessage() : fallback;
     }
 
     private void lookup(Workbench.Call call, JsonNode arguments) {

@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -399,7 +400,13 @@ final class McpOAuthFixture implements AutoCloseable {
                 "inputSchema", Map.of("type", "object", "properties", Map.of("owner", string, "repo", string,
                         "pullNumber", Map.of("type", "integer", "exclusiveMinimum", 0),
                         "expectedHeadSha", string, "merge_method", string,
-                        "fixtureDate", Map.of("type", "string", "format", "date"))));
+                        "fixtureDate", Map.of("type", "string", "format", "date"),
+                        "large", decimalBound("9007199254740993.0"), "huge", decimalBound("1e400"),
+                        "fraction", decimalBound("0.99999999999999999"))));
+    }
+
+    private static Map<String, Object> decimalBound(String bound) {
+        return Map.of("type", "number", "exclusiveMinimum", new BigDecimal(bound));
     }
 
     private void send(HttpExchange request, int status, Object value) throws IOException {

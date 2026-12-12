@@ -31,7 +31,11 @@ public interface RemoteTools {
     /** 仅用于宿主已确认工具请求未发送的情况。 */
     final class NotDispatched extends RuntimeException {
         public NotDispatched() {
-            super("会话批准已过期、撤销或远端工具已变更，操作未发送");
+            this("会话批准已过期、撤销或远端工具已变更，操作未发送");
+        }
+
+        public NotDispatched(String detail) {
+            super(detail);
         }
     }
 

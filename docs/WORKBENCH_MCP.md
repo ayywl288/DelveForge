@@ -1,6 +1,6 @@
 # 工作台 MCP 连接
 
-从「设置 → MCP 服务」管理连接，查看状态及可供 Agent 使用的工具数量。工作台将配置原子保存到数据目录中的 `mcp.json`，保存时核对文件版本。 [数据目录设置](LOCAL_SETUP.md)
+从「设置 → MCP 服务」管理连接，查看状态及可供 Agent 使用的工具数量。工作台将配置原子保存到数据目录中的 `mcp.json`，保存时核对 SQLite 记录的配置版本。 [数据目录设置](LOCAL_SETUP.md)
 
 
 ## 通过浏览器授权
@@ -48,13 +48,15 @@ URL 表单的「高级设置 → 手动配置连接」可选择预注册公有�
 
 「重新授权」成功后产生新的授权身份，旧 Run 和旧审批随之失效。「更多 → 断开授权」撤销 DelveForge 对此授权的本地使用并清除本机令牌，保留可复用的 DCR 注册。服务端的应用授权可在服务端账户设置中另行撤销。正常重启复用当前 Windows 用户已保存的授权。使用到期或临近到期的令牌时按需刷新，刷新不改变授权身份。令牌失效或无法继续刷新时按状态提示重新授权。
 
+「更多 → 删除连接」在确认后移除所选的用户连接和它的本地授权，适用于配置无效、未授权、已禁用和已授权的连接。若该连接有在途或待核对的外部写入，先核对相应 Run。服务端授权可在服务端账户设置中另行撤销，原 Run 和配对回执仍可查阅。[版本仲裁与故障恢复](decisions/0042-mcp-connection-lifecycle.md)
+
 切换到「宿主令牌或 API Key」需要配置宿主凭据引用。Bearer 可用 `"bearerTokenEnv": "DELVEFORGE_MCP_EXAMPLE_TOKEN"`，自定义请求头可用 `"credentialHeaders": {"X-API-Key": "DELVEFORGE_MCP_EXAMPLE_KEY"}`。继续使用 GitHub Issues 内置 PAT 预设时，沿用下文步骤。
 
 支持范围为公开的 Protected Resource Metadata、OAuth 或 OIDC 授权服务器元数据、Authorization Code 与 PKCE `S256`，配合本地 HTTP 回环回调。资源元数据与 MCP 端点同源，跨来源授权服务器需通过 `issuer` 显式指定并由资源元数据确认，授权、注册和令牌端点与 issuer 同源且使用无查询参数的 URL。需要机密客户端、云端回调或专有协议的服务需要额外适配。CIMD 留待存在适用的公开客户端元数据文档时接入。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 
 ## GitHub Issues 与 Context7
 
-已有 GitHub Issues 用户可以沿用 `delveforge.workbench.github-issues.enabled=true` 和宿主 `DELVEFORGE_GITHUB_MCP_TOKEN`。内置预设使用官方只读端点，公开 `issue_read` 的 `get` 和 `get_comments`。在 `mcpServers` 下显式配置同名 `github-issues` 可接管该 ID。
+已有 GitHub Issues 用户可以沿用 `delveforge.workbench.github-issues.enabled=true` 和宿主 `DELVEFORGE_GITHUB_MCP_TOKEN`。内置预设使用官方只读端点，公开 `issue_read` 的 `get` 和 `get_comments`。在 `mcpServers` 下显式配置同名 `github-issues` 可接管该 ID。删除同名项后，内置预设随宿主开关重新生效。开关关闭时设置页隐藏内置预设，开启时显示预设且菜单无删除入口。
 
 下例同时显示两台服务器的完整配置。GitHub 使用仅有目标仓库 Issues 读取权限的令牌，Context7 使用其控制台发放的 API key。将两个值设置到启动 DelveForge 的后端进程环境。使用 `setup-delveforge.ps1` 时，从设置了这些变量的同一终端启动，启动脚本只把凭据交给后端。配置文件只写变量名。
 
@@ -90,7 +92,7 @@ URL 表单的「高级设置 → 手动配置连接」可选择预注册公有�
 - 使用 HTTPS。仅在本机夹具使用 `allowLoopbackHttp: true` 和数字回环地址。
 - 无认证时省略认证字段。Bearer 使用 `bearerTokenEnv`。其他凭据请求头可使用 `"credentialHeaders": {"X-API-Key": "DELVEFORGE_MCP_EXAMPLE_KEY"}`。
 - `allowedTools` 指定 MCP 原始工具名。`toolPolicies` 分别配置执行权限。需要自主运行的读取工具显式使用 `ALLOW`，缺失策略按 `DENY` 处理。`argumentConstraints` 用有限值列表收窄必填参数。
-- 修改 `mcp.json` 后刷新状态，新 Run 取得新路由。修改、禁用或移除连接会停止其旧路由的后续调用。变更启动进程的凭据值时需重启后端。
+- 手工编辑 `mcp.json` 时先停止后端，保存后再启动。修改、禁用或移除连接会停止其旧路由的后续调用。文件编辑器与工作台同时保存超出支持范围。变更启动进程的凭据值时需重启后端。
 - 每次发现最多处理 8 条连接、每连接 8 页和 256 项工具。公开工具限制为每连接 16 项、每次发现 32 项。工具 schema 采用可校验的基本 JSON Schema 子集，单项上限为 8 KiB。
 
 ## 审批外部写入
@@ -149,3 +151,5 @@ URL 表单的「高级设置 → 手动配置连接」可选择预注册公有�
 隔离测试仓库的临时分支已通过真实验收。托管端点拒绝了过期 SHA，工作台通过只读 Actions 工具验证了检查所属 Head，并在人工审批后合并了同一提交。默认配置仍未开放合并，上方示例开放的是分支发布、Draft PR 和读取。配置合并的检查探测时，须选择实际返回 `head_sha` 的接口。验收使用 `actions_list` 的 `list_workflow_jobs`，托管端点的 `get_check_runs` 省略了该字段。
 
 外部文档：[GitHub MCP 只读端点](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md) · [Context7 安装与工具](https://github.com/upstash/context7#installation)
+
+JSON Schema 默认使用 2020-12。宿主保留字符串 `format` 注解并精确校验数值型 `exclusiveMinimum`。Spring AI 2.1.0-RC2 的 Gemini 类型化 `parameters` 在回环请求中会省略 `exclusiveMinimum`。宿主仍按冻结定义拒绝不符合排他下限的工具调用。

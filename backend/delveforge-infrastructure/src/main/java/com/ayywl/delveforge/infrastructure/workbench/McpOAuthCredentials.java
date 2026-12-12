@@ -49,6 +49,7 @@ final class McpOAuthCredentials {
         volatile Notice notice;
         volatile Stored stored = Stored.EMPTY;
         boolean loaded;
+        volatile long generation = -1;
         long nextRefresh;
         McpOAuthFailure refreshFailure;
     }
@@ -88,7 +89,7 @@ final class McpOAuthCredentials {
                         registration = new Registration(key, protocol.register(metadata, redirect));
                         requireLive(server);
                         stored = new Stored(registration, stored.grant());
-                        save(server.id(), slot, stored);
+                        save(server, slot, stored);
                     }
                     clientId = registration.clientId();
                 }
@@ -150,7 +151,7 @@ final class McpOAuthCredentials {
                 requireLive(server);
                 stage = McpAuthorizationResult.STORAGE_FAILED;
                 Grant grant = new Grant(UUID.randomUUID().toString(), binding(server), attempt.client(), tokens, null);
-                save(server.id(), slot, new Stored(slot.stored.registration(), grant));
+                save(server, slot, new Stored(slot.stored.registration(), grant));
                 resetRefresh(slot);
                 slot.notice = null;
                 return McpAuthorizationResult.SAVED;
@@ -201,7 +202,7 @@ final class McpOAuthCredentials {
                 }
             }
             if (tokens.expiresAt() != 0 && tokens.expiresAt() <= clock.instant().getEpochSecond()) {
-                block(server.id(), slot, grant, McpConnectionState.REAUTHORIZATION_REQUIRED);
+                block(server, slot, grant, McpConnectionState.REAUTHORIZATION_REQUIRED);
                 throw reauthorize("OAuth 令牌已过期，请重新授权");
             }
             return lease(grant.id(), tokens);
@@ -220,7 +221,7 @@ final class McpOAuthCredentials {
         } catch (McpOAuthFailure failure) {
             slot.refreshFailure = failure;
             if (failure.state() == McpConnectionState.REAUTHORIZATION_REQUIRED) {
-                block(server.id(), slot, grant, failure.state());
+                block(server, slot, grant, failure.state());
             }
             throw failure;
         }
@@ -228,11 +229,11 @@ final class McpOAuthCredentials {
         slot.refreshFailure = incompatible("已刷新 OAuth 令牌但无法保存，请重新授权");
         requireLive(server);
         if (!tokens.scopes().containsAll(grant.tokens().scopes())) {
-            block(server.id(), slot, grant, McpConnectionState.INSUFFICIENT_PERMISSIONS);
+            block(server, slot, grant, McpConnectionState.INSUFFICIENT_PERMISSIONS);
             throw insufficient();
         }
         Grant refreshed = new Grant(grant.id(), grant.configuration(), grant.client(), tokens, null);
-        save(server.id(), slot, new Stored(stored.registration(), refreshed));
+        save(server, slot, new Stored(stored.registration(), refreshed));
         slot.refreshFailure = null;
         return tokens;
     }
@@ -240,7 +241,8 @@ final class McpOAuthCredentials {
     void requireCurrent(Server server, McpCredentialSource.Lease lease) {
         Slot slot = slots.get(server.id());
         Grant current = slot == null ? null : slot.stored.grant();
-        if (!isCurrent(current, lease) || !binding(server).equals(current.configuration())
+        if (!isCurrent(current, lease) || slot.generation != server.generation()
+                || !binding(server).equals(current.configuration())
                 || current.tokens().expiresAt() != 0 && current.tokens().expiresAt() <= clock.instant().getEpochSecond()) {
             throw reauthorize("OAuth 授权或令牌在发送前变更，调用未发送");
         }
@@ -254,8 +256,8 @@ final class McpOAuthCredentials {
         locked(slot, () -> {
             Grant grant = slot.stored.grant();
             // 滞后的 401 只影响发出该请求的令牌。
-            if (isCurrent(grant, lease)) {
-                block(server.id(), slot, grant, McpConnectionState.REAUTHORIZATION_REQUIRED);
+            if (slot.generation == server.generation() && isCurrent(grant, lease)) {
+                block(server, slot, grant, McpConnectionState.REAUTHORIZATION_REQUIRED);
             }
             return null;
         });
@@ -278,7 +280,7 @@ final class McpOAuthCredentials {
             } catch (McpOAuthFailure unavailable) {
                 current = Stored.EMPTY;
             }
-            save(server.id(), slot, new Stored(current.registration(), null));
+            save(server, slot, new Stored(current.registration(), null));
             resetRefresh(slot);
             return null;
         });
@@ -319,41 +321,38 @@ final class McpOAuthCredentials {
         return secrets;
     }
 
-    void remove(String id, String revision) {
+    long remove(String id, String revision) {
         Slot slot = slot(id);
-        locked(slot, () -> {
-            configuration.remove(id, revision, () -> {
-                if (store != null) {
-                    store.removeConnection(id);
-                }
-                slot.stored = Stored.EMPTY;
-                slot.loaded = true;
-                slot.attempt = null;
-                slot.notice = null;
-                resetRefresh(slot);
-            });
-            return null;
+        return locked(slot, () -> {
+            long removed = configuration.remove(id, revision);
+            slot.stored = Stored.EMPTY;
+            slot.loaded = false;
+            slot.attempt = null;
+            slot.notice = null;
+            resetRefresh(slot);
+            return removed;
         });
     }
 
-    void edit(String id, Runnable edit) {
+    Server edit(String id, Supplier<Server> edit) {
         Slot slot = slot(id);
-        locked(slot, () -> {
+        return locked(slot, () -> {
             Server before = configuration.load().servers().get(id);
-            edit.run();
-            Server after = configuration.load().servers().get(id);
-            if (before == null || after == null || !before.revision().equals(after.revision())) {
+            Server after = edit.get();
+            if (before == null || !before.revision().equals(after.revision())) {
                 slot.attempt = null;
                 slot.notice = null;
             }
-            return null;
+            return after;
         });
     }
 
     private Stored load(Server server, Slot slot) {
-        if (!slot.loaded) {
+        if (!slot.loaded || slot.generation != server.generation()) {
             slot.stored = storage().read(server.id());
+            slot.generation = server.generation();
             slot.loaded = true;
+            resetRefresh(slot);
         }
         Stored value = slot.stored;
         Grant grant = value.grant();
@@ -362,22 +361,22 @@ final class McpOAuthCredentials {
                 || server.oauth().issuer() != null && !server.oauth().issuer().equals(grant.client().issuer())
                 || server.oauth().clientId() != null && !server.oauth().clientId().equals(grant.client().id()))) {
             value = new Stored(value.registration(), null);
-            save(server.id(), slot, value);
+            save(server, slot, value);
             resetRefresh(slot);
         }
         return value;
     }
 
-    private void block(String id, Slot slot, Grant grant, McpConnectionState state) {
+    private void block(Server server, Slot slot, Grant grant, McpConnectionState state) {
         Grant blocked = new Grant(grant.id(), grant.configuration(), grant.client(), null, state);
         var next = new Stored(slot.stored.registration(), blocked);
         // 即使持久化失败，当前进程也立即拒绝继续使用已失效的授权。
         slot.stored = next;
-        save(id, slot, next);
+        save(server, slot, next);
     }
 
-    private void save(String id, Slot slot, Stored value) {
-        storage().write(id, value);
+    private void save(Server server, Slot slot, Stored value) {
+        storage().write(server, value);
         slot.stored = value;
         slot.loaded = true;
     }

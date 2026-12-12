@@ -1,11 +1,13 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
-import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
+import com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.Server;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthProtocol.Client;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthProtocol.Tokens;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -25,11 +27,13 @@ final class McpOAuthStore {
     }
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate transactions;
     private final ObjectMapper json;
     private final HostCredentialProtection protection;
 
     McpOAuthStore(DataSource database, ObjectMapper json, Function<String, String> environment) {
         this.jdbc = new JdbcTemplate(database);
+        this.transactions = new TransactionTemplate(new DataSourceTransactionManager(database));
         this.json = json;
         this.protection = new HostCredentialProtection(environment);
     }
@@ -52,32 +56,30 @@ final class McpOAuthStore {
         }
     }
 
-    void write(String connection, Stored value) {
+    void write(Server server, Stored value) {
+        String id = server.id();
         try {
-            if (Stored.EMPTY.equals(value)) {
-                jdbc.update("DELETE FROM workbench_mcp_oauth WHERE connection=?", connection);
-                return;
-            }
-            byte[] encrypted = protection.transform(json.writeValueAsBytes(value), scope(connection), true);
-            jdbc.update("""
-                    INSERT INTO workbench_mcp_oauth(connection, ciphertext) VALUES(?, ?)
-                    ON CONFLICT(connection) DO UPDATE SET ciphertext=excluded.ciphertext
-                    """, connection, encrypted);
+            byte[] encrypted = Stored.EMPTY.equals(value) ? null
+                    : protection.transform(json.writeValueAsBytes(value), scope(id), true);
+            transactions.executeWithoutResult(status -> {
+                // 文件变化可能先于滞后的刷新或 401 回执。只允许当前代次保存凭据。
+                if (!McpLifecycle.isCurrent(jdbc, id, server.generation())) {
+                    throw incompatible("MCP 连接配置已更新，请刷新后重试");
+                }
+                if (encrypted == null) {
+                    jdbc.update("DELETE FROM workbench_mcp_oauth WHERE connection=?", id);
+                } else {
+                    jdbc.update("""
+                            INSERT INTO workbench_mcp_oauth(connection, ciphertext) VALUES(?, ?)
+                            ON CONFLICT(connection) DO UPDATE SET ciphertext=excluded.ciphertext
+                            """, id, encrypted);
+                }
+            });
+        } catch (McpOAuthFailure changed) {
+            throw changed;
         } catch (IOException | RuntimeException unavailable) {
             throw inaccessible();
         }
-    }
-
-    void removeConnection(String id) {
-        int active = jdbc.queryForObject("""
-                SELECT count(*) FROM external_approval a WHERE a.server=?
-                AND (a.state='EXECUTING' OR (a.state='UNKNOWN' AND NOT EXISTS (
-                    SELECT 1 FROM external_action_resolution x WHERE x.invocation_id=a.invocation_id)))
-                """, Integer.class, id);
-        if (active != 0) {
-            throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY, "连接仍有在途或结果未知的外部操作");
-        }
-        write(id, Stored.EMPTY);
     }
 
     private static String scope(String connection) {
