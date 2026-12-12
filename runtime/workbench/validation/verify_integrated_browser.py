@@ -595,7 +595,7 @@ async def main(chromium):
                 if vite.returncode is not None:
                     raise RuntimeError(f"Vite exited during startup (code {vite.returncode})")
                 versions = dbrows(db, "SELECT version FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank")
-                assert [v for (v,) in versions] == [str(v) for v in range(1, 17)]
+                assert [v for (v,) in versions] == [str(v) for v in range(1, 18)]
                 await direct_vite(session, loop.backend, env, vite_log)
                 async with async_playwright() as browser_driver:
                     browser = await browser_driver.chromium.launch(executable_path=chromium, headless=True)

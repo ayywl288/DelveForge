@@ -42,6 +42,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -59,6 +60,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -432,6 +434,157 @@ class McpOAuthWorkbenchTest {
         alpha.metadataMode = "slow";
         assertThrows(WorkbenchRejection.class, () -> begin(alpha));
         assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "non-oauth", "invalid", "new-instance"})
+    void firstReadableConfigurationReconcilesV15GrantsAndPreservesHistory(String replacement) throws Exception {
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        manager.close();
+        var jdbc = migrateLegacyGrants("15");
+        jdbc.update("INSERT INTO project(id,name,state,created_at) VALUES('p','fixture','READY','1')");
+        jdbc.update("INSERT INTO conversation(id,project_id,title,created_at) VALUES('c','p','fixture','1')");
+        jdbc.update("""
+                INSERT INTO run(id,conversation_id,project_id,state,started_at,allowance)
+                VALUES('r','c','p','COMPLETED','1',10)
+                """);
+        jdbc.update("""
+                INSERT INTO record(seq,conversation_id,run_id,role,recorded_at) VALUES(1,'c','r','assistant','1')
+                """);
+        jdbc.update("""
+                INSERT INTO invocation(id,run_id,assistant_seq,position,provider_id,name,arguments,state,executor,result)
+                VALUES('i','r',1,0,'call','fixture','{}','COMPLETED','MCP','historical receipt')
+                """);
+        jdbc.update("""
+                INSERT INTO external_approval(invocation_id,run_id,server,remote_tool,connection_revision,
+                    normalized_args,target,state,requested_at)
+                VALUES('i','r','beta','fixture','legacy','{}','{}','SUCCEEDED','1')
+                """);
+        Flyway.configure().dataSource(database).locations("classpath:db/workbench").load().migrate();
+        Path file = root.resolve("mcp.json");
+        ObjectNode document = (ObjectNode) fixture.json.readTree(file.toFile());
+        Files.writeString(file, "{");
+        manager = manager(Duration.ofSeconds(3));
+        assertNotNull(manager.status().configError());
+        assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM workbench_mcp_oauth", Integer.class));
+
+        ObjectNode servers = (ObjectNode) document.path("mcpServers");
+        ((ObjectNode) servers.get("alpha")).put("enabled", false);
+        switch (replacement) {
+            case "missing" -> servers.remove("beta");
+            case "non-oauth" -> servers.putObject("beta").put("enabled", false);
+            case "invalid" -> servers.put("beta", 42);
+            case "new-instance" -> ((ObjectNode) servers.get("beta")).put("instanceId", UUID.randomUUID().toString());
+            default -> throw new AssertionError();
+        }
+        fixture.json.writeValue(file.toFile(), document);
+        assertEquals(McpConnectionState.DISABLED, server("alpha").state());
+        assertEquals(List.of("alpha"), jdbc.queryForList("SELECT connection FROM workbench_mcp_oauth", String.class));
+        assertEquals("historical receipt", jdbc.queryForObject("""
+                SELECT i.result FROM invocation i JOIN external_approval a ON a.invocation_id=i.id
+                WHERE a.server='beta' AND a.state='SUCCEEDED'
+                """, String.class));
+
+        ((ObjectNode) servers.get("alpha")).put("enabled", true);
+        servers.set("beta", fixture.json.valueToTree(beta.connection()));
+        fixture.json.writeValue(file.toFile(), document);
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        assertEquals(McpConnectionState.NOT_AUTHORIZED, server("beta").state());
+        assertEquals(1, alpha.exchanges.get());
+    }
+
+    private JdbcTemplate migrateLegacyGrants(String version) {
+        // V15 的加密记录格式与当前格式相同，夹具使用原宿主密钥和真实的回环授权结果。
+        var source = new JdbcTemplate(database);
+        database = new SQLiteDataSource();
+        database.setUrl("jdbc:sqlite:" + root.resolve("upgrade.db"));
+        Flyway.configure().dataSource(database).locations("classpath:db/workbench").target(version).load().migrate();
+        var legacy = new JdbcTemplate(database);
+        for (String id : List.of("alpha", "beta")) {
+            byte[] record = source.queryForObject("SELECT ciphertext FROM workbench_mcp_oauth WHERE connection=?",
+                    byte[].class, id);
+            legacy.update("INSERT INTO workbench_mcp_oauth(connection,ciphertext) VALUES(?,?)", id, record);
+            if (version.equals("16")) {
+                String hash = source.queryForObject("SELECT fingerprint FROM mcp_connection_lifecycle WHERE id=?",
+                        String.class, id);
+                legacy.update("INSERT INTO mcp_connection_lifecycle(id,fingerprint,generation) VALUES(?,?,1)", id, hash);
+            }
+        }
+        return legacy;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void offlineInstanceReplacementRetainsOnlyUnchangedOwners(boolean upgradeV16) throws Exception {
+        Path file = root.resolve("mcp.json");
+        ObjectNode document = (ObjectNode) fixture.json.readTree(file.toFile());
+        ((ObjectNode) document.at("/mcpServers/alpha")).put("instanceId", UUID.randomUUID().toString());
+        ((ObjectNode) document.at("/mcpServers/beta")).put("instanceId", UUID.randomUUID().toString());
+        fixture.json.writeValue(file.toFile(), document);
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        manager.close();
+        if (upgradeV16) {
+            migrateLegacyGrants("16");
+            Flyway.configure().dataSource(database).locations("classpath:db/workbench").load().migrate();
+        }
+        ((ObjectNode) document.at("/mcpServers/alpha")).put("instanceId", UUID.randomUUID().toString());
+        fixture.json.writeValue(file.toFile(), document);
+        manager = manager(Duration.ofSeconds(3));
+        assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
+        assertEquals(McpConnectionState.READY, server("beta").state());
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(2, alpha.registrations.get());
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        assertEquals(1, beta.exchanges.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedRotationRequiresNewConsentOrCleanupAcrossEditsAndRestart(boolean disconnect) throws Exception {
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertTrue(begin(beta).finish(manager, "beta"));
+        var jdbc = new JdbcTemplate(database);
+        jdbc.execute("""
+                CREATE TRIGGER fail_rotation BEFORE UPDATE OF ciphertext ON workbench_mcp_oauth
+                WHEN NEW.connection='alpha' BEGIN SELECT RAISE(ABORT,'fixture write unavailable'); END
+                """);
+        int previousRequests = alpha.credentialRequests.get();
+        clock.advance(100);
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+        assertEquals(1, alpha.refreshes.get());
+        assertEquals(McpConnectionState.READY, server("beta").state());
+        assertEquals(McpAuthorizationResult.STORAGE_FAILED, begin(alpha).result(manager, "alpha"));
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+        jdbc.execute("DROP TRIGGER fail_rotation");
+
+        var original = server("alpha").connection();
+        var disabled = new McpConnectionSettings(original.id(), false, original.url(), true, Authentication.OAUTH,
+                null, Map.of(), original.oauth());
+        manager.saveConnection(disabled, manager.status().configRevision(), false);
+        assertEquals(McpConnectionState.DISABLED, server("alpha").state());
+        manager.saveConnection(original, manager.status().configRevision(), false);
+        clock.advance(10);
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+        manager.close();
+        manager = manager(Duration.ofSeconds(3));
+        assertEquals(McpConnectionState.REAUTHORIZATION_REQUIRED, server("alpha").state());
+        assertEquals(previousRequests, alpha.credentialRequests.get());
+        assertEquals(1, alpha.refreshes.get());
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT refresh_pending FROM mcp_connection_lifecycle WHERE id='alpha'", Integer.class));
+        if (disconnect) {
+            manager.disconnect("alpha", server("alpha").revision());
+            assertEquals(McpConnectionState.NOT_AUTHORIZED, server("alpha").state());
+        }
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT refresh_pending FROM mcp_connection_lifecycle WHERE id='alpha'", Integer.class));
+        clock.advance(100);
+        assertEquals(McpConnectionState.READY, server("alpha").state());
+        assertEquals(2, alpha.refreshes.get());
     }
 
     @Test

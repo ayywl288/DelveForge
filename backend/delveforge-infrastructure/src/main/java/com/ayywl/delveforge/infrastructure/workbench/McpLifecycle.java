@@ -9,6 +9,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import javax.sql.DataSource;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /** SQLite 按连接保留代次和删除意图。文件仍是设置来源，历史审批只引用当时的版本。 */
 final class McpLifecycle {
@@ -23,7 +25,16 @@ final class McpLifecycle {
 
     record Deletion(String id, long generation, String expectedRevision) {}
 
-    private record Entry(String id, String fingerprint, long generation, String deletingRevision) {}
+    // 启停及工具策略仅改变路由代次。OAuth 授权另外绑定端点、认证配置和连接实例。
+    record Owner(String key, boolean explicitInstance) {
+        static Owner of(String id, McpConfiguration.Entry entry) {
+            String key = McpConfiguration.digest(id + "\n" + entry.url() + "\n" + entry.allowLoopbackHttp()
+                    + "\n" + entry.oauth() + "\n" + entry.instanceId());
+            return new Owner(key, entry.instanceId() != null);
+        }
+    }
+
+    private record Entry(String id, String fingerprint, long generation, String deletingRevision, String owner) {}
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
@@ -36,17 +47,19 @@ final class McpLifecycle {
         transactions = new TransactionTemplate(new DataSourceTransactionManager(database));
     }
 
-    Snapshot observe(String digest, Map<String, String> fingerprints) {
+    Snapshot observe(String digest, Map<String, String> fingerprints, Supplier<Map<String, Owner>> readOwners) {
         if (cached != null && digest.equals(cached.digest())) {
             return cached;
         }
+        Map<String, Owner> owners = readOwners.get();
         cached = transactions.execute(status -> {
             observeDigest(digest);
             var generations = new HashMap<String, Long>();
             var unseen = new HashMap<>(fingerprints);
             for (Entry entry : jdbc.query("""
-                    SELECT id,fingerprint,generation,deleting_revision FROM mcp_connection_lifecycle
-                    """, (rs, i) -> new Entry(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4)))) {
+                    SELECT id,fingerprint,generation,deleting_revision,oauth_owner FROM mcp_connection_lifecycle
+                    """, (rs, i) -> new Entry(rs.getString(1), rs.getString(2), rs.getLong(3),
+                            rs.getString(4), rs.getString(5)))) {
                 String current = unseen.remove(entry.id());
                 if (current == null) {
                     current = ABSENT;
@@ -54,12 +67,17 @@ final class McpLifecycle {
                 long generation = entry.generation();
                 if (activeDeletion == null || !activeDeletion.id().equals(entry.id())) {
                     boolean changed = !entry.fingerprint().equals(current);
+                    Owner owner = owners.get(entry.id());
+                    String key = owner == null ? null : owner.key();
+                    // 从 V16 升级时尚无归属摘要，只有原配置指纹仍匹配才能继承。
+                    boolean changedOwner = entry.owner() == null ? changed : !entry.owner().equals(key);
+                    if (changedOwner || changed && entry.deletingRevision() != null) {
+                        clearGrant(entry.id());
+                    }
+                    if (!Objects.equals(entry.owner(), key)) {
+                        jdbc.update("UPDATE mcp_connection_lifecycle SET oauth_owner=? WHERE id=?", key, entry.id());
+                    }
                     if (changed || entry.deletingRevision() != null) {
-                        // 重启遇到意图时，永远淘汰旧路由。有原配置证据时保留尚未提交删除的授权。
-                        if (changed && (entry.deletingRevision() != null
-                                || current.equals(ABSENT) || current.equals(PRESET))) {
-                            clearGrant(entry.id());
-                        }
                         generation++;
                         jdbc.update("""
                                 UPDATE mcp_connection_lifecycle SET fingerprint=?,generation=?,deleting_revision=NULL
@@ -72,10 +90,22 @@ final class McpLifecycle {
             unseen.forEach((id, fingerprint) -> {
                 // 保留旧版内置预设的只读路由。手工/用户连接从新代次开始，涵盖升级时缺失的条目。
                 long generation = fingerprint.equals(PRESET) ? 0 : 1;
-                jdbc.update("INSERT INTO mcp_connection_lifecycle(id,fingerprint,generation) VALUES(?,?,?)",
-                        id, fingerprint, generation);
+                Owner owner = owners.get(id);
+                // V15 没有 instanceId。新指定的实例不得承接旧版同名记录。
+                if (owner != null && owner.explicitInstance()) {
+                    clearGrant(id);
+                }
+                jdbc.update("""
+                        INSERT INTO mcp_connection_lifecycle(id,fingerprint,generation,oauth_owner) VALUES(?,?,?,?)
+                        """, id, fingerprint, generation, owner == null ? null : owner.key());
                 generations.put(id, generation);
             });
+            // 旧版孤立授权可能从来没有生命周期行，须从授权表反向核对。文件不可读时不会进入此事务。
+            jdbc.update("""
+                    DELETE FROM workbench_mcp_oauth WHERE NOT EXISTS (
+                        SELECT 1 FROM mcp_connection_lifecycle c
+                        WHERE c.id=workbench_mcp_oauth.connection AND c.oauth_owner IS NOT NULL)
+                    """);
             long sequence = jdbc.queryForObject("SELECT sequence FROM mcp_config_revision WHERE singleton=1", Long.class);
             String frozen = activeDeletion == null ? null : activeDeletion.id();
             return new Snapshot(sequence, digest, Map.copyOf(generations), frozen);
@@ -131,7 +161,7 @@ final class McpLifecycle {
         transactions.executeWithoutResult(status -> {
             String fingerprint = McpConfiguration.GITHUB_ID.equals(deletion.id()) ? PRESET : ABSENT;
             if (jdbc.update("""
-                    UPDATE mcp_connection_lifecycle SET fingerprint=?,generation=generation+1,deleting_revision=NULL
+                    UPDATE mcp_connection_lifecycle SET fingerprint=?,generation=generation+1,deleting_revision=NULL,oauth_owner=NULL
                     WHERE id=? AND generation=? AND deleting_revision=?
                     """, fingerprint, deletion.id(), deletion.generation(), deletion.expectedRevision()) != 1) {
                 throw busy("删除状态已更新，请刷新连接");
@@ -154,6 +184,7 @@ final class McpLifecycle {
 
     private void clearGrant(String id) {
         jdbc.update("DELETE FROM workbench_mcp_oauth WHERE connection=?", id);
+        jdbc.update("UPDATE mcp_connection_lifecycle SET refresh_pending=0 WHERE id=?", id);
     }
 
     static String versioned(long generation, String digest) {

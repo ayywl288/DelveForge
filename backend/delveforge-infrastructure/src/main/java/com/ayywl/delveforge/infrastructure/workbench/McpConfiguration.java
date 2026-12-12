@@ -202,11 +202,31 @@ final class McpConfiguration {
                         lifecycleId(field.getKey()),
                         digest(field.getValue().toString())));
                 fingerprints.putIfAbsent(GITHUB_ID, McpLifecycle.PRESET);
-                return new Observed(current, lifecycle.observe(current.digest(), fingerprints));
+                return new Observed(current, lifecycle.observe(current.digest(), fingerprints,
+                        () -> oauthOwners(current.root().path("mcpServers"))));
             } catch (DataAccessException | TransactionException failure) {
                 throw unavailable();
             }
         }
+    }
+
+    private Map<String, McpLifecycle.Owner> oauthOwners(JsonNode sources) {
+        var owners = new LinkedHashMap<String, McpLifecycle.Owner>();
+        for (var field : sources.properties()) {
+            String id = field.getKey();
+            if (!ID.matcher(id).matches() || !field.getValue().hasNonNull("oauth")) {
+                continue;
+            }
+            try {
+                Entry entry = parse(field.getValue());
+                if (entry.oauth() != null) {
+                    owners.put(id, McpLifecycle.Owner.of(id, entry));
+                }
+            } catch (IOException | IllegalArgumentException | WorkbenchRejection invalidEntry) {
+                // 文件可读但该项无有效 OAuth 配置，不允许它承接旧授权。
+            }
+        }
+        return owners;
     }
 
     private static String lifecycleId(String id) {

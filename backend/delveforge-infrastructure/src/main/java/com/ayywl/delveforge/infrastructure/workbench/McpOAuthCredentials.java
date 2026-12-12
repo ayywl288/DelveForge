@@ -214,26 +214,35 @@ final class McpOAuthCredentials {
                 && slot.refreshFailure.state() != McpConnectionState.NETWORK_FAILURE) {
             throw slot.refreshFailure;
         }
+        storage().refreshing(server, true);
+        // 暂停旧租约。若新凭据未提交，进程内和重启后均只能重新授权或明确清理。
+        slot.stored = new Stored(stored.registration(), grant.blockedForRefresh());
         slot.nextRefresh = now.getEpochSecond() + REFRESH_RETRY_SECONDS;
         Tokens tokens;
         try {
             tokens = protocol.refresh(grant.client(), grant.tokens(), now);
         } catch (McpOAuthFailure failure) {
             slot.refreshFailure = failure;
-            if (failure.state() == McpConnectionState.REAUTHORIZATION_REQUIRED) {
+            if (failure.state() == McpConnectionState.NETWORK_FAILURE) {
+                storage().refreshing(server, false);
+                slot.stored = stored;
+            } else if (failure.state() == McpConnectionState.REAUTHORIZATION_REQUIRED) {
                 block(server, slot, grant, failure.state());
             }
             throw failure;
         }
-        // 即使服务器成功轮换后保存失败，同进程也不能再次发送旧刷新令牌。
-        slot.refreshFailure = incompatible("已刷新 OAuth 令牌但无法保存，请重新授权");
+        slot.refreshFailure = reauthorize("已刷新 OAuth 令牌但无法保存，请重新授权");
         requireLive(server);
         if (!tokens.scopes().containsAll(grant.tokens().scopes())) {
             block(server, slot, grant, McpConnectionState.INSUFFICIENT_PERMISSIONS);
             throw insufficient();
         }
         Grant refreshed = new Grant(grant.id(), grant.configuration(), grant.client(), tokens, null);
-        save(server, slot, new Stored(stored.registration(), refreshed));
+        try {
+            save(server, slot, new Stored(stored.registration(), refreshed));
+        } catch (McpOAuthFailure unavailable) {
+            throw slot.refreshFailure;
+        }
         slot.refreshFailure = null;
         return tokens;
     }
@@ -349,10 +358,17 @@ final class McpOAuthCredentials {
 
     private Stored load(Server server, Slot slot) {
         if (!slot.loaded || slot.generation != server.generation()) {
-            slot.stored = storage().read(server.id());
+            Grant previous = slot.stored.grant();
+            Stored current = storage().read(server);
+            if (previous == null || current.grant() == null || !previous.id().equals(current.grant().id())) {
+                resetRefresh(slot);
+            } else if (previous.blocked() != null) {
+                // 同一授权的配置代次变化不能撤销本进程已知的失效状态。
+                current = new Stored(current.registration(), previous);
+            }
+            slot.stored = current;
             slot.generation = server.generation();
             slot.loaded = true;
-            resetRefresh(slot);
         }
         Stored value = slot.stored;
         Grant grant = value.grant();
