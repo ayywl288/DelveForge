@@ -72,7 +72,9 @@ final class McpOAuthProtocol {
         this.http = new McpOAuthHttp(timeout);
     }
 
-    Metadata discover(Server server, List<String> challenges) {
+    record Resource(Map<String, String> challenge, JsonNode document, List<String> issuers) {}
+
+    Resource resource(Server server, List<String> challenges) {
         URI resource = server.endpoint();
         Map<String, String> challenge = bearer(challenges);
         URI resourceOrigin = origin(resource);
@@ -81,7 +83,7 @@ final class McpOAuthProtocol {
                 ? discoverDocument(List.of(resourceOrigin.resolve(RESOURCE_METADATA + resource.getRawPath()),
                         resourceOrigin.resolve(RESOURCE_METADATA)), "服务未发布 OAuth Protected Resource Metadata")
                 : metadata(requiredUri(advertised, resourceOrigin, server.entry().allowLoopbackHttp()));
-        if (protectedResource == null || !resource.equals(uri(text(protectedResource, "resource")))) {
+        if (protectedResource == null || !resource.toString().equals(text(protectedResource, "resource"))) {
             throw incompatible("OAuth 资源元数据与 MCP 端点不匹配");
         }
         List<String> bearers = strings(protectedResource, "bearer_methods_supported");
@@ -89,7 +91,37 @@ final class McpOAuthProtocol {
             throw incompatible("MCP 资源不支持通过 Authorization 请求头接收 Bearer 令牌");
         }
 
-        URI issuer = selectIssuer(server, strings(protectedResource, "authorization_servers"));
+        var issuers = strings(protectedResource, "authorization_servers").stream().distinct().toList();
+        if (issuers.isEmpty()) {
+            throw incompatible("MCP 资源未公布 OAuth 授权服务器");
+        }
+        return new Resource(challenge, protectedResource, issuers);
+    }
+
+    static List<String> confirmation(Server server, Resource resource) {
+        for (String value : resource.issuers()) {
+            validateIssuer(uri(value), server.endpoint(), server.entry().allowLoopbackHttp());
+        }
+        if (resource.issuers().size() == 1
+                && origin(server.endpoint()).equals(origin(uri(resource.issuers().getFirst())))) {
+            return List.of();
+        }
+        return resource.issuers();
+    }
+
+    Metadata discover(Server server, List<String> challenges) {
+        return discover(server, resource(server, challenges));
+    }
+
+    Metadata discover(Server server, Resource discovered) {
+        return discover(server, discovered, server.oauth().issuer());
+    }
+
+    Metadata discover(Server server, Resource discovered, URI selected) {
+        URI resource = server.endpoint();
+        var challenge = discovered.challenge();
+        var protectedResource = discovered.document();
+        URI issuer = selectIssuer(server, discovered.issuers(), selected);
         String issuerPath = issuer.getRawPath().replaceFirst("/$", "");
         URI issuerOrigin = origin(issuer);
         JsonNode authorizationServer = discoverDocument(List.of(
@@ -113,7 +145,12 @@ final class McpOAuthProtocol {
         if (server.oauth().registration() == Registration.DYNAMIC) {
             if (!strings(authorizationServer, "token_endpoint_auth_methods_supported").contains("none")
                     || !authorizationServer.has("registration_endpoint")) {
-                throw incompatible("授权服务器未声明公有客户端动态注册，请检查预注册选项");
+                if ("api.githubcopilot.com".equalsIgnoreCase(resource.getHost())) {
+                    throw incompatible("GitHub MCP 不支持动态注册。OAuth 需要预注册应用与匹配的回调地址。"
+                            + "工作台仅支持公有客户端，PAT 属于宿主凭据，不能验证 OAuth。");
+                }
+                throw incompatible("授权服务器未声明公有客户端动态注册。请在手动配置中选择预注册，"
+                        + "使用已注册的公有应用 Client ID 和对应回调地址。");
             }
             registration = requiredUri(text(authorizationServer, "registration_endpoint"), issuerOrigin, local);
         }
@@ -138,12 +175,15 @@ final class McpOAuthProtocol {
                 Set.copyOf(requestedScopes));
     }
 
-    private static URI selectIssuer(Server server, List<String> advertised) {
-        URI configured = server.oauth().issuer();
+    private static URI selectIssuer(Server server, List<String> advertised, URI configured) {
+        if (server.oauth().issuer() != null && !server.oauth().issuer().toString().equals(String.valueOf(configured))) {
+            throw incompatible("请使用连接指定的 OAuth issuer");
+        }
         if (configured != null) {
             if (!advertised.contains(configured.toString())) {
                 throw incompatible("MCP 资源未公布配置指定的 OAuth issuer");
             }
+            validateIssuer(configured, server.endpoint(), server.entry().allowLoopbackHttp());
             return configured;
         }
         List<URI> candidates = advertised.stream().distinct().map(McpOAuthProtocol::uri).toList();

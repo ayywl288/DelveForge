@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 import com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.Server;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthProtocol.Client;
 import com.ayywl.delveforge.infrastructure.workbench.McpOAuthProtocol.Tokens;
@@ -38,7 +39,7 @@ final class McpOAuthCredentials {
     private static final long REFRESH_RETRY_SECONDS = 5;
 
     private record Attempt(Server server, Client client, OAuth2AuthorizationRequest request,
-            boolean requiresIssuer, Instant expiry) {}
+            boolean requiresIssuer, Instant expiry, String draftRevision, Registration registration) {}
 
     private record Notice(String revision, McpOAuthFailure failure) {}
 
@@ -69,15 +70,32 @@ final class McpOAuthCredentials {
     }
 
     URI begin(Server server, int port, Supplier<List<String>> challenge) {
+        return begin(server, port, null, () -> protocol.discover(server, challenge.get()));
+    }
+
+    URI beginDiscovered(Server server, int port, String draftRevision, McpOAuthProtocol.Metadata metadata) {
+        storage();
+        return begin(server, port, draftRevision, () -> metadata);
+    }
+
+    private void requireBinding(Server server, String draftRevision) {
+        if (draftRevision == null) {
+            requireLive(server);
+        } else if (!draftRevision.equals(configuration.load().revision())) {
+            throw incompatible("MCP 连接配置已更新，请刷新后重试");
+        }
+    }
+
+    private URI begin(Server server, int port, String draftRevision, Supplier<McpOAuthProtocol.Metadata> discovery) {
         Slot slot = slot(server.id());
         return locked(slot, () -> {
-            requireLive(server);
+            requireBinding(server, draftRevision);
             slot.attempt = null;
             slot.authorizingRevision = server.revision();
             slot.notice = null;
             try {
-                Stored stored = load(server, slot);
-                var metadata = protocol.discover(server, challenge.get());
+                Stored stored = draftRevision == null ? load(server, slot) : Stored.EMPTY;
+                var metadata = discovery.get();
                 URI redirect = server.oauth().callback(server.id(), metadata.issuer(), port);
                 String clientId = server.oauth().clientId();
                 if (metadata.registration() != null) {
@@ -85,19 +103,21 @@ final class McpOAuthCredentials {
                             + metadata.registration() + "\n" + redirect);
                     Registration registration = stored.registration();
                     if (registration == null || !key.equals(registration.binding())) {
-                        requireLive(server);
+                        requireBinding(server, draftRevision);
                         registration = new Registration(key, protocol.register(metadata, redirect));
-                        requireLive(server);
+                        requireBinding(server, draftRevision);
                         stored = new Stored(registration, stored.grant());
-                        save(server, slot, stored);
+                        if (draftRevision == null) {
+                            save(server, slot, stored);
+                        }
                     }
                     clientId = registration.clientId();
                 }
-                requireLive(server);
+                requireBinding(server, draftRevision);
                 Client client = new Client(clientId, metadata.issuer(), metadata.resource(), metadata.token(), redirect);
                 OAuth2AuthorizationRequest request = McpOAuthProtocol.authorization(metadata, client, state());
                 slot.attempt = new Attempt(server, client, request, metadata.requiresResponseIssuer(),
-                        clock.instant().plus(ATTEMPT_LIFETIME));
+                        clock.instant().plus(ATTEMPT_LIFETIME), draftRevision, stored.registration());
                 return URI.create(request.getAuthorizationRequestUri());
             } catch (McpOAuthFailure failure) {
                 slot.notice = new Notice(server.revision(), failure);
@@ -124,7 +144,7 @@ final class McpOAuthCredentials {
             slot.authorizingRevision = server.revision();
             McpAuthorizationResult stage = McpAuthorizationResult.CHANGED;
             try {
-                requireLive(server);
+                requireBinding(server, attempt.draftRevision());
                 if (!clock.instant().isBefore(attempt.expiry())) {
                     stage = McpAuthorizationResult.EXPIRED;
                     throw reauthorize("OAuth 授权已超时，请重新开始");
@@ -148,14 +168,31 @@ final class McpOAuthCredentials {
                     throw insufficient();
                 }
                 stage = McpAuthorizationResult.CHANGED;
-                requireLive(server);
+                requireBinding(server, attempt.draftRevision());
+                if (attempt.draftRevision() != null) {
+                    // 新连接只在授权码、权限和原配置版本都核对完成后落盘。
+                    server = configuration.save(server.settings(), attempt.draftRevision(), true, true);
+                }
                 stage = McpAuthorizationResult.STORAGE_FAILED;
                 Grant grant = new Grant(UUID.randomUUID().toString(), binding(server), attempt.client(), tokens, null);
-                save(server, slot, new Stored(slot.stored.registration(), grant));
+                save(server, slot, new Stored(attempt.registration(), grant));
+                slot.generation = server.generation();
                 resetRefresh(slot);
                 slot.notice = null;
                 return McpAuthorizationResult.SAVED;
+            } catch (WorkbenchRejection changed) {
+                return McpAuthorizationResult.CHANGED;
             } catch (McpOAuthFailure failure) {
+                if (attempt.draftRevision() != null && stage == McpAuthorizationResult.STORAGE_FAILED) {
+                    var current = configuration.load();
+                    if (server.equals(current.servers().get(id))) {
+                        try {
+                            configuration.remove(id, current.revision());
+                        } catch (WorkbenchRejection changed) {
+                            return McpAuthorizationResult.STORAGE_FAILED;
+                        }
+                    }
+                }
                 slot.notice = new Notice(server.revision(), failure);
                 if (stage == McpAuthorizationResult.TOKEN_REJECTED
                         && failure.state() == McpConnectionState.NETWORK_FAILURE) {

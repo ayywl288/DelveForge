@@ -25,7 +25,7 @@
 .mcp-state[data-state="READY"] { color: var(--good); }
 .mcp-state:is([data-state="AUTHORIZING"], [data-state="NEEDS_CLIENT_ID"],
         [data-state="REAUTHORIZATION_REQUIRED"]) { color: var(--warn); }
-.mcp-state:is([data-state="INVALID_CONFIGURATION"], [data-state="NETWORK_FAILURE"],
+.mcp-state:is([data-state="INVALID_CONFIGURATION"], [data-state="NETWORK_FAILURE"], [data-state="DISCOVERY_TIMEOUT"],
         [data-state="INSUFFICIENT_PERMISSIONS"], [data-state="AUTHORIZATION_FAILED"]) { color: var(--bad); }
 .mcp-list { padding: 0; margin: 0; list-style: none; }
 .mcp-connection { padding: 4px 0; border-top: 1px solid var(--line); }

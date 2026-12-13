@@ -25,6 +25,7 @@ from verify_integrated_browser import (
 class OAuthFixture:
     def __init__(self):
         self.origin = None
+        self.choices = False
         self.registrations = []
         self.exchanges = []
         self.issued = {}
@@ -42,7 +43,9 @@ class OAuthFixture:
     async def protected_resource(self, request):
         name = request.match_info["name"]
         return web.json_response({
-            "resource": self.resource(name), "authorization_servers": [self.issuer(name)],
+            "resource": self.resource(name),
+            "authorization_servers": [self.issuer("other"), self.issuer(name)]
+            if self.choices and name == "dcr" else [self.issuer(name)],
             "scopes_supported": ["read", "write"],
         })
 
@@ -253,8 +256,7 @@ async def authorize(context, page, panel, name, evidence, action="连接并授�
     if valid:
         await expect_ready(row(panel, name))
     else:
-        await expect(row(panel, name)).to_contain_text("令牌资源与连接不匹配")
-        await expect(row(panel, name).locator("button.mcp-counts")).to_have_count(0)
+        await expect(row(panel, name)).to_have_count(0)
     await page.close()
     return consent, panel
 
@@ -477,11 +479,20 @@ async def verify(chromium, evidence):
                             consent = await start_ordinary(context, panel, oauth, evidence)
                             page, panel = await authorize(context, page, panel, dcr, evidence, valid=False, opened=consent)
                             oauth.wrong_token_resource = False
-                            page, panel = await authorize(context, page, panel, dcr, evidence, action="重新授权")
+                            oauth.choices = True
+                            consent = await start_ordinary(context, panel, oauth, evidence)
+                            choices = consent.get_by_role("radio")
+                            await expect(choices).to_have_count(2)
+                            await expect(consent.locator("input:checked")).to_have_count(0)
+                            assert len(oauth.registrations) == 1
+                            await capture(consent, evidence, "issuer-choice", consent.locator("main"))
+                            await consent.get_by_role("radio", name=oauth.issuer("dcr")).check()
+                            await consent.get_by_role("button", name="确认并继续授权").click()
+                            page, panel = await authorize(context, page, panel, dcr, evidence, opened=consent)
                             await add_public(panel, oauth, backend_port)
                             await configure_public(context, page, panel, evidence)
                             page, panel = await authorize(context, page, panel, public, evidence)
-                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
+                            assert len(oauth.registrations) == 2 and oauth.exchanges == ["dcr", "dcr", "public"]
 
                             config = root / "mcp.json"
                             document = json.loads(config.read_text(encoding="utf-8"))
@@ -507,7 +518,7 @@ async def verify(chromium, evidence):
                             panel = page.get_by_role("region", name="MCP 服务")
                             for name in (dcr, public):
                                 await expect_ready(row(panel, name))
-                            assert len(oauth.registrations) == 1 and oauth.exchanges == ["dcr", "dcr", "public"]
+                            assert len(oauth.registrations) == 2 and oauth.exchanges == ["dcr", "dcr", "public"]
                             # 不重载页面，保持原浏览器会话标识，证明只有 OAuth 授权跨进程复用。
                             previous = await propose(page, db, chat, dcr, "read_fixture")
                             reject = page.get_by_role("button", name="拒绝操作")

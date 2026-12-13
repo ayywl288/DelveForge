@@ -195,6 +195,36 @@ class ExternalApprovalWorkbenchTest {
         return new AgentProtocol.Reply("", List.of(search), 1L);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void catalogueChangeIsNotReportedAsZeroMatches(boolean change) throws Exception {
+        configureCatalogue();
+        var requests = new CopyOnWriteArrayList<List<AgentProtocol.ToolSpec>>();
+        catalogueModel = (history, tools) -> {
+            requests.add(tools);
+            if (requests.size() == 1) {
+                if (change) {
+                    revisedSchema = true;
+                    mcp.discover();
+                }
+                var search = new AgentProtocol.ToolCall("empty", "search_mcp_tools", "{\"query\":\"nonexistent\"}");
+                return new AgentProtocol.Reply("", List.of(search), 1L);
+            }
+            return new AgentProtocol.Reply("finished", List.of(), 1L);
+        };
+        String run = agent.receive(chat, "search", "search catalogue").runId();
+        finished(run);
+        var jdbc = new JdbcTemplate(database);
+        var result = json.readTree(jdbc.queryForObject(
+                "SELECT result FROM invocation WHERE provider_id='empty'", String.class));
+        assertEquals(change ? "INCOMPLETE" : "NO_MATCH", result.path("catalogueStatus").asText());
+        assertEquals(change ? "CHANGED" : "", result.at("/catalogueIssues/fixture").asText());
+        assertEquals(0, result.path("value").size());
+        assertEquals(change, requests.getLast().size() < requests.getFirst().size());
+        assertTrue(store.searchHits(run).ids().isEmpty());
+        assertEquals(0, writes.get());
+    }
+
     @Test
     void correctedReplyCannotRediscloseConsumedHitsAndTransportRetryUsesSameDecision() throws Exception {
         configureCatalogue();

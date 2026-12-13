@@ -66,10 +66,14 @@ public final class McpToolSelection {
             diagnostics.add(new Diagnostic("mcp:search", "当前模型的 MCP 预算不足以提供工具搜索"));
         }
         // 数据库只冻结每条连接的目录摘要和本轮定义，完整目录保留在宿主内存。
-        var pins = byServer(catalogue).entrySet().stream().collect(Collectors.toMap(
-                Map.Entry::getKey, entry -> fingerprint(entry.getValue())));
+        var pins = fingerprints(catalogue);
         var base = new RunCapabilities(all.instructions(), all.catalog(), List.of(), definitions, diagnostics, pins);
         return select(base, catalogue, List.of());
+    }
+
+    private static Map<String, String> fingerprints(List<RemoteTool> catalogue) {
+        return byServer(catalogue).entrySet().stream().collect(Collectors.toMap(
+                Map.Entry::getKey, entry -> fingerprint(entry.getValue())));
     }
 
     private static Map<String, List<RemoteTool>> byServer(List<RemoteTool> tools) {
@@ -95,13 +99,26 @@ public final class McpToolSelection {
     }
 
     public static List<RemoteTool> current(RunCapabilities frozen, RemoteTools remote, boolean refresh) {
-        var pins = frozen.mcpCatalogues();
+        return inspect(frozen, remote, refresh).tools();
+    }
+
+    public static RemoteTools.Catalogue inspect(RunCapabilities frozen, RemoteTools remote, boolean refresh) {
+        // 小目录已完整冻结，无需改变持久化格式或增加搜索工具。
+        var pins = frozen.mcpCatalogues().isEmpty() ? fingerprints(frozen.remoteTools()) : frozen.mcpCatalogues();
         if (pins.isEmpty()) {
-            return frozen.remoteTools();
+            return new RemoteTools.Catalogue(List.of(), Map.of());
         }
-        var live = byServer(remote.catalogue(pins.keySet(), refresh));
-        return live.entrySet().stream().filter(entry -> fingerprint(entry.getValue()).equals(pins.get(entry.getKey())))
-                .flatMap(entry -> entry.getValue().stream()).toList();
+        var live = remote.catalogue(pins.keySet(), refresh);
+        var issues = new LinkedHashMap<>(live.issues());
+        var groups = byServer(live.tools());
+        for (var pin : pins.entrySet()) {
+            var tools = groups.getOrDefault(pin.getKey(), List.of());
+            if (!fingerprint(tools).equals(pin.getValue())) {
+                issues.putIfAbsent(pin.getKey(), RemoteTools.CatalogueIssue.CHANGED);
+            }
+        }
+        return new RemoteTools.Catalogue(live.tools().stream()
+                .filter(tool -> pins.containsKey(tool.server()) && !issues.containsKey(tool.server())).toList(), issues);
     }
 
     RunCapabilities select(RunCapabilities base, List<RemoteTool> catalogue, List<String> hits) {

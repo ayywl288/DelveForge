@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -476,10 +477,18 @@ public final class ConversationAgent implements AutoCloseable {
         }
         try {
             var args = mcpArguments.readTree(call.arguments());
-            var catalogue = McpToolSelection.current(capabilities, remote, false);
-            var candidates = McpToolSelection.search(args, catalogue);
-            store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED",
-                    "value", candidates)), null, false);
+            var catalogue = McpToolSelection.inspect(capabilities, remote, false);
+            var candidates = McpToolSelection.search(args, catalogue.tools());
+            var issues = new TreeMap<>(catalogue.issues());
+            if (args.has("server")) {
+                issues.keySet().retainAll(List.of(args.path("server").textValue()));
+            }
+            // 保留成功命中的批次消费规则。仅完整搜索才能报告零命中。
+            String status = issues.isEmpty() ? (candidates.isEmpty() ? "NO_MATCH" : "MATCHED")
+                    : candidates.isEmpty() ? "INCOMPLETE" : "PARTIAL";
+            store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus",
+                    "INCOMPLETE".equals(status) ? "FAILED" : "SUCCEEDED", "catalogueStatus", status,
+                    "catalogueIssues", issues, "value", candidates)), null, false);
         } catch (IllegalArgumentException | JsonProcessingException invalid) {
             hostFailure(call, "请提供搜索关键词 query，可用 server 指定连接 ID");
         }

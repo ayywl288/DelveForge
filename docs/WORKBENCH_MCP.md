@@ -5,9 +5,11 @@
 
 ## 通过浏览器授权
 
-点击「添加服务」，输入 Streamable HTTP URL，再点「连接」。服务需要授权时，工作台用服务所支持的公有客户端动态注册打开浏览器同意页。完成后点「返回 MCP 服务设置」。授权保存后，工作台继续发现工具，连接可用时显示「已就绪」。新连接自动启用符合 schema 和数量限制的工具。
+点击「添加服务」，输入 Streamable HTTP URL，再点「连接」。服务需要授权时，工作台先读取资源公布的授权服务器。唯一同源地址直接继续，跨源或多个地址需要核对完整地址并选择。确认后才会访问选定的授权服务器并尝试公有客户端动态注册。关闭页面、拒绝或超时不会写入新连接。完成后点「返回 MCP 服务设置」。授权保存后，工作台继续发现工具，连接可用时显示「已就绪」。新连接自动启用符合 schema 和数量限制的工具。
 
 Agent 实际提议调用时，未有显式策略的工具会请求审批。可以拒绝、仅批准此次，或允许当前对话的本次工作台会话使用该连接已冻结的可审批工具。会话许可最长 30 分钟，获准工具可直接向外部服务写入，可在该对话的「本会话允许的 MCP 服务」撤销。重启仅复用 OAuth 授权。
+
+[Context7 OAuth](https://context7.com/docs/howto/oauth) 使用 `https://mcp.context7.com/mcp/oauth`。多个候选都可能支持动态注册，请按账户和服务方说明选择。[GitHub MCP](https://github.com/github/github-mcp-server/blob/main/docs/host-integration.md) 不支持动态注册。OAuth 需要预注册应用和对应回调，工作台仅支持公有客户端。PAT 可作为单独的宿主凭据，不能据此判断 OAuth 已通过。
 
 ### 高级设置
 
@@ -52,7 +54,7 @@ URL 表单的「高级设置 → 手动配置连接」可选择预注册公有�
 
 切换到「宿主令牌或 API Key」需要配置宿主凭据引用。Bearer 可用 `"bearerTokenEnv": "DELVEFORGE_MCP_EXAMPLE_TOKEN"`，自定义请求头可用 `"credentialHeaders": {"X-API-Key": "DELVEFORGE_MCP_EXAMPLE_KEY"}`。继续使用 GitHub Issues 内置 PAT 预设时，沿用下文步骤。
 
-支持范围为公开的 Protected Resource Metadata、OAuth 或 OIDC 授权服务器元数据、Authorization Code 与 PKCE `S256`，配合本地 HTTP 回环回调。资源元数据与 MCP 端点同源，跨来源授权服务器需通过 `issuer` 显式指定并由资源元数据确认，授权、注册和令牌端点与 issuer 同源且使用无查询参数的 URL。需要机密客户端、云端回调或专有协议的服务需要额外适配。CIMD 留待存在适用的公开客户端元数据文档时接入。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+支持范围为公开的 Protected Resource Metadata、OAuth 或 OIDC 授权服务器元数据、Authorization Code 与 PKCE `S256`，配合本地 HTTP 回环回调。资源元数据与 MCP 端点同源，跨来源授权服务器需在快连时确认或在手动配置中指定 `issuer`，并由资源元数据确认，授权、注册和令牌端点与 issuer 同源且使用无查询参数的 URL。需要机密客户端、云端回调或专有协议的服务需要额外适配。CIMD 留待存在适用的公开客户端元数据文档时接入。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 
 ## GitHub Issues 与 Context7
 
@@ -94,7 +96,7 @@ URL 表单的「高级设置 → 手动配置连接」可选择预注册公有�
 - `allowedTools` 指定 MCP 原始工具名。`toolPolicies` 分别配置执行权限。需要自主运行的读取工具显式使用 `ALLOW`，缺失策略按 `DENY` 处理。`argumentConstraints` 用有限值列表收窄必填参数。
 - 手工编辑 `mcp.json` 时先停止后端，保存后再启动。修改、禁用或移除连接会停止其旧路由的后续调用。文件编辑器与工作台同时保存超出支持范围。变更启动进程的凭据值时需重启后端。
 - 每次发现最多处理 8 条连接、每连接 8 页和 256 项工具。「发现」统计服务返回的可显示名称，「可用」统计通过策略和参数校验的工具。工具 schema 采用可校验的基本 JSON Schema 子集，单项上限为 8 KiB。
-- 模型每次决策最多接收 32 个 MCP 相关定义，总预算为可用输入的六分之一，最多 12,000 tokens。目录超出预算时，工作台先提供最多 4 个远端工具和本地 `search_mcp_tools`。Agent 可按名称、说明关键词和可选连接 ID 搜索。每次搜索最多返回 8 个候选，下一次决策优先加载预算内的命中定义。审批仍在 Agent 提议调用时进行。
+- 模型每次决策最多接收 32 个 MCP 相关定义，总预算为可用输入的六分之一，最多 12,000 tokens。目录超出预算时，工作台先提供最多 4 个远端工具和本地 `search_mcp_tools`。Agent 可按名称、说明关键词和可选连接 ID 搜索。每次搜索最多返回 8 个候选，下一次决策优先加载预算内的命中定义。审批仍在 Agent 提议调用时进行。目录读取超时、不可用或已变化会单独报告，失效连接的定义不再披露。只有完整搜索才会报告零命中，目录变化需开始新任务重新发现。
 
 ## 审批外部写入
 

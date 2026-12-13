@@ -15,6 +15,7 @@ import com.ayywl.delveforge.domain.workbench.RunState;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** 只替换模型请求视图；已配对的原始协议记录及输出始终保留在控制端。 */
@@ -108,13 +109,25 @@ public final class ConversationContext {
 
     /** 摘要、历史裁剪和真正发出的请求共用本次工具视图。 */
     ConversationContext decision(String run, RemoteTools remote) {
-        if (capabilities.mcpCatalogues().isEmpty()) {
+        if (capabilities.mcpCatalogues().isEmpty() && capabilities.remoteTools().isEmpty()) {
             return this;
         }
-        var hits = store.searchHits(run);
-        var live = McpToolSelection.current(capabilities, remote, !hits.ids().isEmpty());
+        var hits = capabilities.searchable() ? store.searchHits(run) : new Workbench.SearchHits(0, List.of());
+        var live = McpToolSelection.inspect(capabilities, remote, !hits.ids().isEmpty());
         var selection = new McpToolSelection(counter, budget.usableInputTokens());
-        var selected = selection.select(capabilities, live, hits.ids());
+        var selected = capabilities.searchable() ? selection.select(capabilities, live.tools(), hits.ids())
+                : capabilities.withRoutes(capabilities.remoteTools().stream().filter(live.tools()::contains).toList());
+        if (!live.issues().isEmpty()) {
+            var diagnostics = new ArrayList<>(selected.diagnostics());
+            live.issues().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry ->
+                    diagnostics.add(new RunCapabilities.Diagnostic("mcp:" + entry.getKey(), switch (entry.getValue()) {
+                        case TIMEOUT -> "工具目录读取超时，暂时无法确认工具";
+                        case CHANGED -> "工具目录已变化，请在新任务中重新发现";
+                        case UNAVAILABLE -> "工具目录暂时不可用";
+                    })));
+            selected = new RunCapabilities(selected.instructions(), selected.catalog(), selected.remoteTools(),
+                    selected.tools(), diagnostics, selected.mcpCatalogues());
+        }
         return new ConversationContext(store, model, counter, budget, selected, deferred, hits.batch());
     }
 

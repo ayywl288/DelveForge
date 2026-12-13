@@ -109,6 +109,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     private final McpCredentialSource credentials;
     private final McpOAuthCredentials oauth;
     private final ObjectMapper json;
+    private final McpOAuthProtocol protocol;
     private final Duration requestTimeout;
     private final Map<String, Connection> connections = new HashMap<>();
     private final ThreadPoolExecutor discovery = new ThreadPoolExecutor(
@@ -144,7 +145,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         var store = database == null ? null : new McpOAuthStore(database, json, environment);
         Duration oauthTimeout = requestTimeout.compareTo(Duration.ofSeconds(5)) < 0
                 ? requestTimeout : Duration.ofSeconds(5);
-        oauth = new McpOAuthCredentials(configuration, store, new McpOAuthProtocol(json, oauthTimeout), clock);
+        protocol = new McpOAuthProtocol(json, oauthTimeout);
+        oauth = new McpOAuthCredentials(configuration, store, protocol, clock);
         credentials = new McpCredentialSource(configuration, oauth);
         this.json = json.copy().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
         this.requestTimeout = requestTimeout;
@@ -173,40 +175,86 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
     }
 
-    /** 默认连接只接收端点，兼容直接连接和标准公有客户端动态注册。 */
-    public URI connect(URI endpoint, String expectedRevision, boolean allowLoopbackHttp, int callbackPort) {
+    public record QuickConnection(URI redirect, List<String> issuers, URI resource) {
+        URI confirmedRedirect() {
+            if (!issuers.isEmpty()) {
+                throw invalid("请确认 MCP 资源公布的 OAuth 授权服务器");
+            }
+            return redirect;
+        }
+    }
+
+    public URI connect(URI endpoint, String revision, boolean local, int callbackPort) {
+        return connect(endpoint, revision, local, callbackPort, null).confirmedRedirect();
+    }
+
+    /** 未确认前只读取服务自身的认证挑战和受保护资源文档，确认时重新发现并精确匹配。 */
+    public QuickConnection connect(URI endpoint, String expectedRevision, boolean allowLoopbackHttp,
+            int callbackPort, URI selectedIssuer) {
         if (endpoint == null || endpoint.getHost() == null) {
             throw invalid("请输入有效的 MCP 服务 URL");
         }
         String id = slug(endpoint.getHost(), 25) + "-"
                 + McpConfiguration.digest(endpoint.toString()).substring(0, 10);
         var oauthSettings = new McpConnectionSettings.OAuth(McpConnectionSettings.Registration.DYNAMIC,
-                null, null, List.of(), "127.0.0.1");
+                null, selectedIssuer, List.of(), "127.0.0.1");
         var settings = new McpConnectionSettings(id, true, endpoint, allowLoopbackHttp,
                 McpConnectionSettings.Authentication.OAUTH, null, Map.of(), oauthSettings);
         try {
-            Server server = oauth.edit(id, () -> configuration.save(settings, expectedRevision, true, true));
-            return authorize(server, callbackPort);
+            Server server = configuration.draft(settings, expectedRevision);
+            var challenge = probe(server, expectedRevision);
+            if (challenge.isEmpty()) {
+                if (selectedIssuer != null) {
+                    throw invalid("认证要求已变化，请重新连接");
+                }
+                var direct = new McpConnectionSettings(id, true, endpoint, allowLoopbackHttp,
+                        McpConnectionSettings.Authentication.NONE, null, Map.of(), null);
+                saveConnection(direct, expectedRevision, true);
+                return new QuickConnection(null, List.of(), endpoint);
+            }
+            return discoverOAuth(server, challenge.get(), expectedRevision, callbackPort, selectedIssuer);
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
     }
 
-    public URI authorize(String id, String revision, int callbackPort) {
-        return authorize(oauthServer(id, revision), callbackPort);
+    private QuickConnection discoverOAuth(Server server, List<String> challenge, String draftRevision,
+            int callbackPort, URI selectedIssuer) {
+        var resource = protocol.resource(server, challenge);
+        if (selectedIssuer == null) {
+            var candidates = McpOAuthProtocol.confirmation(server, resource);
+            if (!candidates.isEmpty()) {
+                return new QuickConnection(null, candidates, server.endpoint());
+            }
+        }
+        var metadata = protocol.discover(server, resource, selectedIssuer);
+        URI redirect = oauth.beginDiscovered(server, callbackPort, draftRevision, metadata);
+        return new QuickConnection(redirect, List.of(), server.endpoint());
     }
 
-    private URI authorize(Server server, int callbackPort) {
+    public URI authorize(String id, String revision, int callbackPort) {
+        return authorize(id, revision, callbackPort, null).confirmedRedirect();
+    }
+
+    public QuickConnection authorize(String id, String revision, int callbackPort, URI selectedIssuer) {
+        Server server = oauthServer(id, revision);
         if (server.oauth().needsClientId()) {
             throw invalid(McpConnectionSettings.CLIENT_ID_REQUIRED);
         }
         try {
             if (!server.entry().automaticAuthentication() || !automaticOAuth(server.oauth())) {
-                return oauth.begin(server, callbackPort, () -> challenge(server));
+                if (selectedIssuer != null) {
+                    throw invalid("手动连接请使用已保存的授权服务器");
+                }
+                URI redirect = oauth.begin(server, callbackPort, () -> challenge(server));
+                return new QuickConnection(redirect, List.of(), server.endpoint());
             }
             var challenge = probe(server);
             if (challenge.isPresent()) {
-                return oauth.begin(server, callbackPort, challenge::get);
+                return discoverOAuth(server, challenge.get(), null, callbackPort, selectedIssuer);
+            }
+            if (selectedIssuer != null) {
+                throw invalid("认证要求已变化，请重新连接");
             }
             var current = configuration.load();
             if (!server.equals(current.servers().get(server.id()))) {
@@ -216,7 +264,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                     server.entry().allowLoopbackHttp(), McpConnectionSettings.Authentication.NONE,
                     null, Map.of(), null);
             saveConnection(settings, current.revision(), false);
-            return null;
+            return new QuickConnection(null, List.of(), server.endpoint());
         } catch (McpOAuthFailure failure) {
             throw invalid(failure.getMessage());
         }
@@ -273,7 +321,11 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     }
 
     private Optional<List<String>> probe(Server server) {
-        Session probe = newSession(server, null);
+        return probe(server, null);
+    }
+
+    private Optional<List<String>> probe(Server server, String draftRevision) {
+        Session probe = newSession(server, null, draftRevision);
         try {
             initialise(probe);
             return Optional.empty();
@@ -316,8 +368,23 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     }
 
     @Override
-    public List<RemoteTool> catalogue(Set<String> servers, boolean refresh) {
-        return inspect(servers, refresh).discovery().tools();
+    public Catalogue catalogue(Set<String> servers, boolean refresh) {
+        var result = inspect(servers, refresh);
+        var issues = new TreeMap<String, CatalogueIssue>();
+        for (String server : servers) {
+            var status = result.status().servers().stream().filter(item -> item.id().equals(server)).findFirst();
+            if (status.isEmpty()) {
+                issues.put(server, result.status().configError() == null ? CatalogueIssue.CHANGED
+                        : CatalogueIssue.UNAVAILABLE);
+            } else if (!status.get().ready()) {
+                issues.put(server, switch (status.get().state()) {
+                    case DISCOVERY_TIMEOUT -> CatalogueIssue.TIMEOUT;
+                    case DISABLED, INVALID_CONFIGURATION -> CatalogueIssue.CHANGED;
+                    default -> CatalogueIssue.UNAVAILABLE;
+                });
+            }
+        }
+        return new Catalogue(result.discovery().tools(), issues);
     }
 
     private Inspection inspect() {
@@ -375,7 +442,8 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                         "发现已中断"));
             } catch (TimeoutException timeout) {
                 future.cancel(true);
-                reports.put(server.id(), unavailable(server, true, McpConnectionState.NETWORK_FAILURE,
+                invalidateCatalogue(server);
+                reports.put(server.id(), unavailable(server, true, McpConnectionState.DISCOVERY_TIMEOUT,
                         "发现超时，请检查连接及远端响应"));
             } catch (ExecutionException | CancellationException failure) {
                 reports.put(server.id(), unavailable(server, true, McpConnectionState.NETWORK_FAILURE,
@@ -481,6 +549,12 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         } catch (RuntimeException error) {
             failure = error;
             RuntimeException safe = connectionFailure(server, session, error);
+            for (Throwable cause = safe; cause != null; cause = cause.getCause()) {
+                if (cause instanceof TimeoutException || cause instanceof HttpTimeoutException) {
+                    return unavailable(server, configured(server), McpConnectionState.DISCOVERY_TIMEOUT,
+                            "工具目录读取超时，请重试");
+                }
+            }
             return unavailable(server, configured(server), state(safe), sanitized(safe).getMessage());
         } finally {
             if (session != null) {
@@ -874,6 +948,10 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     }
 
     private Session newSession(Server server, Lease lease) {
+        return newSession(server, lease, null);
+    }
+
+    private Session newSession(Server server, Lease lease, String draftRevision) {
         URI endpoint = server.endpoint();
         var transport = HttpClientStreamableHttpTransport.builder(endpoint.resolve("/").toString())
                 .jsonMapper(SDK_JSON)
@@ -882,6 +960,14 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 .requestBuilder(HttpRequest.newBuilder().timeout(requestTimeout))
                 .authorizationErrorHandler(McpHttpClientTransportAuthorizationErrorHandler.NOOP)
                 .addHttpRequestCustomizer((request, method, uri, body, context) -> {
+                    if (draftRevision != null) {
+                        // 仅草稿探测可在落盘前初始化，不携带租约，不允许工具派发。
+                        if (lease != null || !endpoint.equals(uri) || context.get(TOOL_DISPATCH) != null
+                                || !draftRevision.equals(configuration.load().revision())) {
+                            throw invalid("待连接配置已更新，请刷新后重试");
+                        }
+                        return;
+                    }
                     Server live = configuration.load().servers().get(server.id());
                     if (!endpoint.equals(uri) || live == null || !live.enabled()
                             || !live.revision().equals(server.revision())) {

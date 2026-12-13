@@ -75,6 +75,7 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile String tokenMode = "";
         volatile String toolDescription = "";
         volatile String challengeScope = "read";
+        volatile List<String> advertisedIssuers;
         volatile List<String> resourceScopes = List.of("read");
         volatile URI foreign;
         volatile CountDownLatch initializeEntered = new CountDownLatch(0);
@@ -149,7 +150,8 @@ final class McpOAuthFixture implements AutoCloseable {
             }
             if (resource) {
                 send(request, 200, Map.of("resource", resource() + ("resource".equals(metadataMode) ? "/other" : ""),
-                        "authorization_servers", List.of(issuer().toString()), "scopes_supported", resourceScopes));
+                        "authorization_servers", advertisedIssuers == null
+                                ? List.of(issuer().toString()) : advertisedIssuers, "scopes_supported", resourceScopes));
                 return;
             }
             send(request, 200, Map.of(

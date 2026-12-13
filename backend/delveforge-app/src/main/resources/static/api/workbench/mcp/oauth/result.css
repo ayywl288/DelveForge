@@ -62,7 +62,7 @@ p {
     text-wrap: pretty;
 }
 
-a {
+a, button {
     display: inline-flex;
     min-height: 44px;
     align-items: center;
@@ -82,3 +82,18 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
     body { align-content: start; padding-top: clamp(40px, 12vh, 88px); }
     a { width: 100%; }
 }
+
+[data-result="confirm"] h1 { color: var(--ink); }
+form, label { display: grid; gap: 12px; }
+label {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    cursor: pointer;
+}
+label:has(:checked) { border-color: var(--accent); }
+button { border: 0; font-family: inherit; font-size: inherit; cursor: pointer; }
+button:hover { background: var(--accent-hover); }
+[data-result="confirm"] a { margin-top: 12px; background: transparent; color: var(--accent); }

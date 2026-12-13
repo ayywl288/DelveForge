@@ -6,7 +6,7 @@ type Authentication = 'NONE' | 'HOST_CREDENTIALS' | 'OAUTH'
 type Registration = 'DYNAMIC' | 'PRE_REGISTERED'
 type State = 'DISABLED' | 'NOT_AUTHORIZED' | 'AUTHORIZING' | 'READY' | 'REAUTHORIZATION_REQUIRED'
     | 'INSUFFICIENT_PERMISSIONS' | 'NETWORK_FAILURE' | 'INVALID_CONFIGURATION' | 'NEEDS_CLIENT_ID'
-    | 'AUTHORIZATION_FAILED'
+    | 'AUTHORIZATION_FAILED' | 'DISCOVERY_TIMEOUT'
 
 interface Connection {
     id: string
@@ -61,6 +61,7 @@ const stateLabel: Record<State, string> = {
     REAUTHORIZATION_REQUIRED: '需要重新授权',
     INSUFFICIENT_PERMISSIONS: '权限不足',
     NETWORK_FAILURE: '连接失败',
+    DISCOVERY_TIMEOUT: '目录读取超时',
     INVALID_CONFIGURATION: '配置无效',
     AUTHORIZATION_FAILED: '授权未完成',
 }
