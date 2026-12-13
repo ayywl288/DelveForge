@@ -18,6 +18,13 @@ it('渲染标题、强调、列表、表格和安全的外部链接', () => {
     expect(link.rel).toContain('noreferrer')
 })
 
+it('保留一次预览答复中的各页完整路径、查询和锚点', () => {
+    const origin = 'http://p-1234567890abcdef12345678.localhost:22197'
+    const pages = [origin + '/docs/start?lang=zh#intro', origin + '/demo/']
+    const root = rendered('[指南](' + pages[0] + ') [演示](' + pages[1] + ')')
+    expect(Array.from(root.querySelectorAll('a'), link => link.href)).toEqual(pages)
+})
+
 it('HTML 保持为文字，外部图片、危险协议和未闭合围栏不产生外部资源', () => {
     const root = rendered(['<iframe src="https://example.org/frame"></iframe>', '![图示](https://example.org/file)',
         '[本机](file:///test)', '[数据](data:text/plain,hello)', '[不可导航](javascript:void(0))',

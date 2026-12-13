@@ -57,7 +57,8 @@ public final class ConversationContext {
                                     """, "\"kind\"")),
                     new AgentProtocol.ToolSpec(
                             "Preview",
-                            "提供 port 登记本项目的 HTTP 服务并取得独立 URL；或提供 revoke（原回执的 routeId）撤销路由。只能选一项。",
+                            "提供 port 登记本项目的 HTTP 服务并取得独立 URL；或提供 revoke（原回执的 routeId）撤销路由。"
+                                    + "只能选一项。登记仅确认服务可达，需另行核实具体页面并在最终答复中给出完整链接。",
                             schema("""
                                     "port":{"type":"integer","minimum":1,"maximum":65535},
                                     "revoke":{"type":"string","maxLength":36}
@@ -160,7 +161,12 @@ public final class ConversationContext {
         项目工作副本根目录为 /projects/%s，Linux 工具共享同一文件系统，每次 Bash 都是新 shell。
         这份副本就是用户看到的结果。可直接解释或只读调查；结尾用自然语言陈述结果和真实验证。
         根据当前任务自行选择工具。继续任务前检查相关文件和服务的当前状态，以已记录的退出码及输出缺口为依据，避免重复副作用。
-        需要 HTTP 预览时，将服务监听在 0.0.0.0，调用 Preview(port=实际端口)，把回执中的 URL 返回给用户。
+        需要 HTTP 预览时，让服务监听 0.0.0.0 并保持后台运行。先用 Bash 在容器内逐一请求用户指定的页面路径，
+        核对状态和各页独有内容；单页应用还要核对路由与组件，不能只凭首页或通用 HTML 的 200 判定成功。
+        调用 Preview(port=实际端口) 登记。预览就绪时 Run 仍在进行。将回执 URL 拼上已核实的完整子路径，
+        保留必要的查询和锚点，在一次最终答复中给出每页的 Markdown 链接和验证结果。回复后保持服务和路由可用。
+        普通预览的可选视觉检查不阻塞交付，不反复安装 Chrome。仅在用户明确要求截图或交互验证时将其作为必做项；
+        若受阻，说明未完成的验证及原因，交付已核实的链接，不把 HTTP 检查说成视觉或交互验证。
         预览绑定本代环境的服务端口。要换新地址，先用 Preview(revoke=原 routeId) 撤销旧路由，再登记端口。
         需要保持服务时用 setsid -f 并重定向 stdin/stdout/stderr。用 Lookup 查询本对话资料：history 的 ref 为 [#N] 中的数字字符串，
         省略 ref 时按 next 翻页，读至首页的 through 即停。output 的 ref 为 invocation。字节页用 next 续读，gap 表示有输出未捕获。

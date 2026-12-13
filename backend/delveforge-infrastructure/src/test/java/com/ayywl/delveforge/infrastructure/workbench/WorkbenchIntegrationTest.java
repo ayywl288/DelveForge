@@ -270,6 +270,68 @@ class WorkbenchIntegrationTest {
         assertEquals(1, guest.reconciliations.get());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void previewStaysLiveThroughFinalAnswerWithTwoLinksOrBlockedScreenshot(boolean screenshot) throws Exception {
+        var guest = new PreviewGuest() {
+            @Override
+            public void execute(Workbench.Call call, BiConsumer<String, byte[]> output) {
+                executions.incrementAndGet();
+                boolean visual = call.providerId().equals("visual");
+                exit = visual ? 127 : 0;
+                String result = visual ? "browser unavailable" : "/docs/start 200 Start Guide\n/demo/ 200 Live Demo";
+                output.accept(visual ? "stderr" : "stdout", result.getBytes(StandardCharsets.UTF_8));
+            }
+        };
+        var checks = new AgentProtocol.ToolCall("pages", "Bash",
+                "{\"command\":\"curl -fsS http://localhost:5173/docs/start http://localhost:5173/demo/\"}");
+        var register = new AgentProtocol.ToolCall("register", "Preview", "{\"port\":5173}");
+        var visual = new AgentProtocol.ToolCall("visual", "Bash", "{\"command\":\"chromium --version\"}");
+        var turns = new AtomicInteger();
+        agent((history, tools) -> {
+            String instructions = history.getFirst().text();
+            assertTrue(instructions.contains("逐一请求用户指定的页面路径"));
+            assertTrue(instructions.contains("可选视觉检查不阻塞交付"));
+            assertTrue(instructions.contains("明确要求截图或交互验证"));
+            assertTrue(instructions.contains("不反复安装 Chrome"));
+            assertTrue(tools.stream().anyMatch(t -> t.name().equals("Preview") && t.description().contains("完整链接")));
+            int turn = turns.incrementAndGet();
+            if (turn == 1) {
+                return new AgentProtocol.Reply("", List.of(checks), 1L);
+            }
+            if (turn == 2) {
+                assertTrue(history.getLast().text().contains("Live Demo"));
+                return new AgentProtocol.Reply("", List.of(register), 1L);
+            }
+            String url = "http://" + guest.routes.keySet().iterator().next() + ":22197";
+            if (turn == 3) {
+                assertTrue(history.getLast().text().contains(url));
+                assertTrue(store.owners().stream().anyMatch(run -> run.state() == RunState.RUNNING));
+                if (screenshot) {
+                    return new AgentProtocol.Reply("", List.of(visual), 1L);
+                }
+            }
+            if (screenshot) {
+                assertTrue(history.getLast().text().contains("browser unavailable"));
+            }
+            return finalText("[指南](" + url + "/docs/start) [演示](" + url + "/demo/)"
+                    + (screenshot ? " 浏览器不可用，未完成截图。" : ""));
+        }, guest, 6);
+        String run = agent.receive(conversation, "preview", "预览指南和演示" + (screenshot ? "并截图" : "")).runId();
+        await(() -> store.run(run).state() == RunState.COMPLETED);
+        var rows = store.timeline(conversation);
+        var finalReply = rows.getLast().get("text").toString();
+        assertEquals(1, rows.stream().filter(row -> "assistant".equals(row.get("role"))
+                && String.valueOf(row.get("text")).contains("http://")).count());
+        String origin = "http://" + guest.routes.keySet().iterator().next() + ":22197";
+        assertTrue(finalReply.contains("](" + origin + "/docs/start)"));
+        assertTrue(finalReply.contains("](" + origin + "/demo/)"));
+        assertEquals(screenshot, finalReply.contains("未完成截图"));
+        assertEquals(screenshot ? 2 : 1, guest.executions.get());
+        assertEquals(1, guest.submissions.get());
+        assertEquals(guest.routes, store.previewRoutes(project, "active"));
+    }
+
     @Test
     void lostPreviewAcknowledgementReappliesSameSnapshotOnceAndPairsOneReceipt() throws Exception {
         var guest = new PreviewGuest();
