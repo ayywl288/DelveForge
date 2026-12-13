@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -430,10 +431,36 @@ class SkillsWorkbenchTest {
     }
 
     @Test
+    void timeoutAfterQueueingWithholdsSmallCatalogueAndExplainsMissingDefinitions() throws Exception {
+        var spec = new RunCapabilities.RemoteTool("fixture", "read",
+                new AgentProtocol.ToolSpec("mcp_fixture_read", "read", "{}"));
+        var remote = mock(RemoteTools.class);
+        when(remote.snapshot()).thenReturn(new RemoteTools.Discovery(List.of(spec), List.of()));
+        when(remote.catalogue(Set.of("fixture"), false)).thenReturn(new RemoteTools.Catalogue(
+                List.of(), Map.of("fixture", RemoteTools.CatalogueIssue.TIMEOUT)));
+        store = open(remote);
+        model = (history, tools) -> {
+            assertFalse(tools.contains(spec.definition()));
+            assertTrue(history.getFirst().text().contains("工具目录读取超时"));
+            return new AgentProtocol.Reply("目录暂时不可用", List.of(), 1L);
+        };
+        var guest = new WorkbenchIntegrationTest.Guest();
+        try (var agent = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")),
+                guest, models, json, 8, remote)) {
+            String run = agent.receive(chat, "timeout", "read").runId();
+            await(() -> store.run(run).state() == RunState.COMPLETED);
+            verify(remote, never()).execute(any(), any());
+            assertEquals(0, guest.executions.get());
+        }
+    }
+
+    @Test
     void stopInterruptsAdmittedHostRequestAndRetainsFailureReceipt() throws Exception {
         var spec = new RunCapabilities.RemoteTool("fixture", "read", new AgentProtocol.ToolSpec("mcp_fixture_read", "read", "{}"));
         var remote = mock(RemoteTools.class);
         when(remote.snapshot()).thenReturn(new RemoteTools.Discovery(List.of(spec), List.of()));
+        when(remote.catalogue(Set.of("fixture"), false))
+                .thenReturn(new RemoteTools.Catalogue(List.of(spec), Map.of()));
         when(remote.valid(eq(spec), any())).thenReturn(true);
         var entered = new CountDownLatch(1);
         var interrupted = new CountDownLatch(1);
