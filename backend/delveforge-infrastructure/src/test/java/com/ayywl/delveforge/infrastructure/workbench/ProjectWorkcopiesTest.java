@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -18,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class ProjectWorkcopiesTest {
     @TempDir Path temp;
@@ -113,7 +116,7 @@ class ProjectWorkcopiesTest {
     void readableWorkcopiesStaySeparateAndDoNotReplaceExistingFolders() throws Exception {
         Path control = temp.resolve("control");
         Path base = temp.resolve("独立工作区");
-        var store = org.mockito.Mockito.mock(Workbench.class);
+        var store = mock(Workbench.class);
         var files = new ProjectWorkcopies(control.resolve("projects"), base, store);
         Path source = Files.createDirectory(temp.resolve("来源"));
         Files.writeString(source.resolve("note"), "original");
@@ -128,6 +131,21 @@ class ProjectWorkcopiesTest {
         assertThrows(WorkbenchRejection.class, () -> files.prepare(id, "x", null, control.toString()));
         Path other = Files.createDirectory(temp.resolve("other"));
         assertEquals(other.resolve("_CON"), Path.of(files.prepare(id, "CON", null, other.toString())));
+    }
+
+    @Test
+    void offlineRegistrationStillReservesTheDirectory() throws Exception {
+        Path workspace = temp.resolve("workspace");
+        Path offline = workspace.resolve("离线项目");
+        var store = mock(Workbench.class);
+        when(store.projects()).thenReturn(List.of(Map.of("workcopy", offline.toString())));
+        var files = new ProjectWorkcopies(temp.resolve("control/projects"), workspace, store);
+        String copy = files.prepare(UUID.randomUUID().toString(), "离线项目", null, null);
+        assertEquals(workspace.resolve("离线项目 (2)"), Path.of(copy));
+        assertFalse(Files.exists(offline));
+        when(store.projects()).thenReturn(List.of(Map.of("workcopy", offline.toString()), Map.of("workcopy", copy)));
+        assertThrows(WorkbenchRejection.class, () -> files.prepare(UUID.randomUUID().toString(),
+                "另一个项目", null, copy));
     }
 
     @Test

@@ -23,7 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** 先在挂载目录外构造独立副本，核实源内容与固定的 Git 基线后原子发布。 */
+/** 先在挂载目录外构造独立副本，核实源内容与固定的 Git 基线后在同卷发布，不替换已有目录。 */
 public final class ProjectWorkcopies implements ProjectFiles {
     private static final Set<String> GENERATED =
             Set.of(
@@ -73,7 +73,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
                 throw new IOException("源目录与控制目录重叠");
             }
             if (workspace == null) {
-                return publish(src, staging, parent, id);
+                return publish(src, staging, parent, id, List.of());
             }
             boolean standard = custom == null || custom.isBlank();
             Path location = standard ? workspace : Path.of(custom);
@@ -82,10 +82,10 @@ public final class ProjectWorkcopies implements ProjectFiles {
                     || src != null && location.startsWith(src)) {
                 throw new IOException("请选择源项目和控制目录以外的本机工作区");
             }
-            for (var registered : store.projects()) {
-                if (registered.get("workcopy") instanceof String path && location.startsWith(Path.of(path))) {
-                    throw new IOException("工作区不能位于已有工作副本内");
-                }
+            List<Path> reserved = store.projects().stream().map(row -> row.get("workcopy"))
+                    .filter(String.class::isInstance).map(value -> Path.of((String) value)).toList();
+            if (reserved.stream().anyMatch(location::startsWith)) {
+                throw new IOException("工作区不能位于已有工作副本内");
             }
             if (standard && Files.notExists(location, LinkOption.NOFOLLOW_LINKS)) {
                 WorkcopyPaths.checked(location.getParent());
@@ -96,7 +96,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
                 }
             }
             Path target = WorkcopyPaths.checked(location);
-            return publish(src, target, target, folderName(name));
+            return publish(src, target, target, folderName(name), reserved);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID,
                     "建立工作副本失败，请检查路径、权限和磁盘空间。" + invalid.getMessage());
@@ -114,7 +114,7 @@ public final class ProjectWorkcopies implements ProjectFiles {
     }
 
     /** 在目标卷上独立构造，发布时禁止替换；并发同名项目按序号重试。 */
-    private String publish(Path src, Path scratch, Path base, String name) throws IOException {
+    private String publish(Path src, Path scratch, Path base, String name, List<Path> reserved) throws IOException {
         Path temp = Files.createTempDirectory(scratch, ".delveforge-import-");
         try {
             if (src != null) {
@@ -125,6 +125,10 @@ public final class ProjectWorkcopies implements ProjectFiles {
             }
             for (int index = 1; index <= 10000; index++) {
                 Path destination = base.resolve(index == 1 ? name : name + " (" + index + ")");
+                // 离线项目仍拥有登记位置。不能让旧项目重新上线时接管另一个项目的文件。
+                if (reserved.stream().anyMatch(path -> path.startsWith(destination))) {
+                    continue;
+                }
                 try {
                     Files.move(temp, destination);
                     return destination.toString();
