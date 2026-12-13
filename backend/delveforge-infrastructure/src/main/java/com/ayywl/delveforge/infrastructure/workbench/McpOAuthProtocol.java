@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.Reason;
 import com.ayywl.delveforge.infrastructure.workbench.McpConfiguration.Server;
 import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.Registration;
 
@@ -258,9 +259,14 @@ final class McpOAuthProtocol {
             return null;
         }
         if (status != 200) {
-            throw responseFailure(response, "OAuth 元数据不可用，请检查服务配置及重定向");
+            throw responseFailure(response, "OAuth 元数据不可用，请检查服务配置及重定向")
+                    .at(stage, Reason.HTTP_ERROR, status);
         }
-        return document(response);
+        try {
+            return document(response);
+        } catch (McpOAuthFailure malformed) {
+            throw malformed.at(stage, Reason.INVALID_JSON, status);
+        }
     }
 
     String register(Metadata metadata, URI redirect) {
@@ -276,43 +282,53 @@ final class McpOAuthProtocol {
         }
         var response = http.send(McpOAuthHttp.Stage.REGISTER, HttpRequest.newBuilder(metadata.registration()).header("Accept", "application/json")
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(request.toString())));
-        if (response.statusCode() != 201 && response.statusCode() != 200) {
-            throw responseFailure(response, "OAuth 动态注册被拒绝，请检查公有客户端和回调要求");
+        int status = response.statusCode();
+        if (status != 201 && status != 200) {
+            throw responseFailure(response, "OAuth 动态注册被拒绝，请检查公有客户端和回调要求")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.HTTP_ERROR, status);
         }
         JsonNode client;
         try {
             client = document(response);
         } catch (McpOAuthFailure malformed) {
-            throw incompatible("OAuth 动态注册响应解析失败，预期 JSON 对象");
+            throw incompatible("OAuth 动态注册响应解析失败，预期 JSON 对象")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.INVALID_JSON, status);
         }
         String id = text(client, "client_id");
         if (id == null || !id.matches("[!-~]{1,512}")) {
-            throw incompatible("OAuth 动态注册响应校验失败，client_id 缺失或格式无效");
+            throw incompatible("OAuth 动态注册响应校验失败，client_id 缺失或格式无效")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.CLIENT_ID, status);
         }
         if (!client.has("token_endpoint_auth_method")) {
-            throw incompatible("OAuth 动态注册响应校验失败，缺少 token_endpoint_auth_method");
+            throw incompatible("OAuth 动态注册响应校验失败，缺少 token_endpoint_auth_method")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.AUTH_METHOD_MISSING, status);
         }
         if (!"none".equals(text(client, "token_endpoint_auth_method"))) {
-            throw incompatible("OAuth 动态注册响应校验失败，token_endpoint_auth_method 必须为 none");
+            throw incompatible("OAuth 动态注册响应校验失败，token_endpoint_auth_method 必须为 none")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.AUTH_METHOD_MISMATCH, status);
         }
-        if (!registrationValues(client, "redirect_uris").equals(List.of(redirect.toString()))) {
-            throw incompatible("OAuth 动态注册响应校验失败，redirect_uris 未精确匹配指定回调");
+        if (!registrationValues(client, "redirect_uris", Reason.REDIRECT_URIS, status).equals(List.of(redirect.toString()))) {
+            throw incompatible("OAuth 动态注册响应校验失败，redirect_uris 未精确匹配指定回调")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.REDIRECT_URIS, status);
         }
-        if (client.has("grant_types") && !registrationValues(client, "grant_types").contains("authorization_code")) {
-            throw incompatible("OAuth 动态注册响应校验失败，grant_types 不含 authorization_code");
+        if (client.has("grant_types") && !registrationValues(client, "grant_types", Reason.GRANT_TYPES, status).contains("authorization_code")) {
+            throw incompatible("OAuth 动态注册响应校验失败，grant_types 不含 authorization_code")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.GRANT_TYPES, status);
         }
-        if (client.has("response_types") && !registrationValues(client, "response_types").contains("code")) {
-            throw incompatible("OAuth 动态注册响应校验失败，response_types 不含 code");
+        if (client.has("response_types") && !registrationValues(client, "response_types", Reason.RESPONSE_TYPES, status).contains("code")) {
+            throw incompatible("OAuth 动态注册响应校验失败，response_types 不含 code")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.RESPONSE_TYPES, status);
         }
         // 公有客户端只需注册 ID。服务端返回的管理凭据无需保存。
         return id;
     }
 
-    private static List<String> registrationValues(JsonNode client, String field) {
+    private static List<String> registrationValues(JsonNode client, String field, Reason reason, int status) {
         try {
             return strings(client, field);
         } catch (McpOAuthFailure malformed) {
-            throw incompatible("OAuth 动态注册响应校验失败，" + field + " 格式无效");
+            throw incompatible("OAuth 动态注册响应校验失败，" + field + " 格式无效")
+                    .at(McpOAuthHttp.Stage.REGISTER, reason, status);
         }
     }
 
@@ -325,7 +341,8 @@ final class McpOAuthProtocol {
             OAuth2AuthorizationRequestCustomizers.withPkce().accept(builder);
             return builder.build();
         } catch (IllegalArgumentException invalid) {
-            throw incompatible("无法生成 OAuth 授权请求，请检查客户端注册配置");
+            throw incompatible("无法生成 OAuth 授权请求，请检查客户端注册配置")
+                    .at(McpOAuthHttp.Stage.AUTHORIZE, Reason.REDIRECT_BUILD, 0);
         }
     }
 

@@ -1,7 +1,17 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import org.slf4j.LoggerFactory;
+
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
 /** 仅包含能安全显示给工作台的诊断，无供应商正文、端点参数或 OAuth 凭据。 */
 final class McpOAuthFailure extends RuntimeException {
+    enum Reason {
+        TIMEOUT, INTERRUPTED, TRANSPORT, TOO_LARGE, HTTP_ERROR, INVALID_JSON, CLIENT_ID,
+        AUTH_METHOD_MISSING, AUTH_METHOD_MISMATCH, REDIRECT_URIS, GRANT_TYPES, RESPONSE_TYPES, REDIRECT_BUILD
+    }
+
     private final McpConnectionState state;
     private final McpAuthorizationResult result;
 
@@ -13,6 +23,30 @@ final class McpOAuthFailure extends RuntimeException {
         super(detail);
         this.state = state;
         this.result = result;
+    }
+
+    // 只在手动发起的快连失败时记录。日志不接受异常、消息、请求或响应对象。
+    private McpOAuthHttp.Stage stage;
+    private Reason reason;
+    private int status;
+
+    McpOAuthFailure at(McpOAuthHttp.Stage stage, Reason reason, int status) {
+        this.stage = stage;
+        this.reason = reason;
+        this.status = status;
+        return this;
+    }
+
+    String quickConnectDetail(long started) {
+        if (stage == null) {
+            return getMessage();
+        }
+        UUID diagnosticId = UUID.randomUUID();
+        LoggerFactory.getLogger(McpOAuthFailure.class).warn(
+                "mcp_oauth_failure id={} stage={} reason={} http={} elapsed_ms={}",
+                diagnosticId, stage, reason, status == 0 ? "NONE" : status,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        return getMessage() + "（诊断 ID " + diagnosticId + "）";
     }
 
     McpAuthorizationResult resultOr(McpAuthorizationResult fallback) {

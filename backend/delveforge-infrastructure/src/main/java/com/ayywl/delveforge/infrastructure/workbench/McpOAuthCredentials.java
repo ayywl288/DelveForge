@@ -120,7 +120,8 @@ final class McpOAuthCredentials {
                 try {
                     location = URI.create(request.getAuthorizationRequestUri());
                 } catch (IllegalArgumentException invalid) {
-                    throw incompatible("OAuth 授权跳转地址构造失败");
+                    throw incompatible("OAuth 授权跳转地址构造失败")
+                            .at(McpOAuthHttp.Stage.AUTHORIZE, McpOAuthFailure.Reason.REDIRECT_BUILD, 0);
                 }
                 slot.attempt = new Attempt(server, client, request, metadata.requiresResponseIssuer(),
                         clock.instant().plus(ATTEMPT_LIFETIME), draftRevision, stored.registration());

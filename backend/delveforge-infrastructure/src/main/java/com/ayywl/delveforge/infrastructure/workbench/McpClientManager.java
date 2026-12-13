@@ -200,6 +200,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 null, selectedIssuer, List.of(), "127.0.0.1");
         var settings = new McpConnectionSettings(id, true, endpoint, allowLoopbackHttp,
                 McpConnectionSettings.Authentication.OAUTH, null, Map.of(), oauthSettings);
+        long started = System.nanoTime();
         try {
             Server server = configuration.draft(settings, expectedRevision);
             var challenge = probe(server, expectedRevision);
@@ -214,7 +215,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
             }
             return discoverOAuth(server, challenge.get(), expectedRevision, callbackPort, selectedIssuer);
         } catch (McpOAuthFailure failure) {
-            throw invalid(failure.getMessage());
+            throw invalid(failure.quickConnectDetail(started));
         }
     }
 

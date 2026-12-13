@@ -15,6 +15,8 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.Reason;
+
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.incompatible;
 import static com.ayywl.delveforge.infrastructure.workbench.McpOAuthFailure.network;
 
@@ -31,7 +33,7 @@ final class McpOAuthHttp {
     }
 
     enum Stage {
-        RESOURCE("资源元数据"), ISSUER("授权服务器元数据"), REGISTER("动态注册"), TOKEN("令牌交换或刷新");
+        RESOURCE("资源元数据"), ISSUER("授权服务器元数据"), REGISTER("动态注册"), AUTHORIZE("授权跳转"), TOKEN("令牌交换或刷新");
 
         private final String label;
 
@@ -41,26 +43,30 @@ final class McpOAuthHttp {
     }
 
     HttpResponse<byte[]> send(Stage stage, HttpRequest.Builder request) {
-        var response = client.sendAsync(request.timeout(timeout).build(), ignored -> new BoundedBody());
+        var status = new java.util.concurrent.atomic.AtomicInteger();
+        var response = client.sendAsync(request.timeout(timeout).build(), headers -> {
+            status.set(headers.statusCode());
+            return new BoundedBody();
+        });
         try {
             return response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException interrupted) {
             response.cancel(true);
             Thread.currentThread().interrupt();
-            throw network(stage.label + "阶段的 OAuth 请求已中断");
+            throw network(stage.label + "阶段的 OAuth 请求已中断").at(stage, Reason.INTERRUPTED, status.get());
         } catch (TimeoutException timeout) {
             response.cancel(true);
-            throw network(stage.label + "阶段的 OAuth 请求超时，请检查网络与远端服务");
+            throw network(stage.label + "阶段的 OAuth 请求超时，请检查网络与远端服务").at(stage, Reason.TIMEOUT, status.get());
         } catch (ExecutionException failure) {
             for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
                 if (cause instanceof java.net.http.HttpTimeoutException) {
-                    throw network(stage.label + "阶段的 OAuth 请求超时，请检查网络与远端服务");
+                    throw network(stage.label + "阶段的 OAuth 请求超时，请检查网络与远端服务").at(stage, Reason.TIMEOUT, status.get());
                 }
                 if (cause instanceof BodyTooLarge) {
-                    throw incompatible("OAuth 服务响应超过 64 KiB");
+                    throw incompatible("OAuth 服务响应超过 64 KiB").at(stage, Reason.TOO_LARGE, status.get());
                 }
             }
-            throw network(stage.label + "阶段的 OAuth 请求失败，请检查网络与远端服务");
+            throw network(stage.label + "阶段的 OAuth 请求失败，请检查网络与远端服务").at(stage, Reason.TRANSPORT, status.get());
         }
     }
 
