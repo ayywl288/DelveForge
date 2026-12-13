@@ -30,24 +30,37 @@ final class McpOAuthHttp {
         client = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
     }
 
-    HttpResponse<byte[]> send(HttpRequest.Builder request) {
+    enum Stage {
+        RESOURCE("资源元数据"), ISSUER("授权服务器元数据"), REGISTER("动态注册"), TOKEN("令牌交换或刷新");
+
+        private final String label;
+
+        Stage(String label) {
+            this.label = label;
+        }
+    }
+
+    HttpResponse<byte[]> send(Stage stage, HttpRequest.Builder request) {
         var response = client.sendAsync(request.timeout(timeout).build(), ignored -> new BoundedBody());
         try {
             return response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException interrupted) {
             response.cancel(true);
             Thread.currentThread().interrupt();
-            throw network("OAuth 请求已中断");
+            throw network(stage.label + "阶段的 OAuth 请求已中断");
         } catch (TimeoutException timeout) {
             response.cancel(true);
-            throw network("OAuth 请求超时，请检查网络与远端服务");
+            throw network(stage.label + "阶段的 OAuth 请求超时，请检查网络与远端服务");
         } catch (ExecutionException failure) {
             for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof java.net.http.HttpTimeoutException) {
+                    throw network(stage.label + "阶段的 OAuth 请求超时，请检查网络与远端服务");
+                }
                 if (cause instanceof BodyTooLarge) {
                     throw incompatible("OAuth 服务响应超过 64 KiB");
                 }
             }
-            throw network("OAuth 请求失败，请检查网络与远端服务");
+            throw network(stage.label + "阶段的 OAuth 请求失败，请检查网络与远端服务");
         }
     }
 

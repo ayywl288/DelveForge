@@ -80,9 +80,9 @@ final class McpOAuthProtocol {
         URI resourceOrigin = origin(resource);
         String advertised = challenge.get("resource_metadata");
         JsonNode protectedResource = advertised == null
-                ? discoverDocument(List.of(resourceOrigin.resolve(RESOURCE_METADATA + resource.getRawPath()),
+                ? discoverDocument(McpOAuthHttp.Stage.RESOURCE, List.of(resourceOrigin.resolve(RESOURCE_METADATA + resource.getRawPath()),
                         resourceOrigin.resolve(RESOURCE_METADATA)), "服务未发布 OAuth Protected Resource Metadata")
-                : metadata(requiredUri(advertised, resourceOrigin, server.entry().allowLoopbackHttp()));
+                : metadata(McpOAuthHttp.Stage.RESOURCE, requiredUri(advertised, resourceOrigin, server.entry().allowLoopbackHttp()));
         if (protectedResource == null || !resource.toString().equals(text(protectedResource, "resource"))) {
             throw incompatible("OAuth 资源元数据与 MCP 端点不匹配");
         }
@@ -124,7 +124,7 @@ final class McpOAuthProtocol {
         URI issuer = selectIssuer(server, discovered.issuers(), selected);
         String issuerPath = issuer.getRawPath().replaceFirst("/$", "");
         URI issuerOrigin = origin(issuer);
-        JsonNode authorizationServer = discoverDocument(List.of(
+        JsonNode authorizationServer = discoverDocument(McpOAuthHttp.Stage.ISSUER, List.of(
                 issuerOrigin.resolve(SERVER_METADATA + issuerPath),
                 issuerOrigin.resolve(OPEN_ID_METADATA + issuerPath),
                 issuerOrigin.resolve(issuerPath + OPEN_ID_METADATA)),
@@ -239,9 +239,9 @@ final class McpOAuthProtocol {
         return uri.resolve("/");
     }
 
-    private JsonNode discoverDocument(List<URI> candidates, String unavailable) {
+    private JsonNode discoverDocument(McpOAuthHttp.Stage stage, List<URI> candidates, String unavailable) {
         for (URI candidate : new LinkedHashSet<>(candidates)) {
-            JsonNode document = metadata(candidate);
+            JsonNode document = metadata(stage, candidate);
             if (document != null) {
                 return document;
             }
@@ -249,10 +249,10 @@ final class McpOAuthProtocol {
         throw incompatible(unavailable);
     }
 
-    private JsonNode metadata(URI uri) {
+    private JsonNode metadata(McpOAuthHttp.Stage stage, URI uri) {
         var request = HttpRequest.newBuilder(uri).header("Accept", "application/json")
                 .header("MCP-Protocol-Version", ProtocolVersions.MCP_2025_11_25).GET();
-        var response = http.send(request);
+        var response = http.send(stage, request);
         int status = response.statusCode();
         if (status == 404 || status == 410) {
             return null;
@@ -274,21 +274,46 @@ final class McpOAuthProtocol {
         if (metadata.refreshSupported()) {
             grants.add("refresh_token");
         }
-        var response = http.send(HttpRequest.newBuilder(metadata.registration()).header("Accept", "application/json")
+        var response = http.send(McpOAuthHttp.Stage.REGISTER, HttpRequest.newBuilder(metadata.registration()).header("Accept", "application/json")
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(request.toString())));
         if (response.statusCode() != 201 && response.statusCode() != 200) {
             throw responseFailure(response, "OAuth 动态注册被拒绝，请检查公有客户端和回调要求");
         }
-        JsonNode client = document(response);
+        JsonNode client;
+        try {
+            client = document(response);
+        } catch (McpOAuthFailure malformed) {
+            throw incompatible("OAuth 动态注册响应解析失败，预期 JSON 对象");
+        }
         String id = text(client, "client_id");
-        if (id == null || !id.matches("[!-~]{1,512}") || !"none".equals(text(client, "token_endpoint_auth_method"))
-                || !strings(client, "redirect_uris").equals(List.of(redirect.toString()))
-                || client.has("grant_types") && !strings(client, "grant_types").contains("authorization_code")
-                || client.has("response_types") && !strings(client, "response_types").contains("code")) {
-            throw incompatible("动态注册响应未确认公有客户端及指定回调");
+        if (id == null || !id.matches("[!-~]{1,512}")) {
+            throw incompatible("OAuth 动态注册响应校验失败，client_id 缺失或格式无效");
+        }
+        if (!client.has("token_endpoint_auth_method")) {
+            throw incompatible("OAuth 动态注册响应校验失败，缺少 token_endpoint_auth_method");
+        }
+        if (!"none".equals(text(client, "token_endpoint_auth_method"))) {
+            throw incompatible("OAuth 动态注册响应校验失败，token_endpoint_auth_method 必须为 none");
+        }
+        if (!registrationValues(client, "redirect_uris").equals(List.of(redirect.toString()))) {
+            throw incompatible("OAuth 动态注册响应校验失败，redirect_uris 未精确匹配指定回调");
+        }
+        if (client.has("grant_types") && !registrationValues(client, "grant_types").contains("authorization_code")) {
+            throw incompatible("OAuth 动态注册响应校验失败，grant_types 不含 authorization_code");
+        }
+        if (client.has("response_types") && !registrationValues(client, "response_types").contains("code")) {
+            throw incompatible("OAuth 动态注册响应校验失败，response_types 不含 code");
         }
         // 公有客户端只需注册 ID。服务端返回的管理凭据无需保存。
         return id;
+    }
+
+    private static List<String> registrationValues(JsonNode client, String field) {
+        try {
+            return strings(client, field);
+        } catch (McpOAuthFailure malformed) {
+            throw incompatible("OAuth 动态注册响应校验失败，" + field + " 格式无效");
+        }
     }
 
     static OAuth2AuthorizationRequest authorization(Metadata metadata, Client client, String state) {
@@ -337,7 +362,7 @@ final class McpOAuthProtocol {
         parameters.set("resource", client.resource().toString());
         String body = parameters.entrySet().stream().flatMap(field -> field.getValue().stream()
                 .map(value -> form(field.getKey()) + "=" + form(value))).collect(Collectors.joining("&"));
-        var response = http.send(HttpRequest.newBuilder(client.token()).header("Accept", "application/json")
+        var response = http.send(McpOAuthHttp.Stage.TOKEN, HttpRequest.newBuilder(client.token()).header("Accept", "application/json")
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString(body)));
         if (response.statusCode() != 200) {

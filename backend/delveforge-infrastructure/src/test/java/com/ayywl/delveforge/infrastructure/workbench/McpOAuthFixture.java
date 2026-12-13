@@ -4,6 +4,7 @@ import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.Regis
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -27,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -70,6 +72,7 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile boolean lostWrite;
         volatile boolean revoked;
         volatile boolean forbidden;
+        volatile UnaryOperator<ObjectNode> registrationResponse = UnaryOperator.identity();
         volatile String metadataMode = "";
         volatile String refreshMode = "";
         volatile String tokenMode = "";
@@ -134,7 +137,7 @@ final class McpOAuthFixture implements AutoCloseable {
                 send(request, 200, Map.of("padding", "x".repeat(70_000)));
                 return;
             }
-            if ("slow".equals(metadataMode)) {
+            if ("slow".equals(metadataMode) || !resource && "slowIssuer".equals(metadataMode)) {
                 try {
                     Thread.sleep(1500);
                 } catch (InterruptedException interrupted) {
@@ -176,9 +179,12 @@ final class McpOAuthFixture implements AutoCloseable {
                 return;
             }
             registrations.incrementAndGet();
-            send(request, 201, Map.of("client_id", clientId(), "redirect_uris", input.path("redirect_uris"),
-                    "token_endpoint_auth_method", "none", "grant_types", input.path("grant_types"),
-                    "registration_access_token", "discarded-management-secret"));
+            var response = json.createObjectNode().put("client_id", clientId())
+                    .put("token_endpoint_auth_method", "none")
+                    .put("registration_access_token", "discarded-management-secret");
+            response.set("redirect_uris", input.path("redirect_uris"));
+            response.set("grant_types", input.path("grant_types"));
+            send(request, 201, registrationResponse.apply(response));
         }
 
         private void token(HttpExchange request) throws IOException {

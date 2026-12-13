@@ -325,6 +325,55 @@ class McpOAuthWorkbenchTest {
         assertEquals(original + " ", Files.readString(root.resolve("mcp.json")));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void acceptsPublicRegistrationWithOrWithoutExplicitCodeDefaults(boolean explicit) {
+        alpha.registrationResponse = response -> {
+            if (explicit) {
+                response.putArray("response_types").add("code");
+            } else {
+                response.remove("grant_types");
+            }
+            return response;
+        };
+        URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+        assertNotNull(login);
+        assertTrue(login.getQuery().contains("code_challenge_method=S256"));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"client_id", "token_endpoint_auth_method", "redirect_uris", "grant_types",
+            "response_types", "missingAuth", "badJson"})
+    void rejectsInvalidRegistrationWithoutEchoingProviderData(String field) {
+        alpha.registrationResponse = response -> {
+            switch (field) {
+                case "badJson" -> { return null; }
+                case "missingAuth" -> response.remove("token_endpoint_auth_method");
+                case "client_id" -> response.put(field, "private value");
+                case "token_endpoint_auth_method" -> response.put(field, "client_secret_basic");
+                case "redirect_uris" -> response.putArray(field).add("https://private.invalid/callback");
+                case "grant_types" -> response.putArray(field).add("private-grant");
+                default -> response.put(field, "private-response");
+            }
+            return response;
+        };
+        var revision = manager.status().configRevision();
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        String expected = switch (field) {
+            case "badJson" -> "响应解析失败";
+            case "missingAuth" -> "缺少 token_endpoint_auth_method";
+            default -> field;
+        };
+        assertTrue(failure.getMessage().contains(expected));
+        assertFalse(failure.getMessage().contains("private"));
+        assertFalse(failure.getMessage().contains("client_secret_basic"));
+        assertFalse(failure.getMessage().contains("discarded-management-secret"));
+        assertEquals(1, alpha.registrations.get());
+        assertEquals(revision, manager.status().configRevision());
+    }
+
     @Test
     void connectsFromUrlWithDcrAndAutomaticAskToolsWithoutChangingLegacyPolicy() throws Exception {
         alpha.challengeScope = "read";
@@ -539,7 +588,12 @@ class McpOAuthWorkbenchTest {
         manager.close();
         manager = manager(Duration.ofMillis(700));
         alpha.metadataMode = "slow";
-        assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        var resource = assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        assertTrue(resource.getMessage().startsWith("资源元数据阶段"));
+        assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
+        alpha.metadataMode = "slowIssuer";
+        var issuer = assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        assertTrue(issuer.getMessage().startsWith("授权服务器元数据阶段"));
         assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
     }
 

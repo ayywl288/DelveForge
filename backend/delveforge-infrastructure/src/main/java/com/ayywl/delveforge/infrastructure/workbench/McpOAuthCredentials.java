@@ -116,9 +116,15 @@ final class McpOAuthCredentials {
                 requireBinding(server, draftRevision);
                 Client client = new Client(clientId, metadata.issuer(), metadata.resource(), metadata.token(), redirect);
                 OAuth2AuthorizationRequest request = McpOAuthProtocol.authorization(metadata, client, state());
+                URI location;
+                try {
+                    location = URI.create(request.getAuthorizationRequestUri());
+                } catch (IllegalArgumentException invalid) {
+                    throw incompatible("OAuth 授权跳转地址构造失败");
+                }
                 slot.attempt = new Attempt(server, client, request, metadata.requiresResponseIssuer(),
                         clock.instant().plus(ATTEMPT_LIFETIME), draftRevision, stored.registration());
-                return URI.create(request.getAuthorizationRequestUri());
+                return location;
             } catch (McpOAuthFailure failure) {
                 slot.notice = new Notice(server.revision(), failure);
                 throw failure;
