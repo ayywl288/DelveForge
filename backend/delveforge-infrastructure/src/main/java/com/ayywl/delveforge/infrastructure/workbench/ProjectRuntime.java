@@ -1,6 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment.PreviewTarget;
+import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -17,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 
 /** 宿主控制目录持有每个项目的不可变镜像、容器 ID、网络代次和网关地址。 */
 final class ProjectRuntime {
+    private final Workbench store;
     private final Path root;
     private final ObjectMapper json;
     private final Path script;
@@ -24,7 +26,8 @@ final class ProjectRuntime {
     private final int memory;
     private final int pids;
 
-    ProjectRuntime(Path root, ObjectMapper json, int cpu, int memory, int pids) {
+    ProjectRuntime(Path root, ObjectMapper json, int cpu, int memory, int pids, Workbench store) {
+        this.store = store;
         this.root = root.toAbsolutePath().normalize();
         this.json = json;
         this.cpu = cpu;
@@ -36,6 +39,12 @@ final class ProjectRuntime {
             repo = repo.getParent();
         }
         this.script = repo == null ? relative.toAbsolutePath() : repo.resolve(relative);
+    }
+
+    private Path workcopy(String project) {
+        // 无控制数据库的离线运行时夹具仍按旧布局建目录。
+        String path = store == null ? root.resolve("projects").resolve(project).toString() : store.workcopy(project);
+        return WorkcopyPaths.registered(root, project, path);
     }
 
     Path directory(String project) {
@@ -83,7 +92,7 @@ final class ProjectRuntime {
                 throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID,
                         "此环境登记不受当前版本支持。可将原工作副本导入为新项目");
             }
-            Path copy = root.resolve("projects").resolve(project);
+            Path copy = workcopy(project);
             String owner = catalog.path("owner").asText();
             String namespace = owner + "-p" + project.replace("-", "");
             if (!owner.matches("df-wb-[0-9a-f]{12}") || !owner.equals(settings.installation())
@@ -95,7 +104,7 @@ final class ProjectRuntime {
                     || !UUID.fromString(settings.previewGeneration()).toString().equals(settings.previewGeneration())
                     || settings.previewPort() < 1 || settings.previewPort() > 65535
                     || !settings.stateVolume().equals(namespace + "-state")
-                    || !copy.toRealPath().equals(copy) || !copy.equals(Path.of(settings.parent()).toRealPath())) {
+                    || !copy.equals(Path.of(settings.parent()))) {
                 throw new IllegalStateException("项目环境身份或工作副本位置已变更");
             }
             return settings;
@@ -108,7 +117,8 @@ final class ProjectRuntime {
         Path control = directory(project);
         List<String> command = new ArrayList<>(List.of("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
                 "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-DataDirectory", root.toString(),
-                "-ProjectId", project, "-Action", action, "-CpuLimit", Integer.toString(cpu),
+                "-ProjectId", project, "-Workcopy", workcopy(project).toString(),
+                "-Action", action, "-CpuLimit", Integer.toString(cpu),
                 "-MemoryMiB", Integer.toString(memory), "-PidLimit", Integer.toString(pids)));
         Path ticket = null;
         Process child = null;

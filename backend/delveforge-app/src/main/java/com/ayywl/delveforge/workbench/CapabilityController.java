@@ -68,12 +68,7 @@ public final class CapabilityController {
 
     @PostMapping("/projects/{id}/skills/directory/open")
     public void openProjectDirectory(@PathVariable String id) {
-        String path = store.projects().stream()
-                .filter(row -> id.equals(row.get("id")) && "READY".equals(row.get("state")))
-                .map(row -> (String) row.get("workcopy"))
-                .findFirst().orElseThrow(() -> new WorkbenchRejection(WorkbenchRejection.Kind.MISSING,
-                        "请先选择已就绪的项目"));
-        skills.directory(id, path, true);
+        skills.directory(id, store.workcopy(id), true);
     }
 
     @GetMapping("/instructions")

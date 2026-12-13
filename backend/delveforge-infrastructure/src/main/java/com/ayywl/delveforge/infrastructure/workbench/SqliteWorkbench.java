@@ -404,8 +404,11 @@ public final class SqliteWorkbench implements Workbench {
         return frozen == null ? RunCapabilities.LEGACY : frozen;
     }
 
-    private String workcopy(String project) {
-        return jdbc.queryForObject("SELECT workcopy FROM project WHERE id=?", String.class, project);
+    @Override
+    public String workcopy(String project) {
+        return jdbc.queryForList("SELECT workcopy FROM project WHERE id=? AND state='READY' AND workcopy IS NOT NULL",
+                        String.class, project).stream().findFirst()
+                .orElseThrow(() -> new WorkbenchRejection(Kind.MISSING, "未找到已就绪的项目工作副本"));
     }
 
     @Override

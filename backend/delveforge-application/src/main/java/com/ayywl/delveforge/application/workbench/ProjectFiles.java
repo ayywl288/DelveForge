@@ -15,5 +15,5 @@ public interface ProjectFiles {
 
     String prepare(String id, String source);
 
-    void open(String id);
+    void open(String id, String registered);
 }

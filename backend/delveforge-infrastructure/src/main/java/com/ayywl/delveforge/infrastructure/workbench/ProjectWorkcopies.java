@@ -95,14 +95,9 @@ public final class ProjectWorkcopies implements ProjectFiles {
     }
 
     @Override
-    public void open(String id) {
+    public void open(String id, String registered) {
         try {
-            UUID.fromString(id);
-            Path directory = parent.resolve(id);
-            rejectLink(directory);
-            if (!directory.toRealPath().getParent().equals(parent)) {
-                throw new IOException("目录已移动");
-            }
+            Path directory = WorkcopyPaths.registered(parent.getParent(), id, registered);
             var explorer = new ProcessBuilder("explorer.exe", directory.toString());
             McpConfiguration.removeCredentialsFrom(explorer.environment());
             explorer.start();

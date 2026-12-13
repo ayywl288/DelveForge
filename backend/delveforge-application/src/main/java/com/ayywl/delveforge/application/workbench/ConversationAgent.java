@@ -278,7 +278,7 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public void open(String project) {
-        files.open(project);
+        files.open(project, store.workcopy(project));
     }
 
     private void schedule(String id, boolean recovering) {

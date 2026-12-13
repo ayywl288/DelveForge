@@ -86,6 +86,8 @@ public interface Workbench {
 
     List<Map<String, Object>> projects();
 
+    String workcopy(String project);
+
     String conversation(String project, String name);
 
     List<Map<String, Object>> conversations(String project);

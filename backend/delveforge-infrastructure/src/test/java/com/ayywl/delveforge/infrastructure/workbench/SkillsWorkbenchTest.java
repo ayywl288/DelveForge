@@ -385,6 +385,24 @@ class SkillsWorkbenchTest {
     }
 
     @Test
+    void reopenedStoreUsesRegisteredDirectoryAndNeverRecreatesMissingWorkcopy() throws IOException {
+        Path moved = Files.move(directory, root.resolveSibling("副本-" + project));
+        try {
+            directory = moved;
+            jdbc.update("UPDATE project SET workcopy=? WHERE id=?", moved.toString(), project);
+            skill(true, "review", "project instructions");
+            assertEquals("review", open(RemoteTools.NONE).skillCatalog(chat).getFirst().name());
+            Files.move(moved, root.resolve("offline"));
+            assertThrows(WorkbenchRejection.class, () -> store.skillCatalog(chat));
+            assertFalse(Files.exists(moved));
+        } finally {
+            if (Files.exists(moved)) {
+                Files.move(moved, root.resolve("restored"));
+            }
+        }
+    }
+
+    @Test
     void modelActivityOnlyLivesBetweenAdmissionAndReturn() {
         String run = store.receive(chat, "request", "check", 4).runId();
         assertTrue(store.requestModel(run));

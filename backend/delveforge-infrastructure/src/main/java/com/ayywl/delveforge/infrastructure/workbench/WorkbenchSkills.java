@@ -53,14 +53,11 @@ public final class WorkbenchSkills {
     }
 
     private Path project(String id, String registered) {
-        if (!SkillInputFiles.validName(id)) {
-            throw invalid("项目标识无效");
-        }
-        Path expected = root.resolve("projects").resolve(id);
-        if (registered == null || !expected.equals(Path.of(registered).toAbsolutePath().normalize())) {
-            throw invalid("项目工作副本位置与登记不符");
-        }
-        return expected;
+        return WorkcopyPaths.registered(root, id, registered);
+    }
+
+    private SkillInputFiles inputs(Path base) {
+        return base.startsWith(root) ? files : SkillInputFiles.forRoot(base);
     }
 
     public String directory(String id, String registered, boolean open) {
@@ -96,9 +93,9 @@ public final class WorkbenchSkills {
         }
     }
 
-    private byte[] read(Path file, int max, boolean optional, String label) {
+    private byte[] read(SkillInputFiles reader, Path file, int max, boolean optional, String label) {
         try {
-            return files.read(file, max);
+            return reader.read(file, max);
         } catch (NoSuchFileException absent) {
             if (optional) {
                 return new byte[0];
@@ -118,7 +115,7 @@ public final class WorkbenchSkills {
     }
 
     private byte[] instructions(Path path, String label) {
-        byte[] value = read(path.resolve("AGENTS.md"), INSTRUCTION_BYTES, true, label);
+        byte[] value = read(inputs(path), path.resolve("AGENTS.md"), INSTRUCTION_BYTES, true, label);
         if (value.length > INSTRUCTION_BYTES) {
             throw invalid(label + " 超过 32 KiB，请缩短文件");
         }
@@ -172,13 +169,14 @@ public final class WorkbenchSkills {
         var catalog = new TreeMap<String, Skill>();
         var diagnostics = new ArrayList<Diagnostic>();
         long started = System.nanoTime();
-        discover(user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, diagnostics, started);
-        discover(project(project, registered).resolve(".agents/skills"), "project", "project:" + project + ":",
+        discover(files, user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, diagnostics, started);
+        Path local = project(project, registered);
+        discover(inputs(local), local.resolve(".agents/skills"), "project", "project:" + project + ":",
                 "/projects/" + project + "/.agents/skills", catalog, diagnostics, started);
         return new SkillCatalog(List.copyOf(catalog.values()), diagnostics);
     }
 
-    private void discover(Path base, String scope, String prefix, String mount, Map<String, Skill> catalog,
+    private void discover(SkillInputFiles files, Path base, String scope, String prefix, String mount, Map<String, Skill> catalog,
             List<Diagnostic> diagnostics, long started) {
         List<String> names = new ArrayList<>();
         try {
@@ -279,10 +277,11 @@ public final class WorkbenchSkills {
             }
             selected.add(skill.selected());
             references.append(id).append(" ").append(skill.path()).append('\n');
-            Path base = skill.scope().equals("user") ? user().resolve("skills")
-                    : project(project, registered).resolve(".agents/skills");
+            boolean global = skill.scope().equals("user");
+            Path anchor = global ? user() : project(project, registered);
+            Path base = anchor.resolve(global ? "skills" : ".agents/skills");
             Path file = base.resolve(skill.name()).resolve("SKILL.md");
-            byte[] bytes = read(file, byReference ? METADATA_BYTES : Math.max(bytesLeft, METADATA_BYTES), false, id);
+            byte[] bytes = read(inputs(anchor), file, byReference ? METADATA_BYTES : Math.max(bytesLeft, METADATA_BYTES), false, id);
             description(skill.name(), bytes, id);
             if (!byReference && bytes.length <= bytesLeft) {
                 bytesLeft -= bytes.length;
