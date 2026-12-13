@@ -385,16 +385,23 @@ class SkillsWorkbenchTest {
     }
 
     @Test
-    void catalogOverModelAllowanceRejectsWholeRunAndInput() throws IOException {
+    void largeCatalogBoundsOnlyAutomaticPromptAndKeepsExplicitSelection() throws IOException {
         for (int i = 0; i < 25; i++) {
             skill(false, "skill-" + i, "");
         }
-        assertTrue(assertThrows(WorkbenchRejection.class, () -> store.receive(chat, "q", "T", 4, null, null))
-                .getMessage().contains("目录超过"));
-        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM input", Integer.class));
-        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM run", Integer.class));
+        skill(false, "zzz", "full instructions");
+        String run = store.receive(chat, "q", "T", 4, null, null).runId();
+        var frozen = store.capabilities(run);
+        String preview = frozen.catalogText(counter, budget.usableInputTokens());
+        assertTrue(RunCapabilities.materialTokens(counter, preview) <= budget.usableInputTokens() / 50);
+        assertFalse(preview.contains("user:zzz"));
+        skill(false, "new", "later");
+        assertEquals(26, store.skillCatalog(chat).size());
+        assertEquals(run, store.receive(chat, "q2", "more", 4, null, List.of("user:zzz")).runId());
+        var ctx = new ConversationContext(store, model, counter, budget, frozen);
+        assertTrue(ctx.build(store.next(run)).stream().anyMatch(m -> m.text().contains("full instructions")));
+        assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM input", Integer.class));
     }
-
 
     @Test
     void restartClosesAdmittedRemoteCallWithUnknownOutcomeWithoutDispatchOrDocker() throws Exception {

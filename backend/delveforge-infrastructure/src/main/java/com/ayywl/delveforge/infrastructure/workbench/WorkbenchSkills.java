@@ -63,6 +63,39 @@ public final class WorkbenchSkills {
         return expected;
     }
 
+    public String directory(String id, String registered, boolean open) {
+        Path base = id == null ? user() : project(id, registered);
+        Path folder = id == null ? base.resolve("skills") : base.resolve(".agents/skills");
+        if (open) {
+            try {
+                if (id == null) {
+                    ensureChild(base);
+                }
+                ProjectWorkcopies.rejectLink(base);
+                if (id != null) {
+                    ensureChild(folder.getParent());
+                }
+                ensureChild(folder);
+                var explorer = new ProcessBuilder("explorer.exe", folder.toString());
+                McpConfiguration.removeCredentialsFrom(explorer.environment());
+                explorer.start();
+            } catch (IOException failure) {
+                throw invalid("无法打开 Skills 目录，请检查路径是否含链接、目录写入权限，或复制路径手动打开");
+            }
+        }
+        return folder.toString();
+    }
+
+    private static void ensureChild(Path path) throws IOException {
+        if (Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectory(path);
+        }
+        ProjectWorkcopies.rejectLink(path);
+        if (!Files.isDirectory(path)) {
+            throw new IOException("目录不可用");
+        }
+    }
+
     private byte[] read(Path file, int max, boolean optional, String label) {
         try {
             return files.read(file, max);

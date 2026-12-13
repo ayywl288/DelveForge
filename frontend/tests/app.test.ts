@@ -21,7 +21,8 @@ function mount(post?: (url: string, body: Record<string, string>) => unknown, na
     HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new Event('close')) }
     const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
         if (options?.method === 'POST') return new Response(JSON.stringify(post?.(url, JSON.parse(String(options.body))) || {}))
-        return new Response(JSON.stringify(url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
+        return new Response(JSON.stringify(url.endsWith('/skills/directory') ? { path: 'D:\\data\\user\\skills' }
+            : url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
     })
     mockStreams(() => currentFeed)
     vi.stubGlobal('fetch', fetcher)
@@ -196,4 +197,17 @@ it.each([
     cancel!.click()
     await settle()
     expect(fetcher.mock.calls.some(([url, options]) => url.endsWith('/runs/r1/cancel-queue') && options?.method === 'POST')).toBe(true)
+})
+
+it('Skills 设置分别展示两处实际目录，打开项目目录只传项目标识', async () => {
+    const { root, fetcher } = mount()
+    await settle()
+    await openSetting(root, 'Skills')
+    const content = root.querySelector('.settings-content')!
+    expect(content.textContent).toContain('D:\\data\\user\\skills')
+    expect(content.textContent).toContain('D:\\projects\\p\\.agents\\skills')
+    expect(content.textContent).toContain('review/SKILL.md')
+    content.querySelector<HTMLButtonElement>('[aria-label="打开当前项目目录"]')!.click()
+    await settle()
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/workbench/projects/p/skills/directory/open')
 })

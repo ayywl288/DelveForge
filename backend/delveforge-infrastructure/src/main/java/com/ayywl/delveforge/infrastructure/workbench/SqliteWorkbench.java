@@ -440,14 +440,6 @@ public final class SqliteWorkbench implements Workbench {
             var selection = new McpToolSelection(models.bind(model).counter(), model.budget().usableInputTokens());
             caps = selection.initial(caps);
         }
-        if (catalog.skills().isEmpty()) {
-            return new PreparedRun(project, model, caps);
-        }
-        AgentTokenCounter counter = models.bind(model).counter();
-        long catalogLimit = Math.min(model.budget().usableInputTokens() / 50, 4000);
-        if (RunCapabilities.materialTokens(counter, caps.catalogText()) > catalogLimit) {
-            throw new WorkbenchRejection(Kind.INVALID, "启用的 Skills 目录超过 " + catalogLimit + " tokens，请减少启用项");
-        }
         return new PreparedRun(project, model, caps);
     }
 

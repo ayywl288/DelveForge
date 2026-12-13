@@ -8,6 +8,7 @@ import ExternalApproval from './ExternalApproval.vue'
 import ProjectForm from './ProjectForm.vue'
 import ModelPicker from './ModelPicker.vue'
 import InstructionSettings from './InstructionSettings.vue'
+import SkillSettings from './SkillSettings.vue'
 import McpSettings from './McpSettings.vue'
 import { rememberModel } from './modelPreferences'
 import ProviderSettings from './ProviderSettings.vue'
@@ -60,7 +61,7 @@ const setWidth = () => { narrow.value = media.matches; mobileNav.value = false }
 onMounted(() => media.addEventListener('change', setWidth))
 onUnmounted(() => media.removeEventListener('change', setWidth))
 const categories = {
-    preferences: '用户偏好', model: '模型与用量', mcp: 'MCP 服务', workspace: '工作副本',
+    preferences: '用户偏好', model: '模型与用量', skills: 'Skills', mcp: 'MCP 服务', workspace: '工作副本',
 } as const
 type Category = keyof typeof categories
 const parameters = new URLSearchParams(window.location.search)
@@ -216,6 +217,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                     <h3 v-if="settingsCategory !== 'mcp'" id="settings-category-title">{{ categories[settingsCategory] }}</h3>
                     <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
                     <InstructionSettings v-if="settingsCategory === 'preferences'" />
+                    <SkillSettings v-else-if="settingsCategory === 'skills'" :key="projectId" :project="project" />
                     <McpSettings v-else-if="settingsCategory === 'mcp'" :show-on-return="initialCategory === 'mcp'"
                         @updated="approvalRevision++" />
                     <ProviderSettings v-else-if="settingsCategory === 'model'" :catalog="catalog"
