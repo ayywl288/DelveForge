@@ -221,17 +221,30 @@ class ProviderProtocolTest {
                 """.formatted(tool ? "tool_calls" : "stop", tool ? "" : "OK", call, details);
     }
 
-    @Test
-    void workbenchExecutesTheNativeProposalOnceAndReplaysItsDurableReceipt(@TempDir Path root) throws Exception {
-        var family = ProviderFamily.ANTHROPIC;
-        var selected = choice(family);
-        responses.add(reply(family, true));
+    @ParameterizedTest
+    @ValueSource(strings = {"anthropic", "", "  \t\n", " private-thought ", "ABSENT", "NULL", "INVALID"})
+    void workbenchExecutesTheNativeProposalOnceAndReplaysItsDurableReceipt(String value, @TempDir Path root)
+            throws Exception {
+        boolean deepSeek = !"anthropic".equals(value);
+        var family = deepSeek ? ProviderFamily.DEEPSEEK : ProviderFamily.ANTHROPIC;
+        var selected = deepSeek ? new Choice("deepseek", "deepseek-flash", "high") : choice(family);
+        var proposal = JSON.readTree(reply(family, true));
+        if (deepSeek) {
+            var message = (com.fasterxml.jackson.databind.node.ObjectNode) proposal.at("/choices/0/message");
+            switch (value) {
+                case "ABSENT" -> message.remove("reasoning_content");
+                case "NULL" -> message.putNull("reasoning_content");
+                case "INVALID" -> message.put("reasoning_content", 42);
+                default -> message.put("reasoning_content", value);
+            }
+        }
+        responses.add(proposal.toString());
         responses.add(reply(family, false));
         var db = new SQLiteDataSource();
         db.setUrl("jdbc:sqlite:" + root.resolve("control.db"));
         Flyway.configure().dataSource(db).locations("classpath:db/workbench").load().migrate();
         var models = new SpringWorkbenchModels(db, JSON, root, selected, new AgentContextBudget(32000, 2048, .9),
-                Duration.ofSeconds(5), 500000, 500000, name -> name.equals("ANTHROPIC_API_KEY") ? "test-account" : null);
+                Duration.ofSeconds(5), 500000, 500000, name -> name.endsWith("_API_KEY") ? "test-account" : null);
         var store = new SqliteWorkbench(db, JSON, 2, models);
         var files = new ProjectWorkcopies(root.resolve("projects"));
         var executions = new AtomicInteger();
@@ -254,7 +267,7 @@ class ProviderProtocolTest {
         };
         var binding = mock(WorkbenchModels.class);
         when(binding.bind(models.freeze(selected))).thenReturn(new WorkbenchModels.Binding(
-                adapter(family), new WorkbenchTokenEstimate(family)));
+                adapter(family, selected), new WorkbenchTokenEstimate(family)));
         try (var agent = new ConversationAgent(store, files, guest, binding, JSON, 6)) {
             String project = agent.project("test", null);
             String conversation = store.conversation(project, "Read a file");
@@ -263,16 +276,27 @@ class ProviderProtocolTest {
             while (store.run(run).state() == RunState.RUNNING && System.nanoTime() < deadline) {
                 Thread.sleep(15);
             }
+            if (List.of("ABSENT", "NULL", "INVALID").contains(value)) {
+                assertEquals(0, executions.get());
+                assertEquals(1, requests.size());
+                var detail = new JdbcTemplate(db).queryForObject("SELECT failure_detail FROM model_attempt", String.class);
+                assertEquals("模型回复未通过协议校验（REASONING_MISSING，RESPONSE/" + value + "）", detail);
+                return;
+            }
             assertEquals(RunState.COMPLETED, store.run(run).state());
             assertEquals(1, executions.get());
             assertEquals(2, requests.size());
             assertTrue(requests.get(1).toString().contains("observed file content"));
-            assertTrue(requests.get(1).toString().contains("private-signature"));
+            if (deepSeek) {
+                assertEquals(value, requests.get(1).at("/messages/2/reasoning_content").textValue());
+            } else {
+                assertTrue(requests.get(1).toString().contains("private-signature"));
+            }
             var rows = store.timeline(conversation);
             assertEquals(List.of("user", "assistant", "tool", "assistant"),
                     rows.stream().map(row -> row.get("role")).toList());
             assertEquals("call_1", rows.get(2).get("provider_id"));
-            assertFalse(rows.toString().contains("private-signature"));
+            assertFalse(rows.toString().contains("private-"));
             assertEquals(2, ((Number) store.runs(conversation).getFirst().get("requests")).intValue());
         }
     }

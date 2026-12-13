@@ -68,6 +68,9 @@ final class ModelRequests {
         var response = failure.response();
         String facts = response == null ? "" : "，结束原因 " + response.finishReason()
                 + "，单次输出上限 " + response.responseTokenLimit() + " tokens";
+        if (failure.reasoningState() != null) {
+            facts = "，RESPONSE/" + failure.reasoningState();
+        }
         return label + "（" + failure.reason() + facts + "）";
     }
 }

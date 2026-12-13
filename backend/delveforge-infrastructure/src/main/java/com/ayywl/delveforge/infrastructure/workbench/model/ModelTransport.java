@@ -1,6 +1,8 @@
 package com.ayywl.delveforge.infrastructure.workbench.model;
 
 import com.ayywl.delveforge.application.agent.AgentException;
+import com.ayywl.delveforge.application.agent.AgentModelFailure;
+import com.ayywl.delveforge.application.agent.AgentModelFailure.ReasoningState;
 import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.workbench.WorkbenchModels.Choice;
 
@@ -26,7 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** SDK 负责组装协议。宿主限制大小、重定向与物理重试，并补足两个 SDK 未映射的字段。 */
+/** SDK 负责组装协议。宿主限制大小、重定向与物理重试，并补足SDK 未映射的字段。 */
 final class ModelTransport {
     static final class HttpFailure extends RuntimeException {
         final int status;
@@ -48,6 +50,7 @@ final class ModelTransport {
     private final int responseLimit;
     private String routerDetails;
     private final java.util.function.BooleanSupplier admission;
+    ReasoningState responseReasoning;
     boolean sent;
     int status;
 
@@ -167,14 +170,45 @@ final class ModelTransport {
         return JSON.writeValueAsBytes(root);
     }
 
+    private static ReasoningState classifyReasoning(JsonNode field) {
+        if (field.isMissingNode()) {
+            return ReasoningState.ABSENT;
+        }
+        if (field.isNull()) {
+            return ReasoningState.NULL;
+        }
+        if (!field.isTextual()) {
+            return ReasoningState.INVALID;
+        }
+        String text = field.textValue();
+        if (text.isEmpty()) {
+            return ReasoningState.EMPTY;
+        }
+        return text.isBlank() ? ReasoningState.BLANK : ReasoningState.TEXT;
+    }
+
+    private byte[] deepSeekRequest(byte[] body) throws IOException {
+        var payload = (ObjectNode) JSON.readTree(body);
+        if ("low".equals(choice.effort())) {
+            // RC2 的原生枚举只有 HIGH/MAX。
+            payload.put("reasoning_effort", "low");
+        }
+        var previous = history.stream().filter(m -> "assistant".equals(m.role())).iterator();
+        for (var message : payload.path("messages")) {
+            if ("assistant".equals(message.path("role").asText())
+                    && SpringMessages.explicitEmptyReasoning(choice, previous.next())) {
+                ((ObjectNode) message).put("reasoning_content", "");
+            }
+        }
+        if (previous.hasNext()) {
+            throw new AgentModelFailure(AgentModelFailure.Reason.TOOL_CALL_STRUCTURE_INVALID);
+        }
+        return JSON.writeValueAsBytes(payload);
+    }
+
     ClientHttpRequestInterceptor deepSeek() {
         return (request, body, next) -> {
-            if ("low".equals(choice.effort())) {
-                // RC2 的原生枚举只有 HIGH/MAX；DeepSeek 的新 low 值使用相同的官方字段。
-                var payload = (ObjectNode) JSON.readTree(body);
-                payload.put("reasoning_effort", "low");
-                body = JSON.writeValueAsBytes(payload);
-            }
+            body = deepSeekRequest(body);
             if (body.length > requestLimit) {
                 throw size();
             }
@@ -191,6 +225,11 @@ final class ModelTransport {
                 byte[] bytes = response.getBody().readNBytes(responseLimit + 1);
                 if (bytes.length > responseLimit) {
                     throw new AgentException("MODEL_RESPONSE_LIMIT", "模型响应超出容量");
+                }
+                // 在有界原文被 SDK 转换前区分字段状态，诊断不持有原文。
+                responseReasoning = classifyReasoning(JSON.readTree(bytes).at("/choices/0/message/reasoning_content"));
+                if (responseReasoning == ReasoningState.INVALID) {
+                    throw AgentModelFailure.missingResponseReasoning(responseReasoning);
                 }
                 var headers = org.springframework.http.HttpHeaders.readOnlyHttpHeaders(response.getHeaders());
                 var code = response.getStatusCode();

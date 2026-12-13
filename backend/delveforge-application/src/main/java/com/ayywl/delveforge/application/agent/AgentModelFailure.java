@@ -7,6 +7,10 @@ public final class AgentModelFailure extends AgentException {
         REASONING_MISSING, CONVERSATION_ROLE_UNSUPPORTED, PROVIDER_CALL_FAILED
     }
 
+    public enum ReasoningState {
+        ABSENT, NULL, INVALID, EMPTY, BLANK, TEXT
+    }
+
     public enum FinishReason {
         LENGTH
     }
@@ -18,16 +22,30 @@ public final class AgentModelFailure extends AgentException {
 
     private final Reason reason;
     private final Response response;
+    private final ReasoningState reasoningState;
 
     public AgentModelFailure(Reason reason) {
         this(reason, null);
     }
 
     public AgentModelFailure(Reason reason, Response response) {
+        this(reason, response, null);
+    }
+
+    public static AgentModelFailure missingResponseReasoning(ReasoningState state) {
+        return new AgentModelFailure(Reason.REASONING_MISSING, null, state);
+    }
+
+    public ReasoningState reasoningState() {
+        return reasoningState;
+    }
+
+    private AgentModelFailure(Reason reason, Response response, ReasoningState reasoningState) {
         super(reason == Reason.PROVIDER_CALL_FAILED ? "MODEL_TRANSPORT" : "MODEL_PROTOCOL",
                 "Agent model failure: " + reason.name());
         this.reason = reason;
         this.response = response;
+        this.reasoningState = reasoningState;
     }
 
     public Reason reason() {
