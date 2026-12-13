@@ -9,7 +9,7 @@ const projectRows = computed(() => {
     const owners = new Map(props.foregrounds?.map(owner => [owner.projectId, owner]))
     return props.projects.map(project => ({ project, owner: owners.get(project.id) }))
 })
-const emit = defineEmits<{ project: [id: string]; conversation: [id: string]; newProject: []; newConversation: []; collapse: [] }>()
+const emit = defineEmits<{ project: [id: string]; conversation: [id: string]; newProject: []; newConversation: []; settings: []; collapse: [] }>()
 </script>
 <template>
     <div class="navigation-content">
@@ -41,6 +41,8 @@ const emit = defineEmits<{ project: [id: string]; conversation: [id: string]; ne
                 </div>
             </div>
         </nav>
-        <div class="nav-bottom"><Icon name="terminal" /><div><strong>本机工作台</strong><small>各项目独立的 Linux 环境</small></div></div>
+        <button type="button" class="nav-bottom" aria-label="设置" @click="emit('settings')">
+            <Icon name="sliders" />设置
+        </button>
     </div>
 </template>

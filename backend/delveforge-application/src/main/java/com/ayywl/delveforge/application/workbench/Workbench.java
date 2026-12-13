@@ -166,6 +166,8 @@ public interface Workbench {
     /** 正数为本次决策采用的搜索批次。首个获准的传输尝试在扣减额度时一并消费。 */
     boolean requestModel(String run, long searchBatch);
 
+    default void modelReturned(String run) {}
+
     default boolean assistant(String run, AgentProtocol.Reply reply) {
         return assistant(run, reply, capabilities(run).remoteTools());
     }

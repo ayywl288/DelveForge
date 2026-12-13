@@ -55,6 +55,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 public final class SqliteWorkbench implements Workbench {
@@ -73,6 +74,8 @@ public final class SqliteWorkbench implements Workbench {
     private final TransactionTemplate reads;
     private final CommittedChanges changes;
     private final PublicTimeline publicTimeline;
+    // 只在当前进程保留已准入但尚未返回的请求。重启后不能推断模型仍在响应。
+    private final Set<String> waitingForModel = ConcurrentHashMap.newKeySet();
     private final Object writes = new Object();
 
     public SqliteWorkbench(DataSource source, ObjectMapper json) {
@@ -854,6 +857,7 @@ public final class SqliteWorkbench implements Workbench {
                             WHERE id=? AND state='RUNNING' AND stop=0 AND requests<allowance
                               AND (?=0 OR mcp_search_through<?)
                             """, searchBatch, id, searchBatch, searchBatch) == 1) {
+                        afterCommit(() -> waitingForModel.add(id));
                         changes.mark(Part.RUN, run(id).conversationId(), id);
                         return true;
                     }
@@ -1690,11 +1694,26 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public List<Map<String, Object>> runs(String conversation) {
-        return jdbc.queryForList(PUBLIC_RUN + " ORDER BY started_at DESC", conversation);
+        var rows = jdbc.queryForList(PUBLIC_RUN + " ORDER BY started_at DESC", conversation);
+        rows.forEach(this::addActivity);
+        return rows;
     }
 
     public Map<String, Object> publicRun(String conversation, String runId) {
-        return jdbc.queryForMap(PUBLIC_RUN + " AND id=?", conversation, runId);
+        var row = jdbc.queryForMap(PUBLIC_RUN + " AND id=?", conversation, runId);
+        addActivity(row);
+        return row;
+    }
+
+    private void addActivity(Map<String, Object> row) {
+        row.put("waitingForModel", "RUNNING".equals(row.get("state")) && waitingForModel.contains(row.get("id")));
+    }
+
+    @Override
+    public void modelReturned(String run) {
+        if (waitingForModel.remove(run)) {
+            changes.mark(Part.RUN, run(run).conversationId(), run);
+        }
     }
 
     @Override

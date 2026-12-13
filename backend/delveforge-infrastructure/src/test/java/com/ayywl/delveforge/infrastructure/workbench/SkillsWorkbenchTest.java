@@ -385,6 +385,16 @@ class SkillsWorkbenchTest {
     }
 
     @Test
+    void modelActivityOnlyLivesBetweenAdmissionAndReturn() {
+        String run = store.receive(chat, "request", "check", 4).runId();
+        assertTrue(store.requestModel(run));
+        assertEquals(true, store.publicRun(chat, run).get("waitingForModel"));
+        assertEquals(false, open(RemoteTools.NONE).runs(chat).getFirst().get("waitingForModel"));
+        store.modelReturned(run);
+        assertEquals(false, store.publicRun(chat, run).get("waitingForModel"));
+    }
+
+    @Test
     void largeCatalogBoundsOnlyAutomaticPromptAndKeepsExplicitSelection() throws IOException {
         for (int i = 0; i < 25; i++) {
             skill(false, "skill-" + i, "");

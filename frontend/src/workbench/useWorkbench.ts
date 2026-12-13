@@ -28,7 +28,7 @@ export function useWorkbench() {
     } })
     const submission = useSubmission(conversationId, accepted)
     const { draft, selectedSkillIds, limit, deliveries, observeAccepted } = submission
-    const exhausted = computed(() => run.value?.state === 'PAUSED' && run.value.requests >= run.value.allowance)
+    const exhausted = computed(() => run.value?.state === 'PAUSED' && run.value.detail === '已达到本任务的模型请求总上限')
     const minLimit = computed(() => run.value?.state === 'PAUSED'
         ? Math.max(run.value.allowance, run.value.requests + (exhausted.value ? 1 : 0)) : 1)
     const validLimit = computed(() => limit.value === '' ? !exhausted.value
@@ -159,7 +159,7 @@ export function useWorkbench() {
         if (!current || current.state === 'rejected' || current.state === 'saved' && !ack) return
         current.state = 'saved'
         problem.value = ''
-        notice.value = ack && !ack.runId ? '消息已保存，等待此对话继续' : '消息已保存'
+        notice.value = ack && !ack.runId ? '等待此对话继续' : ''
     }
     async function sendDelivery(id: string, frozen: ReturnType<typeof submission.freeze>, retry = false) {
         const key = frozen.body.requestId, attempts = retry ? retrying : sending
@@ -199,10 +199,10 @@ export function useWorkbench() {
     }
     function control(op: 'continue' | 'stop' | 'reconcile' | 'cancel-queue') {
         const id = conversationId.value, current = run.value
-        if (!id || (op !== 'continue' && !current) || (op === 'continue' && !validLimit.value)) return
+        if (!id || (op !== 'continue' && !current) || (op === 'continue' && exhausted.value && !validLimit.value)) return
         return action(async () => {
             const path = op === 'continue' ? '/conversations/' + id + '/continue' : '/runs/' + current!.id + '/' + op
-            await request(path, op === 'continue' && typeof limit.value === 'number' ? { requestLimit: limit.value } : {})
+            await request(path, op === 'continue' && exhausted.value && typeof limit.value === 'number' ? { requestLimit: limit.value } : {})
             if (id === conversationId.value) limit.value = ''
         })
     }

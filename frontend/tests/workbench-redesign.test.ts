@@ -172,7 +172,7 @@ it('确认丢失后刷新重试沿用原请求标识，收到成功确认后清�
     expect(ids).toHaveLength(2)
     expect(ids[1]).toBe(ids[0])
     expect(wb.draft.value).toBe('')
-    expect(wb.notice.value).toContain('消息已保存')
+    expect(wb.notice.value).toBe('')
 })
 
 it.each(['ACK 先到', '正式投影先到'])('%s 时确认仅更新投递提示，保持一条已消费输入', async order => {
@@ -277,7 +277,7 @@ it.each(['update', 'snapshot'] as const)('%s 确认受理后，迟到的传输�
     fail(new TypeError('HTTP 连接中断'))
     expect(await original).toBe(true)
     expect(wb.error.value).toBe('')
-    expect(wb.notice.value).toBe('消息已保存')
+    expect(wb.notice.value).toBe('')
     expect(wb.feed.value.messages).toEqual([formal])
     expect(wb.deliveries.value).toEqual([])
     expect([wb.draft.value, wb.selectedSkillIds.value, wb.limit.value]).toEqual(['T', ['user:b'], 33])
@@ -348,7 +348,7 @@ it.each(['update', 'reconnect'] as const)('HTTP 已提示失败时由 %s 确认�
         wb.streams[0]!.frame('update', view)
     }
     expect(wb.error.value).toBe('')
-    expect(wb.notice.value).toBe('消息已保存')
+    expect(wb.notice.value).toBe('')
     expect(wb.feed.value.messages).toEqual([formal])
     expect(wb.deliveries.value).toEqual([])
     expect([wb.draft.value, wb.selectedSkillIds.value, wb.limit.value]).toEqual(['T', ['user:b'], 33])
@@ -382,7 +382,7 @@ it.each([
         expect(await attempts[winner]).toBe(true)
     }
     expect(wb.error.value).toBe('')
-    expect(wb.notice.value).toBe('消息已保存，等待此对话继续')
+    expect(wb.notice.value).toBe('等待此对话继续')
     expect(wb.deliveries.value).toEqual([])
     expect([wb.draft.value, wb.selectedSkillIds.value, wb.limit.value]).toEqual(['T', ['user:b'], 33])
 })
