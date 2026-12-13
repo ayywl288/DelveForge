@@ -247,7 +247,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             @close="panel = ''">
             <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
             <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"
-                @submit="(name, path) => finishForm(createProject(name, path))" />
+                @submit="(name, path, workspace) => finishForm(createProject(name, path, workspace))" />
             <form v-else-if="panel === 'conversation'" class="editor-form" @submit.prevent="formName.trim() && finishForm(createConversation(formName))">
                 <label>对话名称<input v-model="formName" required maxlength="160" autofocus></label>
                 <div class="form-actions"><button type="button" @click="panel = ''">取消</button>

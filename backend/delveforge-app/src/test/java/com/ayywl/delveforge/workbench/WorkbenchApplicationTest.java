@@ -179,7 +179,8 @@ class WorkbenchApplicationTest {
 
     private ServletWebServerApplicationContext start(Path retired) {
         return (ServletWebServerApplicationContext) SpringApplication.run(WorkbenchApplication.class,
-                "--server.port=0", "--delveforge.workbench.directory=" + directory.resolve("workbench"),
+                "--server.port=0", "--delveforge.workbench.workspace=" + directory.resolve("workspace"),
+                "--delveforge.workbench.directory=" + directory.resolve("workbench"),
                 "--delveforge.persistence.database-file=" + retired, "--delveforge.ai.deepseek.api-key=synthetic-test-secret",
                 "--logging.file.name=");
     }

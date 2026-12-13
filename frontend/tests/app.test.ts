@@ -229,3 +229,18 @@ it('非额度暂停只展示原因，保留继续入口', async () => {
     expect(root.querySelector('.resume-limit')).toBeNull()
     expect(root.textContent).toContain('继续此对话')
 })
+
+it('自选工作区和导入源分开提交，不覆盖项目名', async () => {
+    const paths = ['D:\\来源', 'E:\\副本']
+    const { root, fetcher } = mount(url => url.endsWith('/choose-folder') ? { path: paths.shift() } : { id: 'new' })
+    await settle()
+    const form = await openImport(root)
+    for (const picker of form.querySelectorAll<HTMLButtonElement>('.folder-selection button')) {
+        picker.click()
+        await settle()
+    }
+    form.dispatchEvent(new Event('submit'))
+    await settle()
+    const sent = fetcher.mock.calls.find(([url, options]) => url.endsWith('/projects') && options?.method === 'POST')
+    expect(JSON.parse(String(sent?.[1]?.body))).toEqual({ name: '来源', source: 'D:\\来源', workspace: 'E:\\副本' })
+})

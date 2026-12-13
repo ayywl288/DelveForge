@@ -122,9 +122,10 @@ export function useWorkbench() {
         catch (e) { if (scope === conversationId.value) tell(e); return false }
         finally { pending.value = false }
     }
-    function createProject(name: string, source: string) {
+    function createProject(name: string, source: string, workspace = '') {
         return action(async () => {
-            const p = await request<{id: string}>('/projects', { name: name.trim(), source: source.trim() || null })
+            const p = await request<{id: string}>('/projects', { name: name.trim(), source: source.trim() || null,
+                workspace: workspace.trim() || undefined })
             const revision = projectsRevision
             const list = await request<Project[]>('/projects')
             if (!disposed && revision === projectsRevision) projects.value = list

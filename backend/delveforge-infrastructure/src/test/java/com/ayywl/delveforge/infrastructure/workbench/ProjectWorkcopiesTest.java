@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import org.junit.jupiter.api.Test;
@@ -106,6 +107,27 @@ class ProjectWorkcopiesTest {
             assertEquals("main", git(copy, "branch", "--show-current"));
         }
         assertFalse(Files.exists(source.resolve(".git")));
+    }
+
+    @Test
+    void readableWorkcopiesStaySeparateAndDoNotReplaceExistingFolders() throws Exception {
+        Path control = temp.resolve("control");
+        Path base = temp.resolve("独立工作区");
+        var store = org.mockito.Mockito.mock(Workbench.class);
+        var files = new ProjectWorkcopies(control.resolve("projects"), base, store);
+        Path source = Files.createDirectory(temp.resolve("来源"));
+        Files.writeString(source.resolve("note"), "original");
+        String id = UUID.randomUUID().toString();
+        Path first = Path.of(files.prepare(id, "中文 项目", source.toString(), null));
+        assertEquals(base.resolve("中文 项目"), first);
+        Path second = Path.of(files.prepare(UUID.randomUUID().toString(), "中文 项目", null, null));
+        assertEquals(base.resolve("中文 项目 (2)"), second);
+        assertEquals("original", Files.readString(first.resolve("note")));
+        assertFalse(Files.exists(source.resolve(".git")));
+        assertThrows(WorkbenchRejection.class, () -> files.prepare(id, "x", source.toString(), source.toString()));
+        assertThrows(WorkbenchRejection.class, () -> files.prepare(id, "x", null, control.toString()));
+        Path other = Files.createDirectory(temp.resolve("other"));
+        assertEquals(other.resolve("_CON"), Path.of(files.prepare(id, "CON", null, other.toString())));
     }
 
     @Test
