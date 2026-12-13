@@ -8,11 +8,23 @@ DelveForge 是一款运行在 Windows 本机的 Coding Agent 工作台。导入�
 
 ## 在本机启动
 
-准备 Docker Desktop（Linux 容器）、JDK 21、Git、Node.js（`^20.19.0 || >=22.12.0`）和 pnpm 12.9.1。在 Windows PowerShell 中执行：
+准备 Docker Desktop（Linux 容器）、JDK 21、Git、Node.js（`^20.19.0 || >=22.12.0`）和 pnpm 12.9.1。在 Windows PowerShell 中按获取方式启动。
+
+**使用 Git 克隆**
 
 ```powershell
 git clone https://github.com/ayywl288/DelveForge.git
 cd DelveForge
+.\setup-delveforge.ps1
+```
+
+**下载 GitHub ZIP**
+
+先解压到本地目录，在包含 `setup-delveforge.ps1` 的项目根目录打开 PowerShell。ZIP 解压出的脚本可能带有网络来源标记。核对下载来源和以下两个脚本的内容，确认可信后才执行解锁。无需更改全局执行策略。使用 ZIP 也需要安装 Git，以便创建工作副本。
+
+```powershell
+Unblock-File -LiteralPath .\setup-delveforge.ps1
+Unblock-File -LiteralPath .\runtime\workbench\Initialize-Environment.ps1
 .\setup-delveforge.ps1
 ```
 
