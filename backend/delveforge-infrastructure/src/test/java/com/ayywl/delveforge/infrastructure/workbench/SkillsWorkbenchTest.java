@@ -6,6 +6,7 @@ import com.ayywl.delveforge.application.agent.AgentProtocol;
 import com.ayywl.delveforge.application.agent.AgentTokenCounter;
 import com.ayywl.delveforge.application.workbench.ConversationAgent;
 import com.ayywl.delveforge.application.workbench.ConversationContext;
+import com.ayywl.delveforge.application.workbench.SkillSearch;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.Workbench;
@@ -272,6 +273,7 @@ class SkillsWorkbenchTest {
         assertTrue(caps.instructions().contains("[项目 AGENTS.md]\nP"));
         skills.saveUserInstructions("updated");
         Files.delete(source);
+        assertFalse(store.skillCatalog(chat).stream().anyMatch(item -> item.id().equals(winner.id())));
         assertEquals(caps, open(RemoteTools.NONE).capabilities(ack.runId()));
         assertThrows(WorkbenchRejection.class, () -> store.receive(chat, "q2", "T", 8, null, List.of(winner.id())));
         assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM input", Integer.class));
@@ -287,18 +289,23 @@ class SkillsWorkbenchTest {
         for (int i = 0; i < 257; i++) {
             Files.createFile(crowded.resolve("entry" + i));
         }
-        assertThrows(WorkbenchRejection.class, () -> skills.catalog(project, directory.toString()));
+        assertTrue(skills.catalog(project, directory.toString()).stream().anyMatch(s -> s.name().equals("extra")));
     }
 
     @Test
-    void explicitMaterialIsBoundedSeparatelyAndActuallyEvictedBodyCanBeReadAgain() throws Exception {
+    void compactedSelectionRestoresSnapshotAndStillAllowsExplicitReread() throws Exception {
         skill(false, "a", "unique-body-marker");
         Path big = skill(false, "b", "large-body-marker" + "x".repeat(20_000));
         var batch = skills.select(project, directory.toString(), List.of("user:a", "user:b"), store.skillCatalog(chat), counter, 48_000);
         assertTrue(batch.material().contains("user:a"));
         assertTrue(batch.material().contains("user:b"));
         assertTrue(batch.material().contains("通过 Read"));
-        assertFalse(batch.material().contains("body-marker"));
+        assertTrue(batch.material().contains("unique-body-marker"));
+        assertFalse(batch.material().contains("large-body-marker"));
+        skill(false, "c", "small-after-large");
+        var mixed = skills.select(project, directory.toString(), List.of("user:b", "user:c"), store.skillCatalog(chat), counter, 48_000);
+        assertTrue(mixed.material().contains("small-after-large"));
+        assertFalse(mixed.material().contains("large-body-marker"));
         Files.delete(big);
         var ack = store.receive(chat, "q", "exact user words", 8, null, List.of("user:a"));
         var snap = store.next(ack.runId());
@@ -322,7 +329,8 @@ class SkillsWorkbenchTest {
         var retained = store.next(ack.runId());
         assertTrue(retained.context().through() > snap.context().records().getFirst().seq());
         var after = context.build(retained);
-        assertTrue(after.stream().noneMatch(m -> m.text().contains("unique-body-marker")));
+        assertEquals(1, after.stream().filter(m -> m.text().contains("unique-body-marker")).count());
+        assertTrue(store.coveredSkills("different-run", retained.context().through()).isEmpty());
         assertTrue(after.getFirst().text().contains("user:a") && after.getFirst().text().contains("重新 Read"));
         assertTrue(after.stream().anyMatch(m -> "exact user words".equals(m.text())));
         var reread = new AgentProtocol.ToolCall("again", "Read", "{\"path\":\"/opt/delveforge/user-skills/a/SKILL.md\"}");
@@ -414,6 +422,49 @@ class SkillsWorkbenchTest {
     }
 
     @Test
+    void skillSearchUsesHostAdmissionAndTheFrozenDirectory() throws Exception {
+        for (int n = 0; n < 12; n++) {
+            skill(false, "design-" + n, "DO-NOT-EXPOSE");
+        }
+        var ack = store.receive(chat, "search", "search skills", 5, null, null);
+        var caps = store.capabilities(ack.runId());
+        assertTrue(caps.tools().stream().anyMatch(tool -> tool.name().equals("SearchSkills")));
+        skill(false, "latest", "");
+        store.state(ack.runId(), RunState.PAUSED, "fixture");
+        var calls = new AtomicInteger();
+        model = (messages, tools) -> {
+            if (calls.incrementAndGet() == 1) {
+                return new AgentProtocol.Reply("", List.of(
+                        new AgentProtocol.ToolCall("s1", "SearchSkills", "{\"query\":\"documentation\",\"offset\":10}")), 1L);
+            }
+            var text = messages.getLast().text();
+            assertTrue(text.contains("design-9") && text.contains("MATCHED"));
+            assertFalse(text.contains("latest") || text.contains("DO-NOT-EXPOSE"));
+            return new AgentProtocol.Reply("done", List.of(), 1L);
+        };
+        try (var agent = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")),
+                new WorkbenchIntegrationTest.Guest(), models, json, 5)) {
+            agent.start(chat);
+            await(() -> store.run(ack.runId()).state() == RunState.COMPLETED);
+        }
+        assertEquals("HOST", jdbc.queryForObject("SELECT executor FROM invocation WHERE name='SearchSkills'", String.class));
+    }
+
+    @Test
+    void tooManyDirectoryEntriesDoNotBlockOrdinaryMessages() throws IOException {
+        Path dir = Files.createDirectories(root.resolve("user/skills"));
+        for (int n = 0; n < 4097; n++) {
+            Files.createFile(dir.resolve("entry" + n));
+        }
+        var run = store.receive(chat, "q", "normal", 4, null, List.of()).runId();
+        var caps = store.capabilities(run);
+        var page = SkillSearch.find(caps, json.readTree("{}"));
+        assertFalse(page.catalogComplete());
+        assertEquals("INCOMPLETE", page.status());
+        assertThrows(WorkbenchRejection.class, () -> store.receive(chat, "b", "bad", 4, null, List.of("user:missing")));
+    }
+
+    @Test
     void largeCatalogBoundsOnlyAutomaticPromptAndKeepsExplicitSelection() throws IOException {
         for (int i = 0; i < 25; i++) {
             skill(false, "skill-" + i, "");
@@ -424,6 +475,22 @@ class SkillsWorkbenchTest {
         String preview = frozen.catalogText(counter, budget.usableInputTokens());
         assertTrue(RunCapabilities.materialTokens(counter, preview) <= budget.usableInputTokens() / 50);
         assertFalse(preview.contains("user:zzz"));
+        assertTrue(preview.contains("zzz") && preview.contains("SearchSkills"));
+        String searchOnly = frozen.catalogText(counter, 5000);
+        assertTrue(searchOnly.contains("SearchSkills") && !searchOnly.contains("skill-0"));
+        var page = SkillSearch.find(frozen, json.readTree("{\"query\":\"zzz\"}"));
+        assertEquals("zzz", page.skills().getFirst().name());
+        assertTrue(page.catalogComplete());
+        var first = SkillSearch.find(frozen, json.readTree("{}"));
+        assertEquals(10, first.next());
+        assertTrue(first.hasMore());
+        var last = SkillSearch.find(frozen, json.readTree("{\"offset\":20}"));
+        assertFalse(last.hasMore());
+        assertEquals("zzz", last.skills().getLast().name());
+        assertEquals("NO_MATCH", SkillSearch.find(frozen, json.readTree("{\"query\":\"absent\"}")).status());
+        for (String invalid : List.of("null", "[]", "{\"offset\":-1}", "{\"unknown\":true}", "{\"query\":3}")) {
+            assertThrows(IllegalArgumentException.class, () -> SkillSearch.find(frozen, json.readTree(invalid)));
+        }
         skill(false, "new", "later");
         assertEquals(26, store.skillCatalog(chat).size());
         assertEquals(run, store.receive(chat, "q2", "more", 4, null, List.of("user:zzz")).runId());

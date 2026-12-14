@@ -58,6 +58,9 @@ public final class McpToolSelection {
             return all;
         }
         var definitions = new ArrayList<>(ConversationContext.TOOLS);
+        if (all.tools().contains(SkillSearch.TOOL)) {
+            definitions.add(SkillSearch.TOOL);
+        }
         var diagnostics = new ArrayList<>(all.diagnostics());
         boolean search = fits(List.of(SEARCH));
         if (search) {

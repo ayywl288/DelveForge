@@ -11,6 +11,7 @@ import com.ayywl.delveforge.application.workbench.ExternalAction.State;
 import com.ayywl.delveforge.application.workbench.ExecutionEnvironment;
 import com.ayywl.delveforge.application.workbench.McpApprovalSessions;
 import com.ayywl.delveforge.application.workbench.McpToolSelection;
+import com.ayywl.delveforge.application.workbench.SkillSearch;
 import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RemoteTools.SessionPermit;
 import com.ayywl.delveforge.application.workbench.RemoteTools.SessionScope;
@@ -422,8 +423,14 @@ public final class SqliteWorkbench implements Workbench {
         String run = activeRun(conversation);
         if (run != null) {
             RunCapabilities frozen = capabilities(run);
-            return new SkillCatalog(frozen.catalog(), frozen.diagnostics().stream()
-                    .filter(diagnostic -> !diagnostic.id().startsWith("mcp:")).toList());
+            if (skills == null) {
+                return new SkillCatalog(List.of(), List.of());
+            }
+            var live = skills.inspectCatalog(project, workcopy(project));
+            var allowed = frozen.catalog().stream().map(RunCapabilities.Skill::id)
+                    .collect(java.util.stream.Collectors.toSet());
+            return new SkillCatalog(live.skills().stream().filter(s -> allowed.contains(s.id())).toList(),
+                    live.diagnostics());
         }
         return skills == null ? new SkillCatalog(List.of(), List.of()) : skills.inspectCatalog(project, workcopy(project));
     }
@@ -961,7 +968,7 @@ public final class SqliteWorkbench implements Workbench {
                                 call.name(),
                                 call.arguments(),
                                 remoteNames.contains(call.name()) ? "MCP" :
-                                        Set.of("Lookup", "Preview", McpToolSelection.NAME).contains(call.name())
+                                        Set.of("Lookup", "Preview", McpToolSelection.NAME, SkillSearch.NAME).contains(call.name())
                                                 ? "HOST" : "CONTAINER");
                     }
                     if (reply.calls().isEmpty()) {
@@ -1468,6 +1475,20 @@ public final class SqliteWorkbench implements Workbench {
                 err.toString(StandardCharsets.UTF_8),
                 total[0],
                 total[0] != out.size() + err.size());
+    }
+
+    @Override
+    public List<String> coveredSkills(String run, long through) {
+        // 同一 Skill 在更新的消息中已被选择时，不再补入旧版本。旧的混合批次整批跳过。
+        return jdbc.queryForList("""
+                SELECT r.skill_material FROM record r JOIN input i ON i.record_seq=r.seq
+                WHERE r.run_id=? AND r.seq<=? AND r.role='user' AND r.skill_material<>''
+                AND NOT EXISTS (
+                    SELECT 1 FROM record newer JOIN input j ON j.record_seq=newer.seq,
+                        json_each(j.selected_skill_ids) b JOIN json_each(i.selected_skill_ids) a ON a.value=b.value
+                    WHERE newer.run_id=r.run_id AND newer.seq>r.seq AND newer.skill_material<>'')
+                ORDER BY r.seq DESC LIMIT 8
+                """, String.class, run, through);
     }
 
     private List<String> skillRefs(String run) {

@@ -428,6 +428,20 @@ public final class ConversationAgent implements AutoCloseable {
             return true;
         }
         try {
+            if (call.name().equals(SkillSearch.NAME)) {
+                if (call.arguments().length() > 1024 || !store.admitHost(call)) {
+                    skip(call, "搜索参数过长或任务已改变，未执行");
+                    return true;
+                }
+                try {
+                    var page = SkillSearch.find(capabilities, mcpArguments.readTree(call.arguments()));
+                    store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED",
+                            "value", page)), null, false);
+                } catch (IllegalArgumentException | JsonProcessingException invalid) {
+                    hostFailure(call, "请使用至多 128 字的 query 和有效的 offset");
+                }
+                return true;
+            }
             if (call.name().equals(McpToolSelection.NAME)) {
                 search(call, capabilities);
                 return true;
@@ -816,7 +830,7 @@ public final class ConversationAgent implements AutoCloseable {
     private void interrupted(Workbench.Call call) {
         if (call.state().equals("ADMITTED") && call.executor().equals("MCP")) {
             hostFailure(call, "已准入的远端调用中断，结果未知，未重新执行");
-        } else if (call.state().equals("ADMITTED") && call.name().equals("Lookup")) {
+        } else if (call.state().equals("ADMITTED") && Set.of("Lookup", SkillSearch.NAME).contains(call.name())) {
             // 宿主退出后读取不可能仍在运行；未保存的页面不重新查询，也不推断查询结果。
             hostFailure(call, "宿主查询中断，结果未保存");
         } else {

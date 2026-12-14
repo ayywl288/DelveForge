@@ -69,7 +69,11 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
     public static RunCapabilities freeze(String instructions, SkillCatalog skills, RemoteTools.Discovery remote) {
         var diagnostics = new ArrayList<>(remote.diagnostics());
         diagnostics.addAll(skills.diagnostics());
-        return new RunCapabilities(instructions, skills.skills(), remote.tools(), effectiveTools(remote.tools()),
+        var definitions = new ArrayList<>(effectiveTools(remote.tools()));
+        if (!skills.skills().isEmpty() || skills.diagnostics().stream().anyMatch(d -> d.id().startsWith("scan:"))) {
+            definitions.add(SkillSearch.TOOL);
+        }
+        return new RunCapabilities(instructions, skills.skills(), remote.tools(), definitions,
                 diagnostics, Map.of());
     }
 
@@ -79,6 +83,9 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
 
     public RunCapabilities withRoutes(List<RemoteTool> routes) {
         var definitions = new ArrayList<>(effectiveTools(routes));
+        if (tools.contains(SkillSearch.TOOL)) {
+            definitions.add(SkillSearch.TOOL);
+        }
         if (searchable()) {
             definitions.add(McpToolSelection.SEARCH);
         }
@@ -97,43 +104,20 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
             return "";
         }
         long limit = Math.min(inputBudget / 50, 4000);
-        String full = catalogText(catalog.size(), false);
-        if (materialTokens(counter, full) <= limit) {
-            return full;
+        StringBuilder names = new StringBuilder("\n可用 Skills 名称。用 SearchSkills 查完整说明与路径，再按需 Read。\n");
+        StringBuilder full = new StringBuilder("\n可用 Skills（按需 Read 相应 SKILL.md，关联文件以其目录为准）：\n");
+        for (Skill skill : catalog) {
+            names.append(skill.name()).append('\n');
+            full.append(skill.id()).append(" | ").append(skill.description()).append(" | ").append(skill.path()).append('\n');
         }
-        int low = 0;
-        int high = catalog.size();
-        String best = "";
-        while (low <= high) {
-            int count = (low + high) >>> 1;
-            String candidate = catalogText(count, true);
-            if (materialTokens(counter, candidate) <= limit) {
-                best = candidate;
-                low = count + 1;
-            } else {
-                high = count - 1;
-            }
+        if (materialTokens(counter, full.toString()) <= limit) {
+            return full.toString();
         }
-        return best;
-    }
-
-    private String catalogText(int count, boolean compact) {
-        if (catalog.isEmpty()) {
-            return "";
+        if (materialTokens(counter, names.toString()) <= limit) {
+            return names.toString();
         }
-        var text = new StringBuilder("\n可用 Skills（按需 Read 相应 SKILL.md，将引用和脚本的相对路径拼到该文件所在目录）：\n");
-        if (compact) {
-            text.append("目录已精简，显式选择以消息中的资料为准。\n");
-        }
-        for (Skill skill : catalog.subList(0, count)) {
-            String description = skill.description();
-            if (compact && description.codePointCount(0, description.length()) > 80) {
-                description = description.substring(0, description.offsetByCodePoints(0, 80)) + "…";
-            }
-            text.append(skill.id()).append(" | ").append(description)
-                    .append(" | ").append(skill.path()).append('\n');
-        }
-        return text.toString();
+        String hint = "\nSkills 目录较大，按任务需要用 SearchSkills 检索，不必遍历全部页。\n";
+        return materialTokens(counter, hint) <= limit ? hint : "";
     }
 
     public String diagnosticText() {
@@ -164,7 +148,7 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
             }
             unique.add(id);
             if (unique.size() > 512) {
-                throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "选择数量超过两个 Skills 根目录的容量");
+                throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "每条消息最多选择 512 个 Skills");
             }
         }
         return List.copyOf(unique);

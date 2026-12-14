@@ -188,7 +188,7 @@ public final class ConversationContext {
                 }
             }
             text.append("\n当前任务已选用或读取的 Skills：").append(String.join(", ", refs))
-                    .append("。若本次视图缺少相关完整正文，请在继续依赖它的步骤前按目录路径重新 Read，"
+                    .append("。已附完整正文时直接遵循，无需重复读取。若本次视图缺少相关完整正文，请在继续依赖它的步骤前按目录路径重新 Read，"
                             + "根据 next/eof 续读。此前读过一页并不表示已读完。\n");
         }
         if (through > 0) {
@@ -198,6 +198,31 @@ public final class ConversationContext {
             text.append("\n最近未逐字重放的历史用户消息 [#").append(originals.newestOmitted()).append("]。");
         }
         return Message.text("system", text.toString());
+    }
+
+    private List<Message> restoreSkills(Run run, Context ctx, Message system, Originals originals,
+            List<Message> current, long before) {
+        if (ctx.through() == 0 || ctx.skillRefs().isEmpty()) {
+            return current;
+        }
+        long allowance = Math.min(16_000, budget.usableInputTokens() / 10);
+        var restored = new ArrayList<Message>();
+        for (String material : store.coveredSkills(run.id(), ctx.through())) {
+            if (material.isBlank() || RunCapabilities.materialTokens(counter, material) > allowance) {
+                continue;
+            }
+            restored.addFirst(Message.text("user", material));
+            var prefix = new ArrayList<>(originals.messages());
+            prefix.addAll(restored);
+            var candidate = retention.view(system, prefix, ctx.records());
+            long size = retention.count(candidate);
+            if (size >= budget.triggerTokens() || size - before > allowance) {
+                restored.removeFirst();
+            } else {
+                current = candidate;
+            }
+        }
+        return current;
     }
 
     public List<Message> build(Workbench.Snapshot snapshot) {
@@ -213,7 +238,7 @@ public final class ConversationContext {
         var current = retention.view(system, originals.messages(), records);
         long before = retention.count(current);
         if (before < budget.triggerTokens()) {
-            return current;
+            return restoreSkills(run, ctx, system, originals, current, before);
         }
 
         int unanswered = ConversationRetention.firstUnanswered(records);

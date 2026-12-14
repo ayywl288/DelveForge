@@ -56,6 +56,16 @@ public final class CapabilityController {
         return store.skillStatus(id);
     }
 
+    @GetMapping("/skills/status")
+    public SkillCatalog userSkills() {
+        return skills.inspectCatalog(null, null);
+    }
+
+    @GetMapping("/projects/{id}/skills/status")
+    public SkillCatalog projectSkills(@PathVariable String id) {
+        return skills.inspectCatalog(id, store.workcopy(id));
+    }
+
     @GetMapping("/skills/directory")
     public Map<String, String> userDirectory() {
         return Map.of("path", skills.directory(null, null, false));
