@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { request, type Project } from './api'
+import { request, type Project, type SkillStatus } from './api'
 
 const props = defineProps<{ project?: Project }>()
 const globalPath = ref('')
@@ -24,7 +24,20 @@ async function load(prefix?: string) {
         busy.value = false
     }
 }
-onMounted(() => load())
+const issues = ref<SkillStatus['diagnostics']>([])
+const checking = ref(false)
+async function check() {
+    checking.value = true
+    const prefix = props.project?.state === 'READY' ? '/projects/' + props.project.id : ''
+    try {
+        issues.value = (await request<SkillStatus>(prefix + '/skills/status')).diagnostics ?? []
+    } catch {
+        issues.value = [{ id: 'skills', detail: '暂时无法检查目录' }]
+    } finally {
+        checking.value = false
+    }
+}
+onMounted(async () => { await load(); await check() })
 </script>
 <template>
     <p>每个 Skill 使用一个同名文件夹。项目中的同名 Skill 优先。目录更改从下次任务起生效。</p>
@@ -45,6 +58,10 @@ name: review
 description: 检查代码改动
 ---
 阅读改动，按严重程度列出问题并标注文件和行号。</pre>
+    <button type="button" :disabled="checking" @click="check">{{ checking ? '正在检查…' : '重新检查目录' }}</button>
+    <ul v-if="issues.length" aria-label="Skills 目录问题">
+        <li v-for="issue in issues" :key="issue.id"><code>{{ issue.id.split(':').pop() }}</code> · {{ issue.detail }}</li>
+    </ul>
 </template>
 <style scoped>
 .skill-location {

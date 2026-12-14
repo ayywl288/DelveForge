@@ -492,7 +492,10 @@ async def verify(chromium, evidence):
                             await expect(page.locator(".conversation-node").first).to_be_visible()
                             for width in (1280, 390, 320):
                                 await page.set_viewport_size({"width": width, "height": 850})
-                                assert await page.locator(".composer-tools").evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+                                await page.wait_for_function("""() => {
+                                    const el = document.querySelector('.composer-tools')
+                                    return el && el.scrollWidth <= el.clientWidth + 1
+                                }""", timeout=3000)
                                 await page.locator(".workspace-btn").click()
                                 inspector = page.locator(".inspector")
                                 await expect(inspector.get_by_text("本机预览", exact=True)).to_be_visible()

@@ -106,6 +106,9 @@ export function projectRelativePath(path: string, projectId: string) {
 }
 
 export function toolTarget(row: ToolActivity, projectId: string) {
+    if (row.name === 'SearchSkills') {
+        return String(row.values.query || '浏览目录') + (row.values.offset ? ' · ' + row.values.offset : '')
+    }
     if (row.name === 'Lookup') {
         return [row.values.kind, row.values.ref].filter(value => typeof value === 'string').join(' · ')
     }

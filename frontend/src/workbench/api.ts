@@ -2,6 +2,10 @@ export interface Project { id: string; name: string; workcopy: string | null; st
 export interface Conversation { id: string; title: string; project_id: string }
 export interface Run { waitingForModel?: boolean; id: string; started_at?: string; state: string; detail: string | null; requests: number; allowance: number; tokens: number }
 export interface SelectedSkill { id: string; name: string; scope: string }
+export interface SkillStatus {
+    skills: CatalogSkill[]
+    diagnostics: { id: string; detail: string }[]
+}
 export interface CatalogSkill extends SelectedSkill { description: string; path: string }
 export interface Message { requestId?: string | null; messageId?: string; assistant_seq?: number | null; selectedSkills?: SelectedSkill[]; seq: number; run_id?: string | null; role: string; text: string | null; calls: string; tool_name: string | null; provider_id: string | null; recorded_at: string }
 export interface ActiveTool {

@@ -321,6 +321,28 @@ async def recovery_layout(browser, url, session, workbench):
     skill.write_text(f"---\nname: {name}\ndescription: layout fixture\n---\n", encoding="utf-8")
     context, page = await browser_page(browser, url, project, chat)
     try:
+        picker = page.locator(".skill-picker > summary")
+        await picker.click()
+        checkbox = page.get_by_role("checkbox", name=name, exact=False)
+        await checkbox.check()
+        await picker.click()
+        await page.locator("#task").fill("保留草稿")
+        saved = skill.read_bytes()
+        skill.unlink()
+        async with page.expect_response(f"**/conversations/{chat}/messages") as rejected:
+            await page.locator(".send-btn").click()
+        assert (await rejected.value).status == 400
+        await expect(page.locator("#task")).to_have_value("保留草稿")
+        remove = page.get_by_role("button", name=f"移除 {name}")
+        await expect(remove).to_be_visible()
+        await expect(checkbox).to_have_count(0)
+        skill.write_bytes(saved)
+        await page.get_by_role("button", name="重新检查", exact=True).click()
+        await expect(checkbox).to_be_checked()
+        await checkbox.uncheck()
+        await picker.click()
+        await expect(page.locator("#task")).to_have_value("保留草稿")
+        print("PASS deleted Skill rejected, draft preserved, restored Skill rechecked", flush=True)
         await page.route(f"**/conversations/{chat}/messages",
                          lambda route: route.fulfill(status=504, json={"message": "fixture timeout"}))
         picker = page.locator(".skill-picker > summary")

@@ -223,7 +223,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" v-model:selected="selectedSkillIds"
                             :deliveries="deliveries" :retrying="retrying" :conversation="conversationId" @retry="retry" :run="run" :active="active"
                             :pending="pending" :loading="loading" :exhausted="exhausted" :min-limit="minLimit" :valid-limit="validLimit"
-                            :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice"
+                            :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice" :submission-error="error"
                             :approval-pending="approvalPending"
                             @send="send" @control="control" @return-to-run="backToRun">
                             <template #models>

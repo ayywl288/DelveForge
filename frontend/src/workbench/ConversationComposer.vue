@@ -5,7 +5,7 @@ import type { Run } from './api'
 import SkillPicker from './SkillPicker.vue'
 const props = defineProps<{ conversation: string; retrying?: ReadonlySet<string>; deliveries: { requestId: string; text: string; selectedSkillIds: string[] }[]; run?: Run; active: boolean; pending: boolean; loading: boolean; exhausted: boolean;
     minLimit: number; validLimit: boolean; queued: boolean; away: boolean; defaultLimit?: number; notice: string;
-    approvalPending?: boolean }>()
+    submissionError?: string; approvalPending?: boolean }>()
 const selected = defineModel<string[]>('selected', { required: true })
 const draft = defineModel<string>({ required: true })
 const limit = defineModel<number | ''>('limit', { required: true })
@@ -81,7 +81,7 @@ defineExpose({ focus })
                     <summary title="任务额度"><Icon name="sliders" /><span>任务额度</span></summary>
                     <label>任务请求总上限<input v-model.number="limit" type="number" min="1" max="10000" :placeholder="String(defaultLimit ?? '')"><small>1 至 10,000 次请求</small></label>
                 </details>
-                <SkillPicker :key="conversation" :conversation="conversation" v-model="selected"
+                <SkillPicker :key="conversation" :submission-error="submissionError" :conversation="conversation" v-model="selected"
                     name="composer-menu" @pointerenter="cancelClose" @pointerleave="leaveMenu" />
                 <span class="shortcut">Ctrl / ⌘ + Enter</span>
                 <slot name="models" />
