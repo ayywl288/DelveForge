@@ -331,7 +331,9 @@ class ExternalApprovalWorkbenchTest {
         assertTrue(requests.getFirst().stream().anyMatch(spec -> spec.name().equals("search_mcp_tools")));
         assertFalse(requests.getFirst().contains(expected));
         assertTrue(requests.get(1).contains(expected));
-        assertTrue(json.readTree(replies.get(1).text()).path("notStarted").asBoolean());
+        var skipped = json.readTree(replies.get(1).text());
+        assertTrue(skipped.path("notStarted").asBoolean());
+        assertTrue(skipped.path("detail").asText().contains("search_mcp_tools"));
         var jdbc = new JdbcTemplate(database);
         String result = jdbc.queryForObject("SELECT result FROM invocation WHERE provider_id='search'", String.class);
         assertEquals(expected.name(), json.readTree(result).at("/value/0/id").asText());

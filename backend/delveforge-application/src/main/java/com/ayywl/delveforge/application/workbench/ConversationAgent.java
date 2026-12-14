@@ -412,7 +412,11 @@ public final class ConversationAgent implements AutoCloseable {
         }
         var capabilities = store.decisionCapabilities(run.id(), call.id());
         if (capabilities.tools().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
-            skip(call, "本任务未登记此工具，调用未开始");
+            boolean canSearch = capabilities.searchable() && call.name().startsWith("mcp_");
+            skip(call, canSearch
+                    ? "本轮未提供此 MCP 工具，调用未开始。请用 search_mcp_tools 按具体工具名重新搜索，"
+                            + "仅在下一轮实际提供该工具定义时调用。搜索结果不会让工具在后续各轮持续可用。"
+                    : "本任务未登记此工具，调用未开始");
             return true;
         }
         try {
