@@ -5,6 +5,7 @@
 """
 import argparse
 import asyncio
+import re
 import contextlib
 import json
 import os
@@ -423,7 +424,7 @@ async def mcp_settings_and_approval(browser, url, session, loop, db):
         await picker.click()
         await page.locator(".skill-options details > summary").click()
         await expect(page.get_by_text("user:broken", exact=False)).to_be_visible()
-        await expect(page.get_by_role("checkbox", name="a · 用户", exact=False)).to_be_visible()
+        await expect(page.get_by_role("checkbox", name=re.compile(r"^a\s"))).to_be_visible()
         await picker.click()
 
         await page.locator("#task").fill("fixture-multi!")

@@ -312,6 +312,7 @@ async def verify_session(page, db, chat, dcr, public, oauth, evidence):
     await session.press("Enter")
     result = await completed(page, db, chat, previous)
     assert "fixture item dcr" in json.dumps(result)
+    await capture(page, evidence, "workbench-history", page.locator(".desk"))
 
     previous = await propose(page, db, chat, dcr, "write_fixture")
     await completed(page, db, chat, previous)
@@ -423,7 +424,8 @@ async def verify(chromium, evidence):
     ui = f"http://127.0.0.1:{ui_port}"
     evidence.mkdir(parents=True, exist_ok=True)
     env = child_environment()
-    with tempfile.TemporaryDirectory(prefix="oauth-run-", dir=evidence) as temp:
+    with (tempfile.TemporaryDirectory(prefix="oauth-run-", dir=evidence) as temp,
+          tempfile.TemporaryDirectory(prefix="copies-") as copies):
         root = Path(temp)
         db = root / "control.db"
         async with ClientSession() as session:
@@ -447,6 +449,7 @@ async def verify(chromium, evidence):
                          "com.ayywl.delveforge.infrastructure.workbench.BrowserIntegrationFixture",
                          f"--fixture.port={fixture_port}", f"--server.port={backend_port}",
                          f"--delveforge.workbench.ui-port={ui_port}", f"--delveforge.workbench.directory={root}",
+                         f"--delveforge.workbench.workspace={copies}",
                          "--logging.file.name="]
             with (root / "java.log").open("w+b") as java_log, (root / "vite.log").open("w+b") as vite_log:
                 java = await start_process(java_args, ROOT, env, java_log, asyncio.subprocess.PIPE)
@@ -481,6 +484,29 @@ async def verify(chromium, evidence):
                             await expect(budget.locator("summary")).to_be_focused()
                             await expect(budget.locator("input")).not_to_be_visible()
                             await page.locator("#task").fill("未发送的测试草稿")
+                            await capture(page, evidence, "workbench", page.locator(".desk"))
+                            search = page.get_by_role("searchbox")
+                            await search.fill("no-matching-project")
+                            await expect(page.locator(".project-node")).to_have_count(0)
+                            await search.press("Escape")
+                            await expect(page.locator(".conversation-node").first).to_be_visible()
+                            for width in (1280, 390, 320):
+                                await page.set_viewport_size({"width": width, "height": 850})
+                                assert await page.locator(".composer-tools").evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+                                await page.locator(".workspace-btn").click()
+                                inspector = page.locator(".inspector")
+                                await expect(inspector.get_by_text("本机预览", exact=True)).to_be_visible()
+                                assert await inspector.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+                                await page.screenshot(path=evidence / f"inspection-{width}.png")
+                                if width < 1160:
+                                    await page.keyboard.press("Escape")
+                                else:
+                                    await inspector.get_by_role("button", name="关闭工作区").click()
+                                await expect(inspector).to_have_count(0)
+                                await expect(page.locator("#task")).to_have_value("未发送的测试草稿")
+                                await expect(page.locator(".workspace-btn")).to_be_focused()
+                            await page.set_viewport_size({"width": 1280, "height": 850})
+                            print("PASS navigation filter and workspace, desktop/mobile draft and focus", flush=True)
                             dialog = await settings(page, "用户偏好")
                             await expect(dialog.get_by_label("用户 AGENTS.md")).to_be_visible()
                             dialog = await settings(page, "模型与用量")

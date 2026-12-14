@@ -70,6 +70,24 @@ const narrow = ref(media.matches), expanded = ref(true), mobileNav = ref(false)
 const setWidth = () => { narrow.value = media.matches; mobileNav.value = false }
 onMounted(() => media.addEventListener('change', setWidth))
 onUnmounted(() => media.removeEventListener('change', setWidth))
+const inspector = ref(false)
+const inspectButton = ref<HTMLButtonElement>()
+const dockMedia = window.matchMedia('(min-width: 1160px)')
+const docked = ref(dockMedia.matches)
+function resizeInspector() {
+    docked.value = dockMedia.matches
+    inspector.value = false
+}
+onMounted(() => dockMedia.addEventListener('change', resizeInspector))
+onUnmounted(() => dockMedia.removeEventListener('change', resizeInspector))
+function closeInspector() {
+    inspector.value = false
+    nextTick(() => inspectButton.value?.focus())
+}
+watch(projectId, () => { inspector.value = false })
+function openFolder() {
+    action(() => request<void>('/projects/' + projectId.value + '/open', {}))
+}
 const categories = {
     preferences: '用户偏好', model: '模型与用量', skills: 'Skills', mcp: 'MCP 服务', workspace: '工作副本',
 } as const
@@ -152,7 +170,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
     collapse: () => { expanded.value = false; nextTick(() => navToggle.value?.focus()) } }
 </script>
 <template>
-    <div class="workbench" :class="{ 'with-rail': expanded && !narrow }">
+    <div class="workbench" :class="{ 'with-rail': expanded && !narrow, inspecting: inspector && docked && project }">
         <aside v-if="expanded && !narrow" ref="rail" class="rail"><WorkbenchNavigation v-bind="navProps" v-on="navEvents" /></aside>
         <main class="desk">
             <header class="topbar"><div class="breadcrumbs">
@@ -165,6 +183,12 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             <div class="top-actions">
                 <span v-if="run" class="state-chip" :data-state="run.state" role="status"><i aria-hidden="true" />{{ stateText[run.state] || run.state }}</span>
                 <AppearanceSwitcher />
+                <button v-if="project" ref="inspectButton" type="button" class="workspace-btn"
+                    aria-label="工作区" title="工作副本、文件写入和本机预览" :aria-expanded="inspector"
+                    @click="inspector = !inspector">
+                    <Icon name="inspector" /><span>工作区</span>
+                    <span v-if="changes.length" class="count" :title="changes.length + ' 次文件写入'">{{ changes.length }}</span>
+                </button>
             </div></header>
             <div v-if="error && !panel && !settingsCategory" class="error-banner" role="alert">{{ error }}<button class="icon-btn" aria-label="关闭提示" @click="error = ''"><Icon name="close" /></button></div>
             <p v-if="reconnecting" class="muted" role="status">正在重新连接对话…</p>
@@ -214,6 +238,16 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                 </div>
             </template>
         </main>
+        <component v-if="project && inspector" :is="docked ? 'aside' : WorkbenchDialog"
+            class="inspector" aria-label="工作区" title="工作区" @close="closeInspector" @keydown.esc="closeInspector">
+            <header v-if="docked"><h2>工作区</h2>
+                <button class="icon-btn" aria-label="关闭工作区" @click="closeInspector"><Icon name="close" /></button>
+            </header>
+            <div class="inspection-content" tabindex="0" :key="conversationId">
+                <WorkbenchDetails mode="workspace" compact :project="project" :changes="changes"
+                    :previews="links" :pending="pending" @open="openFolder" />
+            </div>
+        </component>
         <WorkbenchDialog v-if="narrow && mobileNav" title="项目与对话" drawer class="navigation-dialog" @close="closeNavigation">
             <WorkbenchNavigation v-bind="navProps" mobile v-on="navEvents" />
         </WorkbenchDialog>
@@ -239,7 +273,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                     <WorkbenchDetails v-if="settingsCategory === 'model' || settingsCategory === 'workspace'"
                         :mode="settingsCategory" :project="project" :environment-revision="environmentRevision"
                         :changes="changes" :previews="links" :settings="conversationSettings" :run="run"
-                        :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />
+                        :pending="pending" @open="openFolder" />
                 </div>
             </div>
         </WorkbenchDialog>

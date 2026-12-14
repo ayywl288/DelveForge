@@ -78,7 +78,7 @@ defineExpose({ focus })
             <div ref="tools" class="composer-tools" @keydown.esc="closeMenu()" @focusin="closeMenu">
                 <details v-if="!active && !queued && run?.state !== 'PAUSED'" class="budget-menu"
                     name="composer-menu" @pointerenter="cancelClose" @pointerleave="leaveMenu">
-                    <summary><Icon name="sliders" />任务额度</summary>
+                    <summary title="任务额度"><Icon name="sliders" /><span>任务额度</span></summary>
                     <label>任务请求总上限<input v-model.number="limit" type="number" min="1" max="10000" :placeholder="String(defaultLimit ?? '')"><small>1 至 10,000 次请求</small></label>
                 </details>
                 <SkillPicker :key="conversation" :conversation="conversation" v-model="selected"
