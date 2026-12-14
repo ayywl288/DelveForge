@@ -145,7 +145,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         var store = database == null ? null : new McpOAuthStore(database, json, environment);
         Duration oauthTimeout = requestTimeout.compareTo(Duration.ofSeconds(5)) < 0
                 ? requestTimeout : Duration.ofSeconds(5);
-        protocol = new McpOAuthProtocol(json, oauthTimeout);
+        protocol = new McpOAuthProtocol(json, oauthTimeout, environment.apply("DELVEFORGE_MCP_CLIENT_METADATA"));
         oauth = new McpOAuthCredentials(configuration, store, protocol, clock);
         credentials = new McpCredentialSource(configuration, oauth);
         this.json = json.copy().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
@@ -196,7 +196,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
         }
         String id = slug(endpoint.getHost(), 25) + "-"
                 + McpConfiguration.digest(endpoint.toString()).substring(0, 10);
-        var oauthSettings = new McpConnectionSettings.OAuth(McpConnectionSettings.Registration.DYNAMIC,
+        var oauthSettings = new McpConnectionSettings.OAuth(McpConnectionSettings.Registration.AUTO,
                 null, selectedIssuer, List.of(), "127.0.0.1");
         var settings = new McpConnectionSettings(id, true, endpoint, allowLoopbackHttp,
                 McpConnectionSettings.Authentication.OAUTH, null, Map.of(), oauthSettings);
@@ -228,7 +228,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
                 return new QuickConnection(null, candidates, server.endpoint());
             }
         }
-        var metadata = protocol.discover(server, resource, selectedIssuer);
+        var metadata = protocol.discover(server, resource, selectedIssuer, callbackPort);
         URI redirect = oauth.beginDiscovered(server, callbackPort, draftRevision, metadata);
         return new QuickConnection(redirect, List.of(), server.endpoint());
     }
@@ -272,7 +272,7 @@ public final class McpClientManager implements RemoteTools, AutoCloseable {
     }
 
     private static boolean automaticOAuth(McpConnectionSettings.OAuth settings) {
-        return settings.registration() == McpConnectionSettings.Registration.DYNAMIC
+        return settings.registration() != McpConnectionSettings.Registration.PRE_REGISTERED
                 && settings.issuer() == null && settings.scopes().isEmpty();
     }
 

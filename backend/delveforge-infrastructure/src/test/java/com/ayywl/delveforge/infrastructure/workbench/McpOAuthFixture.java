@@ -73,6 +73,8 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile boolean revoked;
         volatile boolean forbidden;
         volatile UnaryOperator<ObjectNode> registrationResponse = UnaryOperator.identity();
+        volatile boolean supportsDocument;
+        volatile String expectedClientId;
         volatile String metadataMode = "";
         volatile String refreshMode = "";
         volatile String tokenMode = "";
@@ -98,7 +100,7 @@ final class McpOAuthFixture implements AutoCloseable {
         }
 
         String clientId() {
-            return "client-" + id;
+            return expectedClientId == null ? "client-" + id : expectedClientId;
         }
 
         Map<String, Object> connection() {
@@ -157,7 +159,7 @@ final class McpOAuthFixture implements AutoCloseable {
                                 ? List.of(issuer().toString()) : advertisedIssuers, "scopes_supported", resourceScopes));
                 return;
             }
-            send(request, 200, Map.of(
+            var metadata = new LinkedHashMap<String, Object>(Map.of(
                     "issuer", issuer() + ("issuer".equals(metadataMode) ? "/other" : ""),
                     "authorization_endpoint", issuer() + "/authorize",
                     "token_endpoint", "foreign-token".equals(metadataMode) ? foreign.toString() : issuer() + "/token",
@@ -168,6 +170,10 @@ final class McpOAuthFixture implements AutoCloseable {
                     "scopes_supported", List.of("read"),
                     "authorization_response_iss_parameter_supported", dynamic,
                     "token_endpoint_auth_methods_supported", dynamic ? List.of("none") : List.of("client_secret_basic")));
+            if (supportsDocument) {
+                metadata.put("client_id_metadata_document_supported", true);
+            }
+            send(request, 200, metadata);
         }
 
         private void register(HttpExchange request) throws IOException {

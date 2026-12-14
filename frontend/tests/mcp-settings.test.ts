@@ -111,3 +111,32 @@ it('同域连接分别绑定自己的菜单和删除确认，禁用预设保持�
         confirm.mockRestore()
     }
 })
+
+it('添加服务默认自动选择客户端，切换预注册时才手填 Client ID', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ configRevision: 'snapshot', servers: [] })))
+    const root = document.createElement('div')
+    document.body.append(root)
+    const app = createApp(McpSettings)
+    app.mount(root)
+    const button = (name: string) => [...root.querySelectorAll('button')].find(item => item.textContent === name)!
+    try {
+        await vi.waitFor(() => expect(button('添加服务').disabled).toBe(false))
+        button('添加服务').click()
+        await vi.waitFor(() => expect(button('手动配置连接')).toBeTruthy())
+        button('手动配置连接').click()
+        await vi.waitFor(() => expect(root.querySelector('option[value="AUTO"]')).toBeTruthy())
+        const select = root.querySelector('option[value="AUTO"]')!.closest('select')!
+        expect(select.value).toBe('AUTO')
+        expect(root.querySelector('#mcp-client-id')).toBeNull()
+        select.value = 'PRE_REGISTERED'
+        select.dispatchEvent(new Event('change'))
+        await vi.waitFor(() => expect(root.querySelector('#mcp-client-id')).toBeTruthy())
+        select.value = 'DYNAMIC'
+        select.dispatchEvent(new Event('change'))
+        await vi.waitFor(() => expect(root.querySelector('#mcp-client-id')).toBeNull())
+    } finally {
+        app.unmount()
+        root.remove()
+        vi.unstubAllGlobals()
+    }
+})

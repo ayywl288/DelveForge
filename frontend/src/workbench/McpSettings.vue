@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { request } from './api'
 
 type Authentication = 'NONE' | 'HOST_CREDENTIALS' | 'OAUTH'
-type Registration = 'DYNAMIC' | 'PRE_REGISTERED'
+type Registration = 'AUTO' | 'DYNAMIC' | 'PRE_REGISTERED'
 type State = 'DISABLED' | 'NOT_AUTHORIZED' | 'AUTHORIZING' | 'READY' | 'REAUTHORIZATION_REQUIRED'
     | 'INSUFFICIENT_PERMISSIONS' | 'NETWORK_FAILURE' | 'INVALID_CONFIGURATION' | 'NEEDS_CLIENT_ID'
     | 'AUTHORIZATION_FAILED' | 'DISCOVERY_TIMEOUT'
@@ -126,7 +126,7 @@ function closeMenu(event: MouseEvent) {
 }
 
 function oauthDefaults(): NonNullable<Connection['oauth']> {
-    return { registration: 'DYNAMIC', issuer: null, clientId: null, scopes: [], redirectHost: '127.0.0.1' }
+    return { registration: 'AUTO', issuer: null, clientId: null, scopes: [], redirectHost: '127.0.0.1' }
 }
 
 let latestLoad = 0
@@ -245,6 +245,7 @@ function connectionName(server: Server) {
 function authLabel(connection: Connection) {
     const { authentication, oauth } = connection
     if (authentication === 'OAUTH') {
+        if (oauth?.registration === 'AUTO') return 'OAuth · 自动选择'
         return oauth?.registration === 'DYNAMIC' ? 'OAuth · 动态注册' : 'OAuth · 预注册'
     }
     return authentication === 'HOST_CREDENTIALS' ? '宿主凭据' : '无认证'
@@ -415,6 +416,7 @@ onUnmounted(() => {
                 <legend>OAuth 客户端</legend>
                 <label>客户端注册
                     <select v-model="edit.oauth.registration">
+                        <option value="AUTO">自动选择</option>
                         <option value="DYNAMIC">动态注册（DCR）</option>
                         <option value="PRE_REGISTERED">预注册公有客户端</option>
                     </select>

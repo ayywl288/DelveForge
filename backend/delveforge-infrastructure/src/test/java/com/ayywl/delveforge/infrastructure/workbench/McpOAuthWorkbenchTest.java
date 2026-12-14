@@ -76,6 +76,7 @@ class McpOAuthWorkbenchTest {
     private MutableClock clock;
     private SQLiteDataSource database;
     private McpClientManager manager;
+    private String clientMetadata;
 
     @BeforeEach
     void start() throws IOException {
@@ -293,6 +294,79 @@ class McpOAuthWorkbenchTest {
         assertEquals(alpha.issuer(), server(id).connection().oauth().issuer());
         assertEquals(0, other.registrations.get());
         assertEquals(McpConnectionState.READY, server(id).state());
+    }
+
+    @Test
+    void retryReusesOnlyTheRegisteredClientAndRotatesAuthorizationParameters() {
+        String revision = manager.status().configRevision();
+        URI first = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        var denied = alpha.consent(first);
+        String id = denied.redirect().getPath().split("/")[6];
+        assertEquals(McpAuthorizationResult.DENIED, manager.finishAuthorization(id, denied.redirect(),
+                denied.state(), denied.issuer(), null, true));
+        assertEquals(revision, manager.status().configRevision());
+        URI again = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        var retry = alpha.consent(again);
+        assertEquals(1, alpha.registrations.get());
+        assertFalse(denied.state().equals(retry.state()));
+        assertFalse(McpOAuthFixture.fields(first.getRawQuery()).get("code_challenge")
+                .equals(McpOAuthFixture.fields(again.getRawQuery()).get("code_challenge")));
+        assertFalse(denied.finish(manager, id));
+        assertTrue(retry.finish(manager, id));
+        assertEquals(1, alpha.exchanges.get());
+        assertNotNull(manager.authorize(id, server(id).revision(), CALLBACK_PORT));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @Test
+    void draftRegistrationIsBoundToPortLifetimeAndConfiguration() throws Exception {
+        String revision = manager.status().configRevision();
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT + 1);
+        assertEquals(2, alpha.registrations.get());
+        clock.advance(301);
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT + 1);
+        assertEquals(3, alpha.registrations.get());
+        Files.writeString(root.resolve("mcp.json"), Files.readString(root.resolve("mcp.json")) + " ");
+        manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT + 1);
+        assertEquals(4, alpha.registrations.get());
+    }
+
+    @Test
+    void automaticIdentityUsesTrustedDocumentOnlyForAdvertisedSupportAndExactCallback() throws Exception {
+        String revision = manager.status().configRevision();
+        var first = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        String id = first.redirect().getPath().split("/")[6];
+        manager.close();
+        String url = "https://client.example/delveforge.json";
+        clientMetadata = fixture.json.writeValueAsString(Map.of("client_id", url, "client_name", "DelveForge",
+                "redirect_uris", List.of(first.redirect().toString()), "token_endpoint_auth_method", "none"));
+        manager = manager(Duration.ofSeconds(3));
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        assertEquals(2, alpha.registrations.get());
+        alpha.supportsDocument = true;
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT + 1);
+        assertEquals(3, alpha.registrations.get());
+        alpha.expectedClientId = url;
+        var callback = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        assertTrue(callback.finish(manager, id));
+        assertEquals(3, alpha.registrations.get());
+        assertEquals(McpConnectionSettings.Registration.AUTO, server(id).connection().oauth().registration());
+    }
+
+    @Test
+    void invalidDocumentFailsClosedAndExplicitClientChoicesStillWork() {
+        manager.close();
+        clientMetadata = "{\"client_id\":\"http://private.invalid/doc\"}";
+        manager = manager(Duration.ofSeconds(3));
+        alpha.supportsDocument = beta.supportsDocument = true;
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT));
+        assertFalse(failure.getMessage().contains("private.invalid"));
+        assertEquals(0, alpha.registrations.get());
+        assertTrue(begin(beta).finish(manager, "beta"));
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(1, alpha.registrations.get());
     }
 
     @Test
@@ -1151,8 +1225,11 @@ class McpOAuthWorkbenchTest {
 
     private McpClientManager manager(Duration timeout, DataSource source, McpConfiguration.FileReplacement replacement) {
         return new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
-                name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? MASTER : null,
-                fixture.json, timeout, source, clock, replacement);
+                name -> switch (name) {
+                    case "DELVEFORGE_CREDENTIAL_MASTER_KEY" -> MASTER;
+                    case "DELVEFORGE_MCP_CLIENT_METADATA" -> clientMetadata;
+                    default -> null;
+                }, fixture.json, timeout, source, clock, replacement);
     }
 
     private Callback begin(McpOAuthFixture.Tenant tenant) {

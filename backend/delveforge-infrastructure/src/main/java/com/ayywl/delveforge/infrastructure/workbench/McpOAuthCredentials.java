@@ -41,11 +41,15 @@ final class McpOAuthCredentials {
     private record Attempt(Server server, Client client, OAuth2AuthorizationRequest request,
             boolean requiresIssuer, Instant expiry, String draftRevision, Registration registration) {}
 
+    // 只在当前进程短期复用已验证的客户端 ID，不缓存授权码、PKCE 或用户授权。
+    private record DraftRegistration(String revision, Registration registration, Instant expires) {}
+
     private record Notice(String revision, McpOAuthFailure failure) {}
 
     private static final class Slot {
         final ReentrantLock lock = new ReentrantLock();
         volatile Attempt attempt;
+        DraftRegistration draft;
         volatile String authorizingRevision;
         volatile Notice notice;
         volatile Stored stored = Stored.EMPTY;
@@ -70,7 +74,7 @@ final class McpOAuthCredentials {
     }
 
     URI begin(Server server, int port, Supplier<List<String>> challenge) {
-        return begin(server, port, null, () -> protocol.discover(server, challenge.get()));
+        return begin(server, port, null, () -> protocol.discover(server, challenge.get(), port));
     }
 
     URI beginDiscovered(Server server, int port, String draftRevision, McpOAuthProtocol.Metadata metadata) {
@@ -97,20 +101,27 @@ final class McpOAuthCredentials {
                 Stored stored = draftRevision == null ? load(server, slot) : Stored.EMPTY;
                 var metadata = discovery.get();
                 URI redirect = server.oauth().callback(server.id(), metadata.issuer(), port);
-                String clientId = server.oauth().clientId();
-                if (metadata.registration() != null) {
+                String clientId = metadata.identity().clientId();
+                if (slot.draft != null && (!slot.draft.revision().equals(draftRevision)
+                        || !clock.instant().isBefore(slot.draft.expires()) || clientId != null)) {
+                    slot.draft = null;
+                }
+                if (metadata.identity().registration() != null) {
                     String key = digest(server.endpoint() + "\n" + metadata.issuer() + "\n"
-                            + metadata.registration() + "\n" + redirect);
-                    Registration registration = stored.registration();
+                            + metadata.identity().registration() + "\n" + redirect);
+                    Registration registration = slot.draft == null ? stored.registration() : slot.draft.registration();
                     if (registration == null || !key.equals(registration.binding())) {
                         requireBinding(server, draftRevision);
                         registration = new Registration(key, protocol.register(metadata, redirect));
                         requireBinding(server, draftRevision);
-                        stored = new Stored(registration, stored.grant());
                         if (draftRevision == null) {
-                            save(server, slot, stored);
+                            save(server, slot, new Stored(registration, stored.grant()));
+                        } else {
+                            slot.draft = new DraftRegistration(draftRevision, registration,
+                                    clock.instant().plus(ATTEMPT_LIFETIME));
                         }
                     }
+                    stored = new Stored(registration, stored.grant());
                     clientId = registration.clientId();
                 }
                 requireBinding(server, draftRevision);
@@ -184,12 +195,16 @@ final class McpOAuthCredentials {
                 Grant grant = new Grant(UUID.randomUUID().toString(), binding(server), attempt.client(), tokens, null);
                 save(server, slot, new Stored(attempt.registration(), grant));
                 slot.generation = server.generation();
+                slot.draft = null;
                 resetRefresh(slot);
                 slot.notice = null;
                 return McpAuthorizationResult.SAVED;
             } catch (WorkbenchRejection changed) {
                 return McpAuthorizationResult.CHANGED;
             } catch (McpOAuthFailure failure) {
+                if (stage == McpAuthorizationResult.TOKEN_REJECTED && failure.state() != McpConnectionState.NETWORK_FAILURE) {
+                    slot.draft = null;
+                }
                 if (attempt.draftRevision() != null && stage == McpAuthorizationResult.STORAGE_FAILED) {
                     var current = configuration.load();
                     if (server.equals(current.servers().get(id))) {
@@ -326,6 +341,7 @@ final class McpOAuthCredentials {
         locked(slot, () -> {
             requireRevision(server);
             slot.attempt = null;
+            slot.draft = null;
             slot.notice = null;
             Stored current;
             try {
@@ -381,6 +397,7 @@ final class McpOAuthCredentials {
             slot.stored = Stored.EMPTY;
             slot.loaded = false;
             slot.attempt = null;
+            slot.draft = null;
             slot.notice = null;
             resetRefresh(slot);
             return removed;
@@ -394,6 +411,7 @@ final class McpOAuthCredentials {
             Server after = edit.get();
             if (before == null || !before.revision().equals(after.revision())) {
                 slot.attempt = null;
+                slot.draft = null;
                 slot.notice = null;
             }
             return after;

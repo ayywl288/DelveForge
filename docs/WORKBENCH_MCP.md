@@ -5,7 +5,11 @@
 
 ## 通过浏览器授权
 
-点击「添加服务」，输入 Streamable HTTP URL，再点「连接」。服务需要授权时，工作台先读取资源公布的授权服务器。唯一同源地址直接继续，跨源或多个地址需要核对完整地址并选择。确认后才会访问选定的授权服务器并尝试公有客户端动态注册。关闭页面、拒绝或超时不会写入新连接。完成后点「返回 MCP 服务设置」。授权保存后，工作台继续发现工具，连接可用时显示「已就绪」。新连接自动启用符合 schema 和数量限制的工具。
+点击「添加服务」，输入 Streamable HTTP URL，再点「连接」。服务需要授权时，工作台先读取资源公布的授权服务器。唯一同源地址直接继续，跨源或多个地址需要核对完整地址并选择。确认后才会访问选定的授权服务器并按其声明选择公有客户端身份。关闭页面、拒绝或超时不会写入新连接。完成后点「返回 MCP 服务设置」。授权保存后，工作台继续发现工具，连接可用时显示「已就绪」。新连接自动启用符合 schema 和数量限制的工具。
+
+新连接默认「自动选择」。服务支持且部署方已配置匹配的公开客户端元数据文档时，工作台优先使用该文档。否则，如果服务支持公有客户端动态注册，工作台会尝试注册。两种方式都不可用时，请按服务方说明手动配置预注册应用。已有连接保留原来的注册方式。
+
+如果注册成功后关闭授权页，5 分钟内在同一工作台进程重试可复用已验证的注册。连接配置版本、资源、授权服务器、注册端点和回调地址必须一致。每次重试都生成新的 state 和 PKCE 验证码。若页面报错，可用诊断 ID 在后端日志中查找失败阶段和原因，无需保留结果页。
 
 Agent 实际提议调用时，未有显式策略的工具会请求审批。可以拒绝、仅批准此次，或允许当前对话的本次工作台会话使用该连接已冻结的可审批工具。会话许可最长 30 分钟，获准工具可直接向外部服务写入，可在该对话的「本会话允许的 MCP 服务」撤销。重启仅复用 OAuth 授权。
 
@@ -43,6 +47,7 @@ URL 表单的「高级设置 → 手动配置连接」可选择预注册公有�
 }
 ```
 
+- **公开客户端元数据文档（可选）** 由部署方在 HTTPS 非根路径发布，并将相同的公开 JSON 内容放入后端环境变量 `DELVEFORGE_MCP_CLIENT_METADATA`。其中 `client_id` 为文档本身的 URL，`client_name` 为应用名称，`token_endpoint_auth_method` 为 `none`，`redirect_uris` 必须包含完整回调地址。不要放入密钥。工作台不会代为发布文档。需要固定回调时，请固定连接 ID、issuer、回调主机及后端端口。
 - **动态注册**由服务端分配公有 Client ID。服务端需要公布动态注册端点及 `none` 客户端认证。授权角色与客户端注册分别保存，兼容的注册在后续授权时复用。Linear 示例需要能够读取测试 Issue 的工作空间账号，在同意页选择相应工作空间及团队。 [Linear MCP 文档](https://linear.app/docs/mcp)
 - **预注册公有客户端**先确定连接 ID、issuer 和回调主机。工作台编辑表单据此显示回调 URI。将其完整注册到服务端，复制 Application ID 到 Client ID。GitLab.com 使用支持 MCP 的测试项目，按需由顶级组 Owner 开启访问。可从个人资料的 **Access → Applications** 创建应用，清除 **Confidential**，选择 `mcp` scope。自托管与 Dedicated 实例需由实例启用 MCP，并支持预注册公有客户端。授权后可从已发现目录挑选 `get_project` 等可用读取工具。 [GitLab MCP 预注册](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#reuse-a-single-oauth-application) · [OAuth 应用登记](https://docs.gitlab.com/integration/oauth_provider/#create-a-user-owned-application) · [GitLab 读取工具](https://docs.gitlab.com/user/model_context_protocol/mcp_server_tools_core/#get_project)
 
