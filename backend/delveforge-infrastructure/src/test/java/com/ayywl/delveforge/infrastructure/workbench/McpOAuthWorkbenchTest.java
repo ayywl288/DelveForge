@@ -327,6 +327,49 @@ class McpOAuthWorkbenchTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void registrationUsesOnlyExactLocalCallback(boolean first) {
+        var requested = new AtomicReference<String>();
+        alpha.registrationResponse = response -> {
+            String local = response.path("redirect_uris").get(0).asText();
+            requested.set(local);
+            String other = "https://other.invalid/callback";
+            response.putArray("redirect_uris").add(first ? local : other).add(first ? other : local);
+            return response;
+        };
+        var callback = alpha.consent(manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT));
+        assertEquals(requested.get(), callback.redirect().toString());
+        assertTrue(callback.finish(manager, callback.redirect().getPath().split("/")[6]));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "empty", "scheme", "host", "port", "path", "query", "malformed"})
+    void rejectsRegistrationWithoutExactCallback(String variant) {
+        alpha.registrationResponse = response -> {
+            String local = response.path("redirect_uris").get(0).asText();
+            var values = response.putArray("redirect_uris");
+            switch (variant) {
+                case "missing" -> response.remove("redirect_uris");
+                case "empty" -> { }
+                case "scheme" -> values.add(local.replace("http:", "https:"));
+                case "host" -> values.add(local.replace("127.0.0.1", "localhost"));
+                case "port" -> values.add(local.replace(":" + CALLBACK_PORT, ":12345"));
+                case "path" -> values.add(local + "/");
+                case "query" -> values.add(local + "?extra=1");
+                case "malformed" -> values.add(local).addNull();
+            }
+            return response;
+        };
+        var revision = manager.status().configRevision();
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        assertTrue(failure.getMessage().contains("redirect_uris"));
+        assertEquals(1, alpha.registrations.get());
+        assertEquals(revision, manager.status().configRevision());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void acceptsPublicRegistrationWithOrWithoutExplicitCodeDefaults(boolean explicit) {
         alpha.registrationResponse = response -> {
             if (explicit) {
