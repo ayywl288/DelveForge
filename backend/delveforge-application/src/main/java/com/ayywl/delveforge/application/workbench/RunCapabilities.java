@@ -91,13 +91,46 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
         return List.copyOf(result);
     }
 
-    public String catalogText() {
+    /** 只缩减自动发现提示。用户选择、回读路径和投递证据始终使用完整的冻结目录。 */
+    public String catalogText(AgentTokenCounter counter, long inputBudget) {
+        if (catalog.isEmpty()) {
+            return "";
+        }
+        long limit = Math.min(inputBudget / 50, 4000);
+        String full = catalogText(catalog.size(), false);
+        if (materialTokens(counter, full) <= limit) {
+            return full;
+        }
+        int low = 0;
+        int high = catalog.size();
+        String best = "";
+        while (low <= high) {
+            int count = (low + high) >>> 1;
+            String candidate = catalogText(count, true);
+            if (materialTokens(counter, candidate) <= limit) {
+                best = candidate;
+                low = count + 1;
+            } else {
+                high = count - 1;
+            }
+        }
+        return best;
+    }
+
+    private String catalogText(int count, boolean compact) {
         if (catalog.isEmpty()) {
             return "";
         }
         var text = new StringBuilder("\n可用 Skills（按需 Read 相应 SKILL.md，将引用和脚本的相对路径拼到该文件所在目录）：\n");
-        for (Skill skill : catalog) {
-            text.append(skill.id()).append(" | ").append(skill.description())
+        if (compact) {
+            text.append("目录已精简，显式选择以消息中的资料为准。\n");
+        }
+        for (Skill skill : catalog.subList(0, count)) {
+            String description = skill.description();
+            if (compact && description.codePointCount(0, description.length()) > 80) {
+                description = description.substring(0, description.offsetByCodePoints(0, 80)) + "…";
+            }
+            text.append(skill.id()).append(" | ").append(description)
                     .append(" | ").append(skill.path()).append('\n');
         }
         return text.toString();

@@ -1,5 +1,6 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
+import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import org.junit.jupiter.api.Test;
@@ -10,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -17,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class ProjectWorkcopiesTest {
     @TempDir Path temp;
@@ -106,6 +110,42 @@ class ProjectWorkcopiesTest {
             assertEquals("main", git(copy, "branch", "--show-current"));
         }
         assertFalse(Files.exists(source.resolve(".git")));
+    }
+
+    @Test
+    void readableWorkcopiesStaySeparateAndDoNotReplaceExistingFolders() throws Exception {
+        Path control = temp.resolve("control");
+        Path base = temp.resolve("独立工作区");
+        var store = mock(Workbench.class);
+        var files = new ProjectWorkcopies(control.resolve("projects"), base, store);
+        Path source = Files.createDirectory(temp.resolve("来源"));
+        Files.writeString(source.resolve("note"), "original");
+        String id = UUID.randomUUID().toString();
+        Path first = Path.of(files.prepare(id, "中文 项目", source.toString(), null));
+        assertEquals(base.resolve("中文 项目"), first);
+        Path second = Path.of(files.prepare(UUID.randomUUID().toString(), "中文 项目", null, null));
+        assertEquals(base.resolve("中文 项目 (2)"), second);
+        assertEquals("original", Files.readString(first.resolve("note")));
+        assertFalse(Files.exists(source.resolve(".git")));
+        assertThrows(WorkbenchRejection.class, () -> files.prepare(id, "x", source.toString(), source.toString()));
+        assertThrows(WorkbenchRejection.class, () -> files.prepare(id, "x", null, control.toString()));
+        Path other = Files.createDirectory(temp.resolve("other"));
+        assertEquals(other.resolve("_CON"), Path.of(files.prepare(id, "CON", null, other.toString())));
+    }
+
+    @Test
+    void offlineRegistrationStillReservesTheDirectory() throws Exception {
+        Path workspace = temp.resolve("workspace");
+        Path offline = workspace.resolve("离线项目");
+        var store = mock(Workbench.class);
+        when(store.projects()).thenReturn(List.of(Map.of("workcopy", offline.toString())));
+        var files = new ProjectWorkcopies(temp.resolve("control/projects"), workspace, store);
+        String copy = files.prepare(UUID.randomUUID().toString(), "离线项目", null, null);
+        assertEquals(workspace.resolve("离线项目 (2)"), Path.of(copy));
+        assertFalse(Files.exists(offline));
+        when(store.projects()).thenReturn(List.of(Map.of("workcopy", offline.toString()), Map.of("workcopy", copy)));
+        assertThrows(WorkbenchRejection.class, () -> files.prepare(UUID.randomUUID().toString(),
+                "另一个项目", null, copy));
     }
 
     @Test

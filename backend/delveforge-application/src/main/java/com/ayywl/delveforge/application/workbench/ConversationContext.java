@@ -173,13 +173,19 @@ public final class ConversationContext {
         不向外发布项目。模型选择行动，平台负责授权、预算与执行事实。
         """
                 .formatted(identity.adapter(), identity.endpoint(), identity.requestedModel(),
-                        identity.thinking(), run.projectId()) + capabilities.instructions() + capabilities.catalogText()
+                        identity.thinking(), run.projectId()) + capabilities.instructions()
+                + capabilities.catalogText(counter, budget.usableInputTokens())
                 + capabilities.diagnosticText();
     }
 
     private Message system(Run run, String summary, long through, Originals originals, List<String> refs) {
         var text = new StringBuilder(instructions(run));
         if (!refs.isEmpty()) {
+            for (var skill : capabilities.catalog()) {
+                if (refs.contains(skill.id())) {
+                    text.append('\n').append(skill.id()).append(" → ").append(skill.path());
+                }
+            }
             text.append("\n当前任务已选用或读取的 Skills：").append(String.join(", ", refs))
                     .append("。若本次视图缺少相关完整正文，请在继续依赖它的步骤前按目录路径重新 Read，"
                             + "根据 next/eof 续读。此前读过一页并不表示已读完。\n");

@@ -1,45 +1,26 @@
 import { toolStatus, toolTarget, type Entry, type MessageEntry, type ToolActivity } from './activity'
-import type { Run } from './api'
 
-interface ToolBatch {
-    kind: 'batch'
-    key: string
-    tools: ToolActivity[]
-}
 interface WorkSection {
     kind: 'work'
     key: string
     runId?: string | null
-    steps: (MessageEntry | ToolBatch)[]
     tools: ToolActivity[]
-    batches: number
 }
 
-// 工具附带的过程说明可以折叠。用户输入、独立回复和 Run 边界始终分开。
+// 所有公开文字都留在主线，只合并同一任务连续的工具记录。
 export function transcriptSections(entries: Entry[]) {
     const sections: (MessageEntry | WorkSection)[] = []
     let work: WorkSection | undefined
     for (const entry of entries) {
-        if (entry.kind === 'message' && !entry.accompaniesTools) {
+        if (entry.kind === 'message') {
             sections.push(entry)
             work = undefined
             continue
         }
-        const runId = entry.kind === 'tool' ? entry.runId : entry.message.run_id
+        const runId = entry.runId
         if (!work || work.runId !== runId) {
-            work = { kind: 'work', key: 'work-' + entry.key, runId, steps: [], tools: [], batches: 0 }
+            work = { kind: 'work', key: 'work-' + entry.key, runId, tools: [] }
             sections.push(work)
-        }
-        if (entry.kind === 'message') {
-            work.steps.push(entry)
-            continue
-        }
-        const last = work.steps.at(-1)
-        if (last?.kind === 'batch') {
-            last.tools.push(entry)
-        } else {
-            work.steps.push({ kind: 'batch', key: 'batch-' + entry.key, tools: [entry] })
-            work.batches++
         }
         work.tools.push(entry)
     }
@@ -94,12 +75,4 @@ export function activitySummary(rows: ToolActivity[], projectId: string, runStat
         tone: failures ? 'bad' : 'warn',
         current: pending ? [liveStatus, target || pending.name].join(' · ') : '',
     }
-}
-
-// 由已提交的 Run 和回执判断用户是否仍在等下一条回复。
-export function awaitingReply(entries: Entry[], run?: Run) {
-    if (run?.state !== 'RUNNING') return false
-    return !entries.some(entry => entry.kind === 'tool'
-        ? entry.runId === run.id && !entry.result
-        : entry.message.run_id === run.id && entry.message.role === 'assistant' && !entry.accompaniesTools)
 }

@@ -26,7 +26,7 @@ it('宿主回执显示操作状态和有界返回值，只有成功的 Preview �
     app.mount(root)
     try {
         expect(root.querySelector<HTMLAnchorElement>('.activity-heading a')?.href).toBe(url + '/')
-        root.querySelector<HTMLButtonElement>('.tool-batch button')!.click()
+        root.querySelector<HTMLButtonElement>('.work-history button')!.click()
         await nextTick()
         const rows = Array.from(root.querySelectorAll('.tool-event'))
         expect(rows.map(row => row.getAttribute('data-tone'))).toEqual(['good', 'bad', 'bad', 'good', 'good'])

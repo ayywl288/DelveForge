@@ -266,7 +266,7 @@ function Invoke-DfSetup {
         $frontend = Start-DfTerminal $Root $frontendCommand @{ BACKEND_DEV_URL = "http://127.0.0.1:$BackendPort" }
         Wait-DfConnectivity 5173 $frontend
         Write-Host 'DelveForge: http://127.0.0.1:5173'
-        Write-Host "Windows workcopies: $(Join-Path $dataPath 'projects')"
+        Write-Host '在侧栏「设置 → 工作副本」中查看每个项目的实际目录。'
     } finally {
         foreach ($name in $backendEnvironment.Keys) { Set-DfEnvironment $name $backendEnvironment[$name] }
         Set-DfEnvironment 'JAVA_HOME' $previousJava

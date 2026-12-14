@@ -4,6 +4,7 @@ param(
     [ValidateSet('Ensure','Restart','Rebuild','Rollback','Recover')][string]$Action = 'Ensure',
     [string]$MaintenanceTicket,
     [string]$ProjectId,
+    [string]$Workcopy,
     [ValidateRange(1,64)][int]$CpuLimit = 2,
     [ValidateRange(512,65536)][int]$MemoryMiB = 3072,
     [ValidateRange(64,16384)][int]$PidLimit = 768
@@ -87,19 +88,27 @@ if (-not $ProjectId) {
         $images[$role] = (Invoke-Engine @('image','inspect','--format','{{.Id}}',$tag)).Trim()
     }
     if ([IO.File]::Exists($catalogFile)) {
-        $installed = Get-Content -Raw -LiteralPath $catalogFile | ConvertFrom-Json
+        $installed = Get-Content -Encoding UTF8 -Raw -LiteralPath $catalogFile | ConvertFrom-Json
         if ($installed.owner -cne $rootOwner -or $installed.endpoint -cne $endpoint) { throw '原镜像目录归属待核对' }
     }
     Save-Registration $catalogFile ([ordered]@{owner=$rootOwner;endpoint=$endpoint;images=$images;previewRuntime=$runtimeVersion})
     return
 }
 if ($ProjectId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { throw '项目 ID 无效' }
-$catalog = Get-Content -Raw -LiteralPath $catalogFile | ConvertFrom-Json
+$catalog = Get-Content -Encoding UTF8 -Raw -LiteralPath $catalogFile | ConvertFrom-Json
 if ($catalog.owner -cne $rootOwner -or $catalog.endpoint -cne $endpoint) { throw '镜像目录与本机引擎不符' }
 if ($catalog.previewRuntime -ne $runtimeVersion) { throw '请先运行工作台安装脚本准备当前运行时镜像。' }
-$projectPath = Join-Path (Join-Path $dataPath 'projects') $ProjectId
+$legacyPath = Join-Path (Join-Path $dataPath 'projects') $ProjectId
+$projectPath = if ($Workcopy) { [IO.Path]::GetFullPath($Workcopy) } else { $legacyPath }
+if (($Workcopy -and $projectPath -ne $Workcopy) -or $projectPath -notmatch '^[A-Za-z]:\\[^,]+' -or
+        $projectPath.Contains(',') -or ($projectPath -ne $legacyPath -and
+        ($projectPath.StartsWith("$dataPath\",[StringComparison]::OrdinalIgnoreCase) -or
+        $dataPath.StartsWith("$projectPath\",[StringComparison]::OrdinalIgnoreCase) -or $dataPath -eq $projectPath))) {
+    throw '工作副本必须位于登记的独立本机目录。'
+}
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $projectMount = '/projects/' + $ProjectId
-foreach ($dir in @($dataPath,(Join-Path $dataPath 'projects'),$projectPath)) {
+for ($dir = $projectPath; $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
     $entry = Get-Item -LiteralPath $dir -Force
     if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw '项目目录已移动或指向外部位置' }
 }
@@ -137,10 +146,10 @@ function Assert-Registration($record) {
 try {
 $configFile = Join-Path $controlDir 'environment.json'
 $pendingFile = Join-Path $controlDir 'provisioning.json'
-$previous = if (Test-Path -LiteralPath $configFile) { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
+$previous = if (Test-Path -LiteralPath $configFile) { Get-Content -Encoding UTF8 -LiteralPath $configFile -Raw | ConvertFrom-Json }
 if ([IO.File]::Exists($configFile)) { Assert-Registration $previous }
 $pending = if ([IO.File]::Exists($pendingFile)) {
-    $record = Get-Content -Raw -LiteralPath $pendingFile | ConvertFrom-Json
+    $record = Get-Content -Encoding UTF8 -Raw -LiteralPath $pendingFile | ConvertFrom-Json
     Assert-Generation $record
     $record
 }
@@ -204,18 +213,18 @@ function Confirm-EgressRules([string]$proxyId) {
     throw '无法在代理内加载宿主地址限制，已关闭该环境的下载代理。'
 }
 function Restore-Environment {
-    $active = if ([IO.File]::Exists($configFile)) { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
+    $active = if ([IO.File]::Exists($configFile)) { Get-Content -Encoding UTF8 -LiteralPath $configFile -Raw | ConvertFrom-Json }
     if (-not $active) { throw '没有可恢复的原环境登记' }
     Assert-Registration $active
     $journal = if ([IO.File]::Exists($handover)) {
-        $record = Get-Content -Raw -LiteralPath $handover | ConvertFrom-Json
+        $record = Get-Content -Encoding UTF8 -Raw -LiteralPath $handover | ConvertFrom-Json
         if ($record.previewRuntime -ne $runtimeVersion -or $active.owner -notin @($record.original,$record.replacement)) {
             throw '维护记录与当前运行时或活动代次不符，已保留现场'
         }
         $record
     }
     if ([IO.File]::Exists($pendingFile)) {
-        $candidate = Get-Content -Raw -LiteralPath $pendingFile | ConvertFrom-Json
+        $candidate = Get-Content -Encoding UTF8 -Raw -LiteralPath $pendingFile | ConvertFrom-Json
         Assert-Generation $candidate
         if ($candidate.owner -ne $active.owner) { Stop-Generation (Get-GenerationMembers $candidate) }
     }
@@ -246,7 +255,7 @@ function Restore-Environment {
                 }
             }
         } elseif ($active.owner -eq $journal.replacement -and $active.previousOwner -eq $journal.original) {
-            $retired = Get-Content -Raw -LiteralPath (Join-Path $controlDir ('retired-' + $journal.original + '.json')) | ConvertFrom-Json
+            $retired = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $controlDir ('retired-' + $journal.original + '.json')) | ConvertFrom-Json
             Assert-Registration $retired
             Stop-Generation (Get-GenerationMembers $retired)
             Clear-RetiredPreview $retired
@@ -266,7 +275,7 @@ if (-not $previous -and -not $pending -and
 $targetImages = $catalog.images
 $toolFile = Join-Path $dataPath 'tool-images.json'
 if ([IO.File]::Exists($toolFile)) {
-    $latest = @((Get-Content -Raw -LiteralPath $toolFile | ConvertFrom-Json).releases | Where-Object base -eq $catalog.images.development) | Select-Object -Last 1
+    $latest = @((Get-Content -Encoding UTF8 -Raw -LiteralPath $toolFile | ConvertFrom-Json).releases | Where-Object base -eq $catalog.images.development) | Select-Object -Last 1
     if ($latest) {
         if ($latest.image -cnotmatch '^sha256:[a-f0-9]{64}$') { throw '全局开发镜像登记无效' }
         $targetImages.development = $latest.image
@@ -274,7 +283,7 @@ if ([IO.File]::Exists($toolFile)) {
 }
 if ($Action -eq 'Rollback') {
     if (-not $previous.previousOwner -or $previous.previousOwner -cnotmatch ('^'+[regex]::Escape($namespace)+'-g[0-9a-f]{12}$')) { throw '没有可回退的上一代环境' }
-    $generation = Get-Content -Raw -LiteralPath (Join-Path $controlDir ('retired-' + $previous.previousOwner + '.json')) | ConvertFrom-Json
+    $generation = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $controlDir ('retired-' + $previous.previousOwner + '.json')) | ConvertFrom-Json
     Assert-Registration $generation
     if ($generation.owner -cne $previous.previousOwner) { throw '回退登记与原代次不匹配' }
     $members = Get-GenerationMembers $generation
@@ -343,7 +352,7 @@ $outdated = @(foreach ($role in $roles.Keys) {
     }
 })
 if ($outdated.Count -gt 0) { throw '已登记镜像与容器不符，请检查环境后显式升级。' }
-foreach ($path in @($dataPath,$projectPath,$routeDir)) {
+foreach ($path in @($dataPath,$routeDir)) {
     [IO.Directory]::CreateDirectory($path) | Out-Null
 }
 if ($Action -eq 'Rollback' -or -not [IO.File]::Exists($routeFile)) {

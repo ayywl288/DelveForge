@@ -54,6 +54,7 @@ final class ModelRequests {
             }
             throw failure;
         } finally {
+            store.modelReturned(run);
             store.modelAttempts(run, tools.isEmpty(), model.drainDiagnostics(), failureDetail);
         }
     }

@@ -80,9 +80,17 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public String project(String name, String source) {
+        return project(name, source, null);
+    }
+
+    public String defaultWorkspace() {
+        return files.defaultWorkspace();
+    }
+
+    public String project(String name, String source, String workspace) {
         String id = store.beginProject(required(name, 160), source);
         try {
-            store.projectResult(id, files.prepare(id, source), null);
+            store.projectResult(id, files.prepare(id, name, source, workspace), null);
         } catch (RuntimeException e) {
             store.projectResult(id, null, e.getMessage());
             throw e;
@@ -279,7 +287,7 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public void open(String project) {
-        files.open(project);
+        files.open(project, store.workcopy(project));
     }
 
     private void schedule(String id, boolean recovering) {

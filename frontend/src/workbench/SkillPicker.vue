@@ -7,8 +7,14 @@ const props = defineProps<{ conversation: string }>()
 const selected = defineModel<string[]>({ required: true })
 const catalog = ref<CatalogSkill[]>([]), busy = ref(false), error = ref('')
 const diagnostics = ref<{ id: string; detail: string }[]>([])
+function purpose(description: string) {
+    const chars = Array.from(description.trim().replace(/\s+/g, ' '))
+    return chars.length > 54 ? chars.slice(0, 54).join('') + '…' : chars.join('')
+}
 async function open(event: Event) {
     if (!(event.currentTarget as HTMLDetailsElement).open) return
+    catalog.value = []
+    diagnostics.value = []
     busy.value = true
     error.value = ''
     try {
@@ -32,13 +38,16 @@ function toggle(id: string) {
             <p v-if="busy" role="status">正在读取 Skills…</p>
             <p v-else-if="error" role="alert">{{ error }}</p>
             <p v-else-if="!catalog.length">此项目没有可用的 Skills。</p>
-            <small v-for="item in diagnostics" :key="item.id">{{ item.id }} · {{ item.detail }}</small>
-            <label v-for="item in catalog" :key="item.id" :title="item.path">
+            <label v-for="item in catalog" :key="item.id">
                 <input type="checkbox" :checked="selected.includes(item.id)" @change="toggle(item.id)">
-                <span>{{ item.name }} · {{ item.scope === 'project' ? '项目' : '用户' }}<small>{{ item.description }}</small></span>
+                <span>{{ item.name }}<small>{{ purpose(item.description) }}</small></span>
             </label>
             <button v-for="id in selected.filter(value => !busy && !catalog.some(skill => skill.id === value))"
                 :key="id" type="button" @click="toggle(id)">移除 {{ id }}</button>
+            <details v-if="diagnostics.length">
+                <summary>不可用的 Skills（{{ diagnostics.length }}）</summary>
+                <small v-for="item in diagnostics" :key="item.id">{{ item.id }} · {{ item.detail }}</small>
+            </details>
         </div>
     </details>
 </template>
@@ -47,7 +56,8 @@ function toggle(id: string) {
 summary { cursor: pointer; display: flex; align-items: center; gap: .3rem; }
 .skill-options { position: absolute; z-index: 4; bottom: 100%; left: 0; width: min(21rem, 65vw);
     max-height: 45vh; overflow: auto; padding: .8rem; border-radius: .75rem; background: var(--surface, Canvas);
-    color: var(--text, CanvasText); border: 1px solid var(--border, GrayText); }
+    color: var(--ink); border: 1px solid var(--line); }
 label { display: flex; gap: .5rem; align-items: flex-start; padding: .3rem; }
-small { display: block; overflow-wrap: anywhere; }
+label span { min-width: 0; overflow-wrap: anywhere; }
+small { color: var(--muted); display: block; overflow-wrap: anywhere; }
 </style>

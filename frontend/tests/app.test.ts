@@ -21,7 +21,8 @@ function mount(post?: (url: string, body: Record<string, string>) => unknown, na
     HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new Event('close')) }
     const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
         if (options?.method === 'POST') return new Response(JSON.stringify(post?.(url, JSON.parse(String(options.body))) || {}))
-        return new Response(JSON.stringify(url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
+        return new Response(JSON.stringify(url.endsWith('/skills/directory') ? { path: 'D:\\data\\user\\skills' }
+            : url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
     })
     mockStreams(() => currentFeed)
     vi.stubGlobal('fetch', fetcher)
@@ -160,7 +161,7 @@ it('活动 Run 中仍可发送纠正，网络应答丢失后用相同消息 ID �
     expect(field.value).toBe('保留现有接口')
     root.querySelector<HTMLButtonElement>('.ack button')!.click(); await settle()
     expect(ids.length).toBe(2); expect(ids[1]).toEqual(ids[0])
-    expect(field.value).toBe(''); expect(root.textContent).toContain('消息已保存')
+    expect(field.value).toBe(''); expect(root.textContent).not.toContain('消息已保存')
 })
 
 it('项目内切换对话保留各自草稿，并关闭移动导航', async () => {
@@ -196,4 +197,50 @@ it.each([
     cancel!.click()
     await settle()
     expect(fetcher.mock.calls.some(([url, options]) => url.endsWith('/runs/r1/cancel-queue') && options?.method === 'POST')).toBe(true)
+})
+
+it('Skills 设置分别展示两处实际目录，打开项目目录只传项目标识', async () => {
+    const { root, fetcher } = mount()
+    await settle()
+    await openSetting(root, 'Skills')
+    const content = root.querySelector('.settings-content')!
+    expect(content.textContent).toContain('D:\\data\\user\\skills')
+    expect(content.textContent).toContain('D:\\projects\\p\\.agents\\skills')
+    expect(content.textContent).toContain('review/SKILL.md')
+    content.querySelector<HTMLButtonElement>('[aria-label="打开当前项目目录"]')!.click()
+    await settle()
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/workbench/projects/p/skills/directory/open')
+})
+
+it('仅在模型请求在途时提示等待，停止与补充分开，设置移入侧栏', async () => {
+    const { root } = mount(undefined, false, { messages: [], runs: [{ ...feed.runs[0], waitingForModel: true }] })
+    await settle()
+    expect(root.querySelector('.compose-region .reply-wait')?.textContent).toContain('等待模型回复')
+    expect(root.querySelector('.composer-tools')?.lastElementChild?.getAttribute('aria-label')).toBe('停止任务')
+    expect(root.querySelector('[aria-label="发送补充"]')).toBeTruthy()
+    expect(root.querySelector('.rail .nav-bottom')?.textContent).toContain('设置')
+    expect(root.querySelector('.top-actions [aria-label="设置"]')).toBeNull()
+})
+
+it('非额度暂停只展示原因，保留继续入口', async () => {
+    const { root } = mount(undefined, false, { messages: [], runs: [{ ...feed.runs[0], state: 'PAUSED', detail: '请检查配置' }] })
+    await settle()
+    expect(root.querySelector('.run-reason')?.textContent).toContain('请检查配置')
+    expect(root.querySelector('.resume-limit')).toBeNull()
+    expect(root.textContent).toContain('继续此对话')
+})
+
+it('自选工作区和导入源分开提交，不覆盖项目名', async () => {
+    const paths = ['D:\\来源', 'E:\\副本']
+    const { root, fetcher } = mount(url => url.endsWith('/choose-folder') ? { path: paths.shift() } : { id: 'new' })
+    await settle()
+    const form = await openImport(root)
+    for (const picker of form.querySelectorAll<HTMLButtonElement>('.folder-selection button')) {
+        picker.click()
+        await settle()
+    }
+    form.dispatchEvent(new Event('submit'))
+    await settle()
+    const sent = fetcher.mock.calls.find(([url, options]) => url.endsWith('/projects') && options?.method === 'POST')
+    expect(JSON.parse(String(sent?.[1]?.body))).toEqual({ name: '来源', source: 'D:\\来源', workspace: 'E:\\副本' })
 })

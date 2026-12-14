@@ -55,6 +55,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 public final class SqliteWorkbench implements Workbench {
@@ -73,6 +74,8 @@ public final class SqliteWorkbench implements Workbench {
     private final TransactionTemplate reads;
     private final CommittedChanges changes;
     private final PublicTimeline publicTimeline;
+    // 只在当前进程保留已准入但尚未返回的请求。重启后不能推断模型仍在响应。
+    private final Set<String> waitingForModel = ConcurrentHashMap.newKeySet();
     private final Object writes = new Object();
 
     public SqliteWorkbench(DataSource source, ObjectMapper json) {
@@ -401,8 +404,11 @@ public final class SqliteWorkbench implements Workbench {
         return frozen == null ? RunCapabilities.LEGACY : frozen;
     }
 
-    private String workcopy(String project) {
-        return jdbc.queryForObject("SELECT workcopy FROM project WHERE id=?", String.class, project);
+    @Override
+    public String workcopy(String project) {
+        return jdbc.queryForList("SELECT workcopy FROM project WHERE id=? AND state='READY' AND workcopy IS NOT NULL",
+                        String.class, project).stream().findFirst()
+                .orElseThrow(() -> new WorkbenchRejection(Kind.MISSING, "未找到已就绪的项目工作副本"));
     }
 
     @Override
@@ -439,14 +445,6 @@ public final class SqliteWorkbench implements Workbench {
         if (model != null && !discovery.tools().isEmpty()) {
             var selection = new McpToolSelection(models.bind(model).counter(), model.budget().usableInputTokens());
             caps = selection.initial(caps);
-        }
-        if (catalog.skills().isEmpty()) {
-            return new PreparedRun(project, model, caps);
-        }
-        AgentTokenCounter counter = models.bind(model).counter();
-        long catalogLimit = Math.min(model.budget().usableInputTokens() / 50, 4000);
-        if (RunCapabilities.materialTokens(counter, caps.catalogText()) > catalogLimit) {
-            throw new WorkbenchRejection(Kind.INVALID, "启用的 Skills 目录超过 " + catalogLimit + " tokens，请减少启用项");
         }
         return new PreparedRun(project, model, caps);
     }
@@ -862,6 +860,7 @@ public final class SqliteWorkbench implements Workbench {
                             WHERE id=? AND state='RUNNING' AND stop=0 AND requests<allowance
                               AND (?=0 OR mcp_search_through<?)
                             """, searchBatch, id, searchBatch, searchBatch) == 1) {
+                        afterCommit(() -> waitingForModel.add(id));
                         changes.mark(Part.RUN, run(id).conversationId(), id);
                         return true;
                     }
@@ -1698,11 +1697,26 @@ public final class SqliteWorkbench implements Workbench {
 
     @Override
     public List<Map<String, Object>> runs(String conversation) {
-        return jdbc.queryForList(PUBLIC_RUN + " ORDER BY started_at DESC", conversation);
+        var rows = jdbc.queryForList(PUBLIC_RUN + " ORDER BY started_at DESC", conversation);
+        rows.forEach(this::addActivity);
+        return rows;
     }
 
     public Map<String, Object> publicRun(String conversation, String runId) {
-        return jdbc.queryForMap(PUBLIC_RUN + " AND id=?", conversation, runId);
+        var row = jdbc.queryForMap(PUBLIC_RUN + " AND id=?", conversation, runId);
+        addActivity(row);
+        return row;
+    }
+
+    private void addActivity(Map<String, Object> row) {
+        row.put("waitingForModel", "RUNNING".equals(row.get("state")) && waitingForModel.contains(row.get("id")));
+    }
+
+    @Override
+    public void modelReturned(String run) {
+        if (waitingForModel.remove(run)) {
+            changes.mark(Part.RUN, run(run).conversationId(), run);
+        }
     }
 
     @Override

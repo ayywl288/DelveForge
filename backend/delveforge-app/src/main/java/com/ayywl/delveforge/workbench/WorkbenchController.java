@@ -29,7 +29,7 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/workbench")
 public final class WorkbenchController {
-    public record ProjectRequest(String name, String source) {}
+    public record ProjectRequest(String name, String source, String workspace) {}
 
     public record Title(String title) {}
 
@@ -113,10 +113,15 @@ public final class WorkbenchController {
 
     @PostMapping("/projects")
     public Map<String, String> project(@RequestBody ProjectRequest input) {
-        return Map.of("id", agent.project(input.name(), input.source()));
+        return Map.of("id", agent.project(input.name(), input.source(), input.workspace()));
     }
 
     public record FolderSelection(String path) {}
+
+    @GetMapping("/projects/workspace")
+    public Map<String, String> workspace() {
+        return Map.of("path", agent.defaultWorkspace());
+    }
 
     @PostMapping("/projects/choose-folder")
     public FolderSelection chooseFolder() {
