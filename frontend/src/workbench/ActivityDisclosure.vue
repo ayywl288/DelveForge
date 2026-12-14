@@ -12,7 +12,6 @@ const expanded = computed(() => !props.collapsible || (choice.value ?? !!props.i
 const visited = ref(false)
 watch(expanded, value => { if (value) visited.value = true }, { immediate: true })
 const summary = computed(() => activitySummary(props.tools, props.projectId, props.runState))
-const preview = computed(() => props.tools.flatMap(row => row.previewLinks ?? []).at(-1))
 
 function keepOpen(event: MouseEvent) {
     if (props.collapsible && event.target instanceof Element && event.target.closest('button, summary, a')) {
@@ -30,7 +29,6 @@ function keepOpen(event: MouseEvent) {
                 <Icon class="disclosure" name="chevron" />
             </button>
             <span v-if="!expanded && summary.current" class="activity-current" :title="summary.current">{{ summary.current }}</span>
-            <a v-if="!expanded && preview" class="preview-link" :href="preview" target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
         </div>
         <ol :id="id" v-show="expanded" class="activity-items" @click="keepOpen"><slot v-if="visited" /></ol>
     </li>

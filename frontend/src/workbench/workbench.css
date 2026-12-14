@@ -164,7 +164,6 @@ summary::-webkit-details-marker { display: none; }
 .stderr { border-left: 2px solid var(--bad); }
 .log-label { color: var(--muted); font-weight: 600; }
 .capture-gap { display: block; margin: 2px 0 2px 12px; }
-.preview-link { display: inline-flex; align-items: center; gap: 6px; margin: 6px 6px 2px 0; font-size: 13px; }
 .compose-region { position: relative; width: min(calc(100% - 2 * var(--gutter)), var(--column)); margin: 0 auto; padding: 6px 0 clamp(12px, 2.5vh, 24px); flex: none; }
 .conversation-body.starting { overflow: auto; padding: 20px 0; }
 .starting .compose-region { margin: auto; }

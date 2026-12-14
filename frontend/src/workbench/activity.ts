@@ -9,7 +9,6 @@ export interface ToolActivity {
     values: Record<string, unknown>
     result?: Receipt
     previewState?: PreviewState
-    previewLinks?: string[]
     live?: ActiveTool
     runId?: string | null
 }
@@ -18,7 +17,6 @@ export interface MessageEntry {
     key: string
     message: Message
     accompaniesTools: boolean
-    previewLinks?: string[]
 }
 export type Entry = ToolActivity | MessageEntry
 
@@ -76,10 +74,7 @@ export function timeline(feed: Feed, presentation = previewPresentation(feed.mes
     for (const entry of entries) {
         if (entry.kind === 'tool') {
             const urls = toolPreviews(entry.name, entry.result)
-            entry.previewLinks = urls.filter(url => !presentation.hidden.has(url))
             if (entry.name === 'Preview' && urls[0]) entry.previewState = presentation.hidden.get(urls[0])
-        } else if (entry.message.role === 'assistant') {
-            entry.previewLinks = previews(entry.message.text).filter(url => !presentation.hidden.has(url))
         }
     }
     return entries

@@ -91,6 +91,5 @@ async function more() {
         </div></details>
         <small v-if="processReceipt?.outputGap || gap" class="capture-gap">部分输出未捕获</small>
         <small v-if="row.previewState">{{ previewStates[row.previewState] }}</small>
-        <a v-for="url in row.previewLinks" :key="url" class="preview-link" :href="url" target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
     </li>
 </template>

@@ -5,7 +5,7 @@ import Icon from '../components/NavigationIcon.vue'
 import AssistantMarkdown from './AssistantMarkdown.vue'
 import type { Message } from './api'
 
-const props = defineProps<{ message: Message; previewLinks?: string[] }>()
+const props = defineProps<{ message: Message }>()
 const copying = ref(false)
 const feedback = ref('')
 let reset: number | undefined
@@ -40,8 +40,6 @@ function clock(value: string) {
         </div>
         <template v-if="message.role === 'assistant'">
             <AssistantMarkdown :text="message.text ?? ''" />
-            <a v-for="url in previewLinks" :key="url" class="preview-link" :href="url"
-                target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
             <div v-if="message.text?.trim()" class="reply-actions">
                 <button class="icon-btn" type="button" title="复制回复" aria-label="复制回复"
                     :disabled="copying" @click="copyReply">
