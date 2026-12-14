@@ -307,10 +307,19 @@ final class McpOAuthProtocol {
             throw incompatible("OAuth 动态注册响应校验失败，token_endpoint_auth_method 必须为 none")
                     .at(McpOAuthHttp.Stage.REGISTER, Reason.AUTH_METHOD_MISMATCH, status);
         }
+        if (!client.has("redirect_uris")) {
+            throw incompatible("OAuth 动态注册响应校验失败，缺少 redirect_uris")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.REDIRECT_URIS_MISSING, status);
+        }
+        var redirects = registrationValues(client, "redirect_uris", Reason.REDIRECT_URIS_MALFORMED, status);
+        if (redirects.isEmpty()) {
+            throw incompatible("OAuth 动态注册响应校验失败，redirect_uris 为空列表")
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.REDIRECT_URIS_EMPTY, status);
+        }
         // RFC 6749 §3.1.2.3：可注册多个回调，授权和换码只使用本机生成的完整地址。
-        if (!registrationValues(client, "redirect_uris", Reason.REDIRECT_URIS, status).contains(redirect.toString())) {
+        if (!redirects.contains(redirect.toString())) {
             throw incompatible("OAuth 动态注册响应校验失败，redirect_uris 未精确匹配指定回调")
-                    .at(McpOAuthHttp.Stage.REGISTER, Reason.REDIRECT_URIS, status);
+                    .at(McpOAuthHttp.Stage.REGISTER, Reason.REDIRECT_URIS_NO_MATCH, status);
         }
         if (client.has("grant_types") && !registrationValues(client, "grant_types", Reason.GRANT_TYPES, status).contains("authorization_code")) {
             throw incompatible("OAuth 动态注册响应校验失败，grant_types 不含 authorization_code")

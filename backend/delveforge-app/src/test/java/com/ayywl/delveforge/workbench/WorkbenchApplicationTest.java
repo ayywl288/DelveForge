@@ -170,7 +170,8 @@ class WorkbenchApplicationTest {
         Path log = directory.resolve("delveforge.log");
         var remote = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         String origin = "http://127.0.0.1:" + remote.getAddress().getPort();
-        var reasons = List.of("CLIENT_ID", "AUTH_METHOD_MISSING", "AUTH_METHOD_MISMATCH", "REDIRECT_URIS",
+        var reasons = List.of("CLIENT_ID", "AUTH_METHOD_MISSING", "AUTH_METHOD_MISMATCH",
+                "REDIRECT_URIS_MISSING", "REDIRECT_URIS_EMPTY", "REDIRECT_URIS_MALFORMED", "REDIRECT_URIS_NO_MATCH",
                 "GRANT_TYPES", "RESPONSE_TYPES", "INVALID_JSON", "TIMEOUT");
         var registrations = new java.util.concurrent.atomic.AtomicInteger();
         remote.createContext("/", exchange -> {
@@ -200,7 +201,10 @@ class WorkbenchApplicationTest {
                         case "CLIENT_ID" -> client.remove("client_id");
                         case "AUTH_METHOD_MISSING" -> client.remove("token_endpoint_auth_method");
                         case "AUTH_METHOD_MISMATCH" -> client.put("token_endpoint_auth_method", "client_secret_basic");
-                        case "REDIRECT_URIS" -> client.putArray("redirect_uris").add(origin + "/other?code=private-code");
+                        case "REDIRECT_URIS_MISSING" -> client.remove("redirect_uris");
+                        case "REDIRECT_URIS_EMPTY" -> client.putArray("redirect_uris");
+                        case "REDIRECT_URIS_MALFORMED" -> client.put("redirect_uris", "private-invalid");
+                        case "REDIRECT_URIS_NO_MATCH" -> client.putArray("redirect_uris").add(origin + "/other?code=private-code");
                         case "GRANT_TYPES" -> client.putArray("grant_types").add("private-grant");
                         case "RESPONSE_TYPES" -> client.putArray("response_types").add("private-response");
                         case "INVALID_JSON" -> body = "private-body";
