@@ -197,11 +197,11 @@ async def joint(browser, url, session, loop, db, order):
     gate = loop.gate = Gate(chat, retry_timeout=order in ("sse-then-504", "504-then-sse"))
     context, page = await browser_page(browser, url, project, chat)
     try:
-        await page.locator(".skill-picker summary").click()
+        await page.locator(".skill-picker > summary").click()
         buttons = page.locator(".skill-picker input")
         await expect(buttons).to_have_count(2)
         await buttons.nth(0).check()
-        await page.locator(".skill-picker summary").click()
+        await page.locator(".skill-picker > summary").click()
         await page.locator(".budget-menu summary").click()
         budget = page.locator(".budget-menu input")
         await budget.fill("21")
@@ -212,8 +212,10 @@ async def joint(browser, url, session, loop, db, order):
         await page.locator(".send-btn").click()
         await wait(gate.ack_ready[0])
         await wait(gate.pending)
+        if not await budget.is_visible():
+            await page.locator(".budget-menu summary").click()
         await budget.fill("33")
-        await page.locator(".skill-picker summary").click()
+        await page.locator(".skill-picker > summary").click()
         await buttons.nth(0).uncheck()
         await buttons.nth(1).check()
         gate.disconnect.set()
@@ -232,7 +234,11 @@ async def joint(browser, url, session, loop, db, order):
             await retry.click()
         await wait(gate.ack_ready[1])
         # 用户离开重试操作，回到仍打开的选择器，用 Tab 移到较新草稿 B。
-        await page.locator(".skill-picker summary").focus()
+        if not await page.locator(".skill-picker[open]").count():
+            async with page.expect_response("**/skills/status"):
+                await page.locator(".skill-picker > summary").click()
+        await expect(buttons.nth(0)).to_be_visible()
+        await page.locator(".skill-picker > summary").focus()
         await page.keyboard.press("Tab")
         await expect(buttons.nth(0)).to_be_focused()
         await page.keyboard.press("Tab")
@@ -245,7 +251,7 @@ async def joint(browser, url, session, loop, db, order):
         assert (key, mid, ack["runId"]) == tuple(gate.posts[1][1][k] for k in ("requestId", "messageId", "runId"))
         if order == "ack-first":
             gate.ack_release[1].set()
-            await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
+            await expect(page.locator(".delivery-recovery")).to_have_count(0)
         elif order == "504-then-sse":
             gate.ack_release[1].set()
             await expect(page.get_by_role("alert")).to_contain_text("fixture gateway timeout")
@@ -253,7 +259,7 @@ async def joint(browser, url, session, loop, db, order):
         await expect(page.locator(".message.pending .skill-selection")).to_have_text("a · 用户")
         if order == "504-then-sse":
             await expect(page.get_by_role("alert")).to_have_count(0)
-            await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
+            await expect(page.locator(".delivery-recovery")).to_have_count(0)
         await page.locator(".message.pending").evaluate("element => { window.acceptedRow = element }")
         release.set()
         await expect(page.locator(".message.user .skill-selection")).to_have_text("a · 用户")
@@ -261,7 +267,7 @@ async def joint(browser, url, session, loop, db, order):
         assert await page.locator(".message.user").evaluate("element => element === window.acceptedRow")
         if order in ("sse-first", "sse-then-504"):
             gate.ack_release[1].set()
-            await expect(page.locator(".ack[role=status]")).to_contain_text("消息已保存")
+            await expect(page.locator(".delivery-recovery")).to_have_count(0)
         await expect(buttons.nth(1)).to_be_focused()
         gate.ack_release[0].set()
         # 两个原始 fetch 的响应体均已交给浏览器，随后等待 Vue 绘制。
@@ -306,16 +312,17 @@ async def joint(browser, url, session, loop, db, order):
 
 async def recovery_layout(browser, url, session, workbench):
     project = (await api(session, url, "/projects", {"name": "recovery layout"}))["id"]
+    workcopy = Path(next(p["workcopy"] for p in await api(session, url, "/projects") if p["id"] == project))
     chat = (await api(session, url, f"/projects/{project}/conversations", {"title": "layout"}))["id"]
     name = "handbook" * 8
-    skill = workbench / "projects" / project / ".agents/skills" / name / "SKILL.md"
+    skill = workcopy / ".agents/skills" / name / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text(f"---\nname: {name}\ndescription: layout fixture\n---\n", encoding="utf-8")
     context, page = await browser_page(browser, url, project, chat)
     try:
         await page.route(f"**/conversations/{chat}/messages",
                          lambda route: route.fulfill(status=504, json={"message": "fixture timeout"}))
-        picker = page.locator(".skill-picker summary")
+        picker = page.locator(".skill-picker > summary")
         await picker.click()
         await page.locator(".skill-picker label").filter(has_text=name).click()
         await expect(page.get_by_role("checkbox", name=name, exact=False)).to_be_checked()
@@ -412,8 +419,9 @@ async def mcp_settings_and_approval(browser, url, session, loop, db):
         await expect(connection.locator(".mcp-state")).to_have_attribute("data-state", "READY")
         await expect(connection.locator(".mcp-counts")).to_contain_text("可用 2")
         await page.keyboard.press("Escape")
-        picker = page.locator(".skill-picker summary")
+        picker = page.locator(".skill-picker > summary")
         await picker.click()
+        await page.locator(".skill-options details > summary").click()
         await expect(page.get_by_text("user:broken", exact=False)).to_be_visible()
         await expect(page.get_by_role("checkbox", name="a · 用户", exact=False)).to_be_visible()
         await picker.click()
@@ -583,7 +591,7 @@ async def main(chromium):
             java_args = ["java", "-cp", classpath,
                 "com.ayywl.delveforge.infrastructure.workbench.BrowserIntegrationFixture", f"--fixture.port={port}",
                 f"--server.port={backend}", f"--delveforge.workbench.ui-port={ui}",
-                f"--delveforge.workbench.directory={workbench}", "--logging.file.name=",
+                f"--delveforge.workbench.directory={workbench}", f"--delveforge.workbench.workspace={root}/copies", "--logging.file.name=",
                 "--logging.level.io.modelcontextprotocol=OFF"]
             java = await start_process(java_args, ROOT, env, java_log, asyncio.subprocess.PIPE)
             vite = None

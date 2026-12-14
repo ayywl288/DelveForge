@@ -34,7 +34,7 @@ function leaveMenu(event: PointerEvent) {
     const menu = event.currentTarget as HTMLDetailsElement
     cancelClose()
     delayedClose = window.setTimeout(() => {
-        if (!menu.matches(':hover')) menu.open = false
+        if (!menu.matches(':hover') && !menu.querySelector(':focus-visible')) menu.open = false
     }, 180)
 }
 onMounted(() => document.addEventListener('pointerdown', closeMenu, true))
