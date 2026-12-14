@@ -16,6 +16,7 @@ export interface MessageEntry {
     kind: 'message'
     key: string
     message: Message
+    previewOrigins?: ReadonlySet<string>
     accompaniesTools: boolean
 }
 export type Entry = ToolActivity | MessageEntry
@@ -52,7 +53,7 @@ export function timeline(feed: Feed, presentation = previewPresentation(feed.mes
         }
         const calls = proposedTools(m)
         if (m.text) {
-            entries.push({ kind: 'message', key: messageKey(m), message: m,
+            entries.push({ kind: 'message', key: messageKey(m), message: m, previewOrigins: presentation.origins,
                 accompaniesTools: m.role === 'assistant' && calls.length > 0 })
         }
         for (const call of calls) {
@@ -179,5 +180,6 @@ export function previewPresentation(messages: Message[], activePreviewRouteIds?:
         }
         return links
     })
-    return { hidden, links: [...new Set(mentioned.reverse())].filter(url => !hidden.has(url)) }
+    const origins = new Set([...registered.values()].filter(url => !hidden.has(url)))
+    return { hidden, origins, links: [...new Set(mentioned.reverse())].filter(url => !hidden.has(url)) }
 }

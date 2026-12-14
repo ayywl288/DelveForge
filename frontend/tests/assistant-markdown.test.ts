@@ -53,3 +53,16 @@ it('高亮代码并复制原始换行和特殊字符', async () => {
         vi.unstubAllGlobals()
     }
 })
+
+it('只给活跃的裸预览地址生成正文链接，保留参数并跳过代码和已撤销的地址', () => {
+    const url = 'http://p-4824cfd29a804080b3a0f9a0.localhost:18205'
+    const page = url + '/?id=21&q=test#top'
+    const root = document.createElement('div')
+    const answer = ['- 首页：' + url + '/', '- 详情：' + page + '。', '[' + url + '](' + url + '/guide)',
+        '@' + url, url + '.example.org', 'https://example.org/?q=' + url, '\x60' + page + '\x60', '~~~', page, '~~~'].join('\n')
+    root.innerHTML = renderAssistant(answer, new Set([url]))
+    expect(Array.from(root.querySelectorAll('a'), a => a.href)).toEqual([url + '/', page, url + '/guide'])
+    root.innerHTML = renderAssistant(answer, new Set())
+    expect(root.querySelector('a')).toBeNull()
+    expect(root.textContent).toContain(page)
+})

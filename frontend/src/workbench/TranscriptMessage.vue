@@ -5,7 +5,7 @@ import Icon from '../components/NavigationIcon.vue'
 import AssistantMarkdown from './AssistantMarkdown.vue'
 import type { Message } from './api'
 
-const props = defineProps<{ message: Message }>()
+const props = defineProps<{ message: Message; previewOrigins?: ReadonlySet<string> }>()
 const copying = ref(false)
 const feedback = ref('')
 let reset: number | undefined
@@ -39,7 +39,7 @@ function clock(value: string) {
             <span v-if="message.role === 'pending'">已接收，待处理</span>
         </div>
         <template v-if="message.role === 'assistant'">
-            <AssistantMarkdown :text="message.text ?? ''" />
+            <AssistantMarkdown :preview-origins="previewOrigins" :text="message.text ?? ''" />
             <div v-if="message.text?.trim()" class="reply-actions">
                 <button class="icon-btn" type="button" title="复制回复" aria-label="复制回复"
                     :disabled="copying" @click="copyReply">

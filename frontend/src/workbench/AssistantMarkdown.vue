@@ -2,8 +2,8 @@
 import { computed, ref } from 'vue'
 import { renderAssistant } from './markdown'
 
-const props = defineProps<{ text: string }>()
-const rendered = computed(() => renderAssistant(props.text))
+const props = defineProps<{ text: string; previewOrigins?: ReadonlySet<string> }>()
+const rendered = computed(() => renderAssistant(props.text, props.previewOrigins))
 const feedback = ref('')
 async function copyCode(event: MouseEvent) {
     const target = event.target

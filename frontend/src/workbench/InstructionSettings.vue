@@ -24,7 +24,7 @@ async function save() {
         <label>用户 AGENTS.md
             <textarea v-model="text" rows="9" :disabled="busy" @input="saved = false" />
         </label>
-        <small>适用于所有项目的新任务。项目工作副本的 AGENTS.md 可补充这些指令。</small>
+        <small>用户指令适用于所有项目，工作副本的 AGENTS.md 可补充项目指令。两者修改后从下个新任务生效。排队、执行和暂停中的任务沿用原指令，临时调整可在对话中补充。</small>
         <p v-if="error" role="alert">{{ error }}</p>
         <div class="form-actions">
             <span v-if="saved" role="status">用户指令已保存</span>
