@@ -1,5 +1,6 @@
 import { createApp, h, nextTick, ref } from 'vue'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import TranscriptMessage from '../src/workbench/TranscriptMessage.vue'
 import Transcript from '../src/workbench/Transcript.vue'
 import WorkbenchDetails from '../src/workbench/WorkbenchDetails.vue'
 import { projectRelativePath, recordedChanges, timeline, toolTarget, type ToolActivity } from '../src/workbench/activity'
@@ -168,4 +169,29 @@ describe('对话中的工作过程', () => {
         }
         expect(awaitingReply(entries)).toBe(false)
     })
+})
+
+it('复制回复保留原始 Markdown，失败时提示手动复制，用户消息不显示操作', async () => {
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'))
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const text = '**示例**\n\n正文'
+    const root = document.createElement('div')
+    const app = createApp(() => h('ol', [
+        h(TranscriptMessage, { message: message(1, 'user', '请求') }),
+        h(TranscriptMessage, { message: message(2, 'assistant', text) }),
+        h(TranscriptMessage, { message: message(3, 'assistant', '') }),
+    ]))
+    try {
+        app.mount(root)
+        const buttons = root.querySelectorAll<HTMLButtonElement>('[aria-label="复制回复"]')
+        expect(buttons).toHaveLength(1)
+        buttons[0]!.click()
+        await vi.waitFor(() => expect(root.textContent).toContain('已复制'))
+        expect(writeText).toHaveBeenCalledWith(text)
+        buttons[0]!.click()
+        await vi.waitFor(() => expect(root.textContent).toContain('复制失败'))
+    } finally {
+        app.unmount()
+        vi.unstubAllGlobals()
+    }
 })

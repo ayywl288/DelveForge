@@ -108,7 +108,8 @@ function formatArguments(value: string) {
 </script>
 
 <template>
-    <section v-if="approval || unresolved.length || sessions.length || error || notice" class="external-approval" aria-label="外部操作">
+    <section v-if="approval || unresolved.length || sessions.length || error || notice" class="external-approval"
+        :class="{ 'sessions-only': !approval && !unresolved.length && !error && !notice }" aria-label="外部操作">
         <p v-if="error" role="alert">{{ error }}</p>
         <p v-if="notice" role="status">{{ notice }}</p>
         <template v-if="approval">
@@ -134,7 +135,7 @@ function formatArguments(value: string) {
             </div>
         </template>
         <details v-if="sessions.length" class="session-access">
-            <summary>本会话允许的 MCP 服务</summary>
+            <summary>本会话已允许 {{ sessions.length }} 个 MCP 服务</summary>
             <div v-for="session in sessions" :key="session.server" class="session-entry">
                 <span>{{ session.server }} · {{ session.toolCount }} 个工具</span>
                 <button type="button" :disabled="busy" @click="revoke(session.server)">撤销许可</button>
@@ -176,4 +177,9 @@ function formatArguments(value: string) {
 .session-access summary { width: fit-content; cursor: pointer; }
 .session-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .unresolved-action { border-top: 1px solid var(--line); padding-top: .5rem; margin-top: .5rem; }
+.external-approval.sessions-only { padding: 0; border: 0; margin-bottom: .3rem; }
+.session-access { font-size: 13px; }
+.session-access summary { padding: 6px 3px; color: var(--muted); }
+.session-access summary:hover, .session-access[open] summary { color: var(--accent); }
+.session-entry { border-top: 1px solid var(--line); padding: 4px; }
 </style>

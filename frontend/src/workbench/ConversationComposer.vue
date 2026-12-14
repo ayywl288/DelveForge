@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import Icon from '../components/NavigationIcon.vue'
 import type { Run } from './api'
 import SkillPicker from './SkillPicker.vue'
@@ -19,6 +19,29 @@ const showContinue = computed(() => props.run?.state === 'PAUSED')
 function focusEditorFrom(control?: EventTarget | null) {
     if (control && control === document.activeElement) area.value?.focus({ preventScroll: true })
 }
+const tools = ref<HTMLElement>()
+let delayedClose: number | undefined
+function cancelClose() { window.clearTimeout(delayedClose) }
+function closeMenu(event?: Event) {
+    const menu = tools.value?.querySelector<HTMLDetailsElement>('details[open]')
+    if (!menu || (event?.target instanceof Node && menu.contains(event.target))) return
+    cancelClose()
+    menu.open = false
+    if (!event) menu.querySelector('summary')?.focus()
+}
+function leaveMenu(event: PointerEvent) {
+    if (event.pointerType !== 'mouse') return
+    const menu = event.currentTarget as HTMLDetailsElement
+    cancelClose()
+    delayedClose = window.setTimeout(() => {
+        if (!menu.matches(':hover')) menu.open = false
+    }, 180)
+}
+onMounted(() => document.addEventListener('pointerdown', closeMenu, true))
+onUnmounted(() => {
+    cancelClose()
+    document.removeEventListener('pointerdown', closeMenu, true)
+})
 function submit(event?: SubmitEvent) {
     if (!canSend.value) return
     focusEditorFrom(event?.submitter)
@@ -52,13 +75,15 @@ defineExpose({ focus })
             <label for="task" class="sr-only">{{ active ? '补充或纠正当前任务' : '给 DelveForge 的消息' }}</label>
             <textarea id="task" ref="area" v-model="draft" rows="2" maxlength="64000" @keydown="shortcut"
                 :placeholder="steering ? '补充要求，或纠正正在执行的任务…' : active ? '补充内容会先保存在此对话…' : '描述任务，或询问项目中的代码…'" />
-            <div class="composer-tools">
-                <details v-if="!active && !queued && run?.state !== 'PAUSED'" class="budget-menu">
+            <div ref="tools" class="composer-tools" @keydown.esc="closeMenu()" @focusin="closeMenu">
+                <details v-if="!active && !queued && run?.state !== 'PAUSED'" class="budget-menu"
+                    name="composer-menu" @pointerenter="cancelClose" @pointerleave="leaveMenu">
                     <summary><Icon name="sliders" />任务额度</summary>
                     <label>任务请求总上限<input v-model.number="limit" type="number" min="1" max="10000" :placeholder="String(defaultLimit ?? '')"><small>1 至 10,000 次请求</small></label>
                 </details>
                 <span v-else class="composer-context"><Icon name="conversation" />{{ steering ? '任务中可随时补充' : active ? '等待执行状态确认' : '继续当前任务' }}</span>
-                <SkillPicker :key="conversation" :conversation="conversation" v-model="selected" />
+                <SkillPicker :key="conversation" :conversation="conversation" v-model="selected"
+                    name="composer-menu" @pointerenter="cancelClose" @pointerleave="leaveMenu" />
                 <span class="shortcut">Ctrl / ⌘ + Enter</span>
                 <button v-if="active && run?.state !== 'STOPPING'" class="stop-btn" type="button" title="停止任务" aria-label="停止任务" :disabled="pending" @click="emit('control','stop')"><Icon name="stop" /></button>
                 <slot name="models" />
