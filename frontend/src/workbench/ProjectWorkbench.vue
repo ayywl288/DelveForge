@@ -21,7 +21,7 @@ import { useWorkbench } from './useWorkbench'
 import { publicRead } from './publicRead'
 import './workbench-settings.css'
 
-const { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
+const { rememberMcpSelection, projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
     loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit, reconnecting,
     catalogRevision, environmentRevision, selectProject, selectConversation,
     createProject, createConversation, send, control, action } = useWorkbench()
@@ -217,7 +217,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                     <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
                     <InstructionSettings v-if="settingsCategory === 'preferences'" />
                     <McpSettings v-else-if="settingsCategory === 'mcp'" :show-on-return="initialCategory === 'mcp'"
-                        @updated="approvalRevision++" />
+                        @authorizing="rememberMcpSelection" @updated="approvalRevision++" />
                     <ProviderSettings v-else-if="settingsCategory === 'model'" :catalog="catalog"
                         :initial="settingsProvider" :choice="feed.model" :refresh="refreshCatalog" />
                     <p v-else-if="!project" class="muted">选择项目后可查看工作副本。</p>

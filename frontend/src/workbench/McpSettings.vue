@@ -67,7 +67,7 @@ const stateLabel: Record<State, string> = {
 }
 
 const props = defineProps<{ showOnReturn?: boolean }>()
-const emit = defineEmits<{ updated: [] }>()
+const emit = defineEmits<{ updated: []; authorizing: [] }>()
 const heading = ref<HTMLHeadingElement>()
 const editor = ref<HTMLFormElement>()
 const clientId = ref<HTMLInputElement>()
@@ -90,7 +90,7 @@ const callback = ref('')
 const copyStatus = ref('')
 const inspection = ref<{ id: string; panel: Inspection }>()
 let opener: HTMLElement | undefined
-let refreshTimer: number | undefined
+const authorizationSaved = ref(false)
 
 function isInspecting(id: string, panel: Inspection) {
     return inspection.value?.id === id && inspection.value.panel === panel
@@ -146,6 +146,7 @@ async function load(replacePending = false) {
 }
 
 async function showQuick() {
+    authorizationSaved.value = false
     quick.value = true
     await nextTick()
     quickInput.value?.focus()
@@ -157,15 +158,8 @@ async function closeQuick() {
     addButton.value?.focus()
 }
 
-function submitQuick() {
-    authorizationOpened()
-    window.setTimeout(() => {
-        quickUrl.value = ''
-        void closeQuick()
-    }, 0)
-}
-
 async function setup(event: MouseEvent, connection?: Connection, focusClientId = false) {
+    authorizationSaved.value = false
     const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
     const menu = trigger?.closest('[popover]')
     opener = quick.value ? addButton.value
@@ -333,11 +327,6 @@ function disconnect(server: Server) {
     void update(() => request(connectionUrl(server, 'disconnect'), { revision: server.revision }))
 }
 
-function authorizationOpened() {
-    window.clearTimeout(refreshTimer)
-    refreshTimer = window.setTimeout(() => { void load() }, 900)
-}
-
 function focused() {
     void load()
 }
@@ -345,6 +334,12 @@ function focused() {
 onMounted(async () => {
     window.addEventListener('focus', focused)
     if (props.showOnReturn) {
+        const url = new URL(window.location.href)
+        if (url.searchParams.get('oauth') === 'saved') {
+            authorizationSaved.value = true
+            url.searchParams.delete('oauth')
+            window.history.replaceState(window.history.state, '', url)
+        }
         await nextTick()
         heading.value?.focus()
     }
@@ -352,7 +347,6 @@ onMounted(async () => {
 })
 onUnmounted(() => {
     window.removeEventListener('focus', focused)
-    window.clearTimeout(refreshTimer)
 })
 </script>
 
@@ -367,14 +361,15 @@ onUnmounted(() => {
                     @click="showQuick">添加服务</button>
             </div>
         </div>
+        <p v-if="authorizationSaved && !edit && !quick" class="mcp-note" role="status">授权已保存，连接状态和可用工具见下方列表。</p>
         <p v-if="!edit && (error || status?.configError)" class="mcp-error" role="alert">
             {{ error || status?.configError }}
         </p>
         <p v-if="loading && !status" class="mcp-note" role="status">正在读取连接…</p>
 
         <form v-if="quick" class="mcp-editor mcp-quick" aria-label="添加 MCP 服务"
-            action="/api/workbench/mcp/connections/connect" method="post" target="_blank" rel="noopener"
-            @submit="submitQuick">
+            action="/api/workbench/mcp/connections/connect" method="post"
+            @submit="emit('authorizing')">
             <input type="hidden" name="configRevision" :value="status?.configRevision">
             <label for="mcp-quick-url">MCP 服务 URL</label>
             <input id="mcp-quick-url" ref="quickInput" v-model.trim="quickUrl" name="url" type="url" required
@@ -499,7 +494,7 @@ onUnmounted(() => {
                             <template v-else-if="server.connection.authentication === 'OAUTH'">
                                 <form v-if="server.enabled && server.state !== 'AUTHORIZING' && server.state !== 'READY'"
                                     :action="'/api/workbench' + connectionUrl(server, 'authorize')"
-                                    method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
+                                    method="post" @submit="emit('authorizing')">
                                     <input type="hidden" name="revision" :value="server.revision">
                                     <button type="submit" :disabled="saving || !!edit"
                                         :class="{ primary: server.state === 'NOT_AUTHORIZED'
@@ -532,7 +527,7 @@ onUnmounted(() => {
                                     <template v-if="server.connection.authentication === 'OAUTH'">
                                         <form v-if="server.state === 'READY'"
                                             :action="'/api/workbench' + connectionUrl(server, 'authorize')"
-                                            method="post" target="_blank" rel="noopener" @submit="authorizationOpened">
+                                            method="post" @submit="emit('authorizing')">
                                             <input type="hidden" name="revision" :value="server.revision">
                                             <button type="submit" :disabled="saving || !!edit">重新授权</button>
                                         </form>

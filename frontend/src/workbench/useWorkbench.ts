@@ -4,6 +4,7 @@ import { isTransportError, request, type Ack, type Conversation, type Feed, type
 import { useSubmission } from './submission'
 
 const selectionKey = 'delveforge.workbench.selection'
+const mcpReturnKey = selectionKey + '.mcpReturn'
 const key = (kind: string, id: string) => 'delveforge.workbench.' + kind + '.' + id
 const blankFeed = (foregrounds: Foreground[] = []): Feed => ({ messages: [], runs: [], foregrounds })
 
@@ -38,6 +39,11 @@ export function useWorkbench() {
     let unsubscribe: (() => void) | undefined
     function tell(e: unknown) { error.value = e instanceof Error ? e.message : String(e) }
     function remember() { localStorage.setItem(selectionKey, JSON.stringify([projectId.value, conversationId.value])) }
+
+    // 授权期间其他标签页可能改变全局选择。这里只保存当前标签页的两个 ID，草稿仍由 submission 管理。
+    function rememberMcpSelection() {
+        sessionStorage.setItem(mcpReturnKey, JSON.stringify([projectId.value, conversationId.value]))
+    }
 
     function closeStream() {
         unsubscribe?.()
@@ -100,7 +106,12 @@ export function useWorkbench() {
     }
     async function load() {
         let selected: string[] = []
-        try { selected = JSON.parse(localStorage.getItem(selectionKey) ?? '[]') || [] } catch { /* 使用默认项目。 */ }
+        try {
+            const returning = new URLSearchParams(window.location.search).get('settings') === 'mcp'
+            const saved = returning ? sessionStorage.getItem(mcpReturnKey) : null
+            sessionStorage.removeItem(mcpReturnKey)
+            selected = JSON.parse(saved ?? localStorage.getItem(selectionKey) ?? '[]') || []
+        } catch { /* 使用默认项目。 */ }
         const turn = navigation
         try {
             const list = await request<Project[]>('/projects')
@@ -206,7 +217,7 @@ export function useWorkbench() {
             if (id === conversationId.value) limit.value = ''
         })
     }
-    return { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings,
+    return { rememberMcpSelection, projects, conversations, projectId, conversationId, project, conversation, feed, run, settings,
         active, elsewhere, loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit,
         reconnecting, catalogRevision, environmentRevision,
         selectProject, selectConversation, createProject, createConversation, send, control, action }

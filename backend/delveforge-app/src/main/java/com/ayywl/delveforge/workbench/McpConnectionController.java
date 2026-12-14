@@ -94,7 +94,7 @@ public final class McpConnectionController {
         form.append("<button type=submit>确认并继续授权</button></form>");
         return page(HttpStatus.OK, false, "确认 OAuth 授权服务器",
                 "服务 " + result.resource() + " 公布了以下授权地址。请核对完整域名和路径，只选择你信任的地址。"
-                        + "取消可直接关闭本页，当前设置不会改变。", form.toString());
+                        + "如需取消，请返回 MCP 服务设置，当前设置不会改变。", form.toString());
     }
 
     @PostMapping("/connections/{id}/remove")
@@ -122,6 +122,9 @@ public final class McpConnectionController {
                     first(issuer), first(code), error != null);
         }
         LOG.info("MCP OAuth callback result={}", outcome.slug());
+        if (outcome == McpAuthorizationResult.SAVED) {
+            return redirect(URI.create(workbench() + "&oauth=saved"));
+        }
         return redirect(URI.create(RESULT + outcome.slug()));
     }
 

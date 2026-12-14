@@ -217,7 +217,7 @@ async def configure_public(context, page, panel, evidence):
     await expect(connection).to_contain_text("未授权")
 
 
-async def start_ordinary(context, panel, fixture, evidence):
+async def start_ordinary(panel, fixture, evidence):
     add = panel.get_by_role("button", name="添加服务")
     await expect(add).to_be_enabled()
     await add.press("Enter")
@@ -228,37 +228,35 @@ async def start_ordinary(context, panel, fixture, evidence):
     await capture(panel.page, evidence, "url-only", panel.page.get_by_role("dialog"))
     await panel.get_by_text("高级设置", exact=True).click()
     await panel.get_by_label("允许本机 HTTP 调试").check()
-    async with context.expect_page() as opened:
-        await panel.get_by_role("button", name="连接", exact=True).press("Enter")
-    return await opened.value
+    await panel.get_by_role("button", name="连接", exact=True).press("Enter")
 
 
-async def authorize(context, page, panel, name, evidence, action="连接并授权", valid=True, opened=None):
-    if opened is None:
-        async with context.expect_page() as popup:
-            await row(panel, name).get_by_role("button", name=action).press("Enter")
-        opened = await popup.value
-    consent = opened
-    await expect(consent.get_by_role("heading", name="Fixture consent")).to_be_visible()
-    await consent.get_by_role("button", name="Allow read").press("Enter")
-    title = "授权已保存" if valid else "令牌资源与连接不匹配"
-    await expect(consent.get_by_role("heading", name=title)).to_be_visible()
-    assert "?" not in consent.url and "private-fixture-resource" not in await consent.locator("main").inner_text()
-    assert await consent.locator("main").evaluate("(main) => getComputedStyle(main).borderRadius === '15px'")
-    back = consent.get_by_role("link", name="返回 MCP 服务设置")
-    await consent.keyboard.press("Tab")
-    await expect(back).to_be_focused()
-    assert await back.evaluate("(link) => getComputedStyle(link).outlineStyle === 'solid'")
-    await capture(consent, evidence, "complete" if valid else "failed", consent.locator("main"))
-    await consent.keyboard.press("Enter")
-    panel = consent.get_by_role("region", name="MCP 服务")
+async def authorize(page, panel, name, evidence, valid=True, quick=False):
+    if not quick:
+        await row(panel, name).get_by_role("button", name="连接并授权").press("Enter")
+    await expect(page.get_by_role("heading", name="Fixture consent")).to_be_visible()
+    await page.get_by_role("button", name="Allow read").press("Enter")
+    if not valid:
+        await expect(page.get_by_role("heading", name="令牌资源与连接不匹配")).to_be_visible()
+        assert "?" not in page.url and "private-fixture-resource" not in await page.locator("main").inner_text()
+        assert await page.locator("main").evaluate("(main) => getComputedStyle(main).borderRadius === '15px'")
+        back = page.get_by_role("link", name="返回 MCP 服务设置")
+        await page.keyboard.press("Tab")
+        await expect(back).to_be_focused()
+        assert await back.evaluate("(link) => getComputedStyle(link).outlineStyle === 'solid'")
+        await capture(page, evidence, "failed", page.locator("main"))
+        await page.keyboard.press("Enter")
     await expect(panel.get_by_role("heading", name="MCP 服务")).to_be_focused()
+    assert page.context.pages == [page] and page.url.endswith("/?settings=mcp")
+    await expect(page.locator("#task")).to_have_value("未发送的测试草稿")
+    saved = panel.get_by_text("授权已保存", exact=False)
     if valid:
+        await expect(saved).to_be_visible()
         await expect_ready(row(panel, name))
+        await capture(page, evidence, "complete", page.get_by_role("dialog"))
     else:
+        await expect(saved).to_have_count(0)
         await expect(row(panel, name)).to_have_count(0)
-    await page.close()
-    return consent, panel
 
 
 async def propose(page, db, chat, server, tool):
@@ -464,6 +462,11 @@ async def verify(chromium, evidence):
                         browser = await driver.chromium.launch(executable_path=chromium, headless=True)
                         try:
                             context, page = await browser_page(browser, ui, project, chat)
+                            # 模拟另一标签页在授权期间切换对话，返回时仍应恢复发起页的选择和草稿。
+                            other = (await api(session, ui, f"/projects/{project}/conversations", {"title": "Other"}))["id"]
+                            await page.add_init_script("""if (sessionStorage.getItem('delveforge.workbench.selection.mcpReturn'))
+                                localStorage.setItem('delveforge.workbench.selection', %s)""" % json.dumps(json.dumps([project, other])))
+                            await page.locator("#task").fill("未发送的测试草稿")
                             dialog = await settings(page, "用户偏好")
                             await expect(dialog.get_by_label("用户 AGENTS.md")).to_be_visible()
                             dialog = await settings(page, "模型与用量")
@@ -476,22 +479,22 @@ async def verify(chromium, evidence):
                             public = "oauth-public"
 
                             oauth.wrong_token_resource = True
-                            consent = await start_ordinary(context, panel, oauth, evidence)
-                            page, panel = await authorize(context, page, panel, dcr, evidence, valid=False, opened=consent)
+                            await start_ordinary(panel, oauth, evidence)
+                            await authorize(page, panel, dcr, evidence, valid=False, quick=True)
                             oauth.wrong_token_resource = False
                             oauth.choices = True
-                            consent = await start_ordinary(context, panel, oauth, evidence)
-                            choices = consent.get_by_role("radio")
+                            await start_ordinary(panel, oauth, evidence)
+                            choices = page.get_by_role("radio")
                             await expect(choices).to_have_count(2)
-                            await expect(consent.locator("input:checked")).to_have_count(0)
+                            await expect(page.locator("input:checked")).to_have_count(0)
                             assert len(oauth.registrations) == 1
-                            await capture(consent, evidence, "issuer-choice", consent.locator("main"))
-                            await consent.get_by_role("radio", name=oauth.issuer("dcr")).check()
-                            await consent.get_by_role("button", name="确认并继续授权").click()
-                            page, panel = await authorize(context, page, panel, dcr, evidence, opened=consent)
+                            await capture(page, evidence, "issuer-choice", page.locator("main"))
+                            await page.get_by_role("radio", name=oauth.issuer("dcr")).check()
+                            await page.get_by_role("button", name="确认并继续授权").click()
+                            await authorize(page, panel, dcr, evidence, quick=True)
                             await add_public(panel, oauth, backend_port)
                             await configure_public(context, page, panel, evidence)
-                            page, panel = await authorize(context, page, panel, public, evidence)
+                            await authorize(page, panel, public, evidence)
                             assert len(oauth.registrations) == 2 and oauth.exchanges == ["dcr", "dcr", "public"]
 
                             config = root / "mcp.json"
