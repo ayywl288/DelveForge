@@ -41,6 +41,9 @@ final class ModelRequests {
             if (reported != null) {
                 store.usage(run, reported);
             }
+            if (reply.usage() != null) {
+                store.cacheUsage(run, reply.usage());
+            }
             return Optional.of(reply);
         } catch (AgentModelFailure failure) {
             failureDetail = describe(failure);

@@ -78,10 +78,17 @@ public record RunCapabilities(String instructions, List<Skill> catalog, List<Rem
     }
 
     public boolean searchable() {
-        return tools.contains(McpToolSelection.SEARCH);
+        return tools.stream().anyMatch(tool -> McpToolSelection.NAME.equals(tool.name()));
+    }
+
+    public boolean fixedMcp() {
+        return tools.stream().anyMatch(tool -> McpToolSelection.CALL_NAME.equals(tool.name()));
     }
 
     public RunCapabilities withRoutes(List<RemoteTool> routes) {
+        if (fixedMcp()) {
+            return new RunCapabilities(instructions, catalog, routes, tools, diagnostics, mcpCatalogues);
+        }
         var definitions = new ArrayList<>(effectiveTools(routes));
         if (tools.contains(SkillSearch.TOOL)) {
             definitions.add(SkillSearch.TOOL);

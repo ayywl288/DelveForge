@@ -176,7 +176,8 @@ final class WorkbenchChatModel implements AgentModelPort {
         var stored = SpringMessages.store(config.choice(), parts, prefixHash);
         String text = output.getText() == null ? "" : output.getText();
         var reported = total == null ? null : new AgentProtocol.Usage(
-                number(usage.getPromptTokens()), number(usage.getCompletionTokens()), total, cachedInput(usage), null);
+                number(usage.getPromptTokens()), number(usage.getCompletionTokens()), total,
+                wire.cacheHit != null ? wire.cacheHit : cachedInput(usage), wire.cacheMiss);
         var reply = new AgentProtocol.Reply(text, calls, total, reported, null, stored);
         // 最终答复可以没有新的推理文本。后续请求可将它投影为公开历史资料。
         if (tools && !calls.isEmpty() && !SpringMessages.replayable(config.choice(), reply.assistantMessage(text))) {

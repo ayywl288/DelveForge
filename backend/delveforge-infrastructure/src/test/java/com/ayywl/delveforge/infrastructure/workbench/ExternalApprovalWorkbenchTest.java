@@ -127,10 +127,23 @@ class ExternalApprovalWorkbenchTest {
         when(models.freeze(choice)).thenReturn(frozen);
         AgentModelPort approvalModel = (history, tools) -> {
             if (history.getLast().role().equals("user") && history.getLast().text().equals("merge!")) {
-                var definition = tools.stream().filter(tool -> tool.name().contains(TOOL)).findFirst();
+                var available = new java.util.ArrayList<AgentProtocol.ToolSpec>();
+                for (var message : history) {
+                    if (message.text().startsWith("本任务 MCP 服务")) {
+                        try {
+                            for (var item : json.readTree(message.text().split("当前定义：", 2)[1])) {
+                                available.add(new AgentProtocol.ToolSpec(item.path("id").asText(),
+                                        item.path("description").asText(), item.path("schema").toString()));
+                            }
+                        } catch (java.io.IOException invalid) {
+                            throw new AssertionError(invalid);
+                        }
+                    }
+                }
+                var definition = available.stream().filter(tool -> tool.name().contains(TOOL)).findFirst();
                 if (definition.isPresent()) {
                     String proposed = proposalArguments == null ? arguments().toString() : proposalArguments;
-                    return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("propose",
+                    return new AgentProtocol.Reply("", List.of(mcpCall("propose",
                             definition.get().name(), proposed)), 1L);
                 }
             }
@@ -220,7 +233,7 @@ class ExternalApprovalWorkbenchTest {
         assertEquals(change ? "INCOMPLETE" : "NO_MATCH", result.path("catalogueStatus").asText());
         assertEquals(change ? "CHANGED" : "", result.at("/catalogueIssues/fixture").asText());
         assertEquals(0, result.path("value").size());
-        assertEquals(change, requests.getLast().size() < requests.getFirst().size());
+        assertEquals(requests.getFirst(), requests.getLast());
         assertTrue(store.searchHits(run).ids().isEmpty());
         assertEquals(0, writes.get());
     }
@@ -257,7 +270,9 @@ class ExternalApprovalWorkbenchTest {
                 .findFirst().orElseThrow().definition();
         String run = agent.receive(chat, "initial", "search catalogue").runId();
         finished(run);
-        assertEquals(List.of(false, true, false), requests.stream().map(tools -> tools.contains(tail)).toList());
+        assertEquals(3, requests.size());
+        assertTrue(requests.stream().allMatch(tools -> tools.equals(requests.getFirst()) && !tools.contains(tail)));
+        assertTrue(store.disclosures(run, 0).ids().contains(tail.name()));
         var jdbc = new JdbcTemplate(database);
         assertEquals(4, jdbc.queryForObject("SELECT requests FROM run WHERE id=?", Integer.class, run));
         assertEquals(0, jdbc.queryForObject("SELECT accepted FROM model_turn WHERE run_id=? AND text='superseded'",
@@ -294,8 +309,55 @@ class ExternalApprovalWorkbenchTest {
         assertTrue(store.searchHits(run).ids().isEmpty());
         assertEquals(run, agent.start(chat));
         finished(run);
-        assertEquals(List.of(false, true, false), requests.stream().map(tools -> tools.contains(tail)).toList());
+        assertEquals(3, requests.size());
+        assertTrue(requests.stream().allMatch(tools -> tools.equals(requests.getFirst()) && !tools.contains(tail)));
+        assertTrue(store.disclosures(run, 0).ids().contains(tail.name()));
         assertEquals(0, writes.get());
+    }
+
+    @Test
+    void repeatedCallsReuseOneSearchButStillRequireSeparateApprovals() throws Exception {
+        configureCatalogue();
+        var requests = new CopyOnWriteArrayList<List<AgentProtocol.ToolSpec>>();
+        catalogueModel = (history, tools) -> {
+            requests.add(tools);
+            int turn = requests.size();
+            if (turn == 1) {
+                return searchTail();
+            }
+            if (turn <= 3) {
+                try {
+                    var receipt = history.stream().filter(m -> "search_mcp_tools".equals(m.toolName()))
+                            .findFirst().orElseThrow();
+                    var definition = json.readTree(receipt.text()).at("/value/0");
+                    assertTrue(definition.path("schema").isObject());
+                    return new AgentProtocol.Reply("", List.of(mcpCall("step-" + turn,
+                            definition.path("id").asText(), "{\"key\":\"sample\"}")), 1L);
+                } catch (IOException invalid) {
+                    throw new AssertionError(invalid);
+                }
+            }
+            return new AgentProtocol.Reply("done", List.of(), 17L, new AgentProtocol.Usage(11L, 6L, 17L, 4L, 7L));
+        };
+        String run = agent.receive(chat, "reuse", "search once").runId();
+        for (int turn = 2; turn <= 3; turn++) {
+            var call = awaiting(run);
+            assertEquals("step-" + turn, call.providerId());
+            assertEquals(turn - 2, writes.get());
+            agent.decideApproval(chat, call.id(), true);
+        }
+        finished(run);
+        assertEquals(2, writes.get());
+        assertEquals(4, requests.size());
+        assertTrue(requests.stream().allMatch(requests.getFirst()::equals));
+        var jdbc = new JdbcTemplate(database);
+        assertEquals(1, jdbc.queryForObject("SELECT searches FROM mcp_run_metrics WHERE run_id=?", Integer.class, run));
+        assertEquals(2, jdbc.queryForObject("SELECT successes FROM mcp_run_metrics WHERE run_id=?", Integer.class, run));
+        assertEquals(4, jdbc.queryForObject("SELECT cache_hit FROM prompt_usage WHERE run_id=?", Integer.class, run));
+        var history = store.disclosures(run, Long.MAX_VALUE);
+        assertEquals(history.ids(), history.recent());
+        assertEquals(history.ids(), history.covered());
+        assertEquals(1, history.ids().size());
     }
 
     @ParameterizedTest
@@ -311,7 +373,7 @@ class ExternalApprovalWorkbenchTest {
         var expected = mcp.discover().stream().filter(tool -> tool.name().equals("tail_item"))
                 .findFirst().orElseThrow().definition();
         assertTrue(expected.schema().contains("9007199254740993"));
-        var candidate = new AgentProtocol.ToolCall("guessed", expected.name(), "{\"key\":\"sample\"}");
+        var candidate = mcpCall("guessed", expected.name(), "{\"key\":\"sample\"}");
         catalogueModel = (history, tools) -> {
             requests.add(tools);
             replies.add(history.getLast());
@@ -330,17 +392,18 @@ class ExternalApprovalWorkbenchTest {
         assertEquals(2, requests.size());
         assertTrue(requests.getFirst().stream().anyMatch(spec -> spec.name().equals("search_mcp_tools")));
         assertFalse(requests.getFirst().contains(expected));
-        assertTrue(requests.get(1).contains(expected));
+        assertEquals(requests.getFirst(), requests.get(1));
         var skipped = json.readTree(replies.get(1).text());
         assertTrue(skipped.path("notStarted").asBoolean());
         assertTrue(skipped.path("detail").asText().contains("search_mcp_tools"));
         var jdbc = new JdbcTemplate(database);
         String result = jdbc.queryForObject("SELECT result FROM invocation WHERE provider_id='search'", String.class);
         assertEquals(expected.name(), json.readTree(result).at("/value/0/id").asText());
-        assertFalse(result.contains("schema"));
-        assertFalse(result.contains("9007199254740993"));
+        assertTrue(json.readTree(result).at("/value/0/schema").isObject());
+        assertTrue(result.contains("9007199254740993"));
         assertFalse(store.capabilities(run).tools().contains(expected));
-        assertTrue(store.decisionCapabilities(run, pending.id()).tools().contains(expected));
+        assertTrue(store.decisionCapabilities(run, pending.id()).remoteTools().stream()
+                .anyMatch(route -> route.definition().equals(expected)));
 
         revisedSchema = change;
         agent.decideApproval(chat, pending.id(), true);
@@ -823,7 +886,7 @@ class ExternalApprovalWorkbenchTest {
         RemoteTool route = frozen.remoteTools().stream()
                 .filter(tool -> tool.server().equals(serverId) && tool.name().equals(TOOL)).findFirst().orElseThrow();
         assertTrue(store.assistant(run, new AgentProtocol.Reply("", List.of(
-                new AgentProtocol.ToolCall("proposal", route.definition().name(), arguments().toString())), 0L)));
+                mcpCall("proposal", route.definition().name(), arguments().toString())), 0L)));
         Workbench.Call call = store.pending(run).getFirst();
         ExternalAction action = mcp.approval(route, arguments(), frozen);
         assertTrue(store.requestApproval(call, action));
@@ -1043,5 +1106,10 @@ class ExternalApprovalWorkbenchTest {
         }
         merged = !unconfirmedWriteReply;
         return loseWriteReply ? null : Map.of("content", List.of(), "structuredContent", Map.of("merged", merged));
+    }
+
+    private static AgentProtocol.ToolCall mcpCall(String call, String id, String args) {
+        return new AgentProtocol.ToolCall(call, "call_mcp_tool",
+                "{\"id\":\"" + id + "\",\"arguments\":" + args + "}");
     }
 }

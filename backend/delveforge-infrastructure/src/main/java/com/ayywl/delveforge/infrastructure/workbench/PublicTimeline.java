@@ -11,7 +11,7 @@ import java.util.Map;
 /** 历史 GET、SSE 首帧与游标读取共用公开字段；私有模型部件不离开宿主。 */
 final class PublicTimeline {
     private static final String RECORD = """
-            SELECT r.seq,r.run_id,r.role,r.text,r.calls,r.provider_id,r.tool_name,r.recorded_at,
+            SELECT r.seq,r.run_id,r.role,r.text,%s AS calls,r.provider_id,COALESCE(call.name,r.tool_name) AS tool_name,r.recorded_at,
                    COALESCE('input:'||i.seq,'record:'||r.seq) AS messageId,i.request_id AS requestId,
                    call.assistant_seq, %s AS accepted_selection
             FROM record r LEFT JOIN input i ON %s AND i.conversation_id=r.conversation_id
@@ -39,7 +39,9 @@ final class PublicTimeline {
         var columns = jdbc.queryForList("SELECT name FROM pragma_table_info('input')", String.class);
         linked = columns.contains("record_seq");
         String selection = columns.contains("selected_skills") ? "i.selected_skills" : "NULL";
-        records = RECORD.formatted(selection, linked ? "i.record_seq=r.seq" : "i.seq IS NULL");
+        String calls = jdbc.queryForObject("SELECT count(*) FROM pragma_table_info('record') WHERE name='display_calls'",
+                Integer.class) == 1 ? "COALESCE(r.display_calls,r.calls)" : "r.calls";
+        records = RECORD.formatted(calls, selection, linked ? "i.record_seq=r.seq" : "i.seq IS NULL");
         pending = PENDING.formatted(selection);
     }
 

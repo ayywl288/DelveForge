@@ -71,6 +71,8 @@ public final class ConversationContext {
     private final AgentContextBudget budget;
     private final ConversationRetention retention;
     private final long searchBatch;
+    private final String mcpMaterial;
+    private final String mcpNotice;
 
     // 只在各 Run 内暂缓无效摘要。持久检查点由 SQLite 持有，关闭任务后可释放重试位置。
     private final ConcurrentHashMap<String, Deferred> deferred;
@@ -91,12 +93,14 @@ public final class ConversationContext {
 
     public ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
             AgentContextBudget budget, RunCapabilities capabilities) {
-        this(store, model, counter, budget, capabilities, new ConcurrentHashMap<>(), 0);
+        this(store, model, counter, budget, capabilities, new ConcurrentHashMap<>(), 0, "", "");
     }
 
     private ConversationContext(Workbench store, AgentModelPort model, AgentTokenCounter counter,
             AgentContextBudget budget, RunCapabilities capabilities, ConcurrentHashMap<String, Deferred> deferred,
-            long searchBatch) {
+            long searchBatch, String mcpMaterial, String mcpNotice) {
+        this.mcpMaterial = mcpMaterial;
+        this.mcpNotice = mcpNotice;
         this.searchBatch = searchBatch;
         this.deferred = deferred;
         this.capabilities = capabilities;
@@ -108,14 +112,36 @@ public final class ConversationContext {
         this.retention = new ConversationRetention(store, model, counter, budget, tools);
     }
 
+    McpToolSelection selection() {
+        return new McpToolSelection(counter, budget.usableInputTokens());
+    }
+
     /** 摘要、历史裁剪和真正发出的请求共用本次工具视图。 */
-    ConversationContext decision(String run, RemoteTools remote) {
+    ConversationContext decision(String run, RemoteTools remote, long through) {
         if (capabilities.mcpCatalogues().isEmpty() && capabilities.remoteTools().isEmpty()) {
             return this;
         }
         var hits = capabilities.searchable() ? store.searchHits(run) : new Workbench.SearchHits(0, List.of());
         var live = McpToolSelection.inspect(capabilities, remote, !hits.ids().isEmpty());
-        var selection = new McpToolSelection(counter, budget.usableInputTokens());
+        var selection = selection();
+        if (capabilities.fixedMcp()) {
+            var history = store.disclosures(run, through);
+            var ids = new java.util.LinkedHashSet<String>();
+            capabilities.remoteTools().forEach(tool -> ids.add(tool.definition().name()));
+            ids.addAll(history.ids());
+            var available = live.tools().stream().filter(tool -> ids.contains(tool.definition().name())).toList();
+            var byId = available.stream().collect(java.util.stream.Collectors.toMap(t -> t.definition().name(), t -> t));
+            var restored = new java.util.LinkedHashSet<>(history.recent());
+            restored.addAll(history.covered());
+            capabilities.remoteTools().forEach(tool -> restored.add(tool.definition().name()));
+            var material = selection.material(capabilities,
+                    restored.stream().map(byId::get).filter(java.util.Objects::nonNull).toList());
+            String notice = live.issues().isEmpty() ? ""
+                    : "宿主通知：以下 MCP 服务当前不可用，旧定义不能调用。目录变化需新任务重新发现。"
+                            + new java.util.TreeMap<>(live.issues());
+            return new ConversationContext(store, model, counter, budget, capabilities.withRoutes(available),
+                    deferred, hits.batch(), material, notice);
+        }
         var selected = capabilities.searchable() ? selection.select(capabilities, live.tools(), hits.ids())
                 : capabilities.withRoutes(capabilities.remoteTools().stream().filter(live.tools()::contains).toList());
         if (!live.issues().isEmpty()) {
@@ -129,7 +155,7 @@ public final class ConversationContext {
             selected = new RunCapabilities(selected.instructions(), selected.catalog(), selected.remoteTools(),
                     selected.tools(), diagnostics, selected.mcpCatalogues());
         }
-        return new ConversationContext(store, model, counter, budget, selected, deferred, hits.batch());
+        return new ConversationContext(store, model, counter, budget, selected, deferred, hits.batch(), "", "");
     }
 
     long searchBatch() {
@@ -232,6 +258,16 @@ public final class ConversationContext {
     }
 
     public List<Message> build(Workbench.Snapshot snapshot) {
+        var messages = buildHistory(snapshot);
+        if (messages.isEmpty() || mcpNotice.isEmpty()) {
+            return messages;
+        }
+        var notified = new ArrayList<>(messages);
+        notified.add(Message.text("user", mcpNotice));
+        return retention.count(notified) <= budget.usableInputTokens() ? notified : messages;
+    }
+
+    private List<Message> buildHistory(Workbench.Snapshot snapshot) {
         Run run = snapshot.run();
         Context ctx = snapshot.context();
         List<Entry> records = ctx.records();
@@ -240,6 +276,11 @@ public final class ConversationContext {
             return pause(run, "历史工具调用与回执未完整配对，无法安全重放。请检查本对话的原始记录。");
         }
         Originals originals = retention.originals(run.conversationId(), ctx.through());
+        if (!mcpMaterial.isEmpty()) {
+            var prefix = new ArrayList<>(originals.messages());
+            prefix.add(Message.text("user", mcpMaterial));
+            originals = new Originals(prefix, originals.newestOmitted());
+        }
         Message system = system(run, ctx.summary(), ctx.through(), originals, ctx.skillRefs());
         var current = retention.view(system, originals.messages(), records);
         long before = retention.count(current);

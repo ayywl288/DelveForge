@@ -381,7 +381,7 @@ public final class ConversationAgent implements AutoCloseable {
             }
             var snapshot = store.next(id);
             var runtime = runModels.computeIfAbsent(id, resolveModel);
-            var decision = remote == RemoteTools.NONE ? runtime.context() : runtime.context().decision(id, remote);
+            var decision = remote == RemoteTools.NONE ? runtime.context() : runtime.context().decision(id, remote, snapshot.context().through());
             var messages = decision.build(snapshot);
             if (messages.isEmpty()) {
                 continue;
@@ -419,9 +419,17 @@ public final class ConversationAgent implements AutoCloseable {
             return false;
         }
         var capabilities = store.decisionCapabilities(run.id(), call.id());
-        if (capabilities.tools().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
+        if (capabilities.fixedMcp() && McpToolSelection.CALL_NAME.equals(call.name())) {
+            skip(call, McpToolSelection.envelope(call.arguments()) == null,
+                    "请用已披露的 id 和 arguments 对象调用；未知或失效的工具请先 search_mcp_tools。调用未开始。");
+            return true;
+        }
+        if (!(capabilities.fixedMcp() && call.executor().equals("MCP"))
+                && capabilities.tools().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
             boolean canSearch = capabilities.searchable() && call.name().startsWith("mcp_");
-            skip(call, canSearch
+            skip(call, capabilities.fixedMcp() && canSearch
+                    ? "请用 call_mcp_tool 调用本任务已披露的 id。未知工具先用 search_mcp_tools 搜索。调用未开始。"
+                    : canSearch
                     ? "本轮未提供此 MCP 工具，调用未开始。请用 search_mcp_tools 按具体工具名重新搜索，"
                             + "仅在下一轮实际提供该工具定义时调用。搜索结果不会让工具在后续各轮持续可用。"
                     : "本任务未登记此工具，调用未开始");
@@ -448,7 +456,7 @@ public final class ConversationAgent implements AutoCloseable {
             }
             if (call.executor().equals("MCP")) {
                 if (call.arguments().length() > 64 * 1024) {
-                    skip(call, "远端工具参数超出大小限制，未执行");
+                    skip(call, true, "远端工具参数超出大小限制，未执行");
                     return true;
                 }
                 return remoteTool(run, call, mcpArguments.readTree(call.arguments()), capabilities);
@@ -504,17 +512,24 @@ public final class ConversationAgent implements AutoCloseable {
         try {
             var args = mcpArguments.readTree(call.arguments());
             var catalogue = McpToolSelection.inspect(capabilities, remote, false);
-            var candidates = McpToolSelection.search(args, catalogue.tools());
+            var disclosure = capabilities.fixedMcp()
+                    ? runModels.computeIfAbsent(call.runId(), resolveModel).context().selection().find(args, catalogue.tools()) : null;
+            List<?> candidates = disclosure == null ? McpToolSelection.search(args, catalogue.tools()) : disclosure.tools();
             var issues = new TreeMap<>(catalogue.issues());
             if (args.has("server")) {
                 issues.keySet().retainAll(List.of(args.path("server").textValue()));
             }
-            // 保留成功命中的批次消费规则。仅完整搜索才能报告零命中。
+            if (disclosure != null && disclosure.omitted() > 0 && candidates.isEmpty()) {
+                hostFailure(call, "匹配的完整工具定义超出披露预算，无法加载。请勿重复相同搜索。");
+                return;
+            }
             String status = issues.isEmpty() ? (candidates.isEmpty() ? "NO_MATCH" : "MATCHED")
                     : candidates.isEmpty() ? "INCOMPLETE" : "PARTIAL";
             store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus",
                     "INCOMPLETE".equals(status) ? "FAILED" : "SUCCEEDED", "catalogueStatus", status,
-                    "catalogueIssues", issues, "value", candidates)), null, false);
+                    "catalogueIssues", issues, "value", candidates,
+                    "omitted", disclosure == null ? 0 : disclosure.omitted(),
+                    "estimatedSchemaTokens", disclosure == null ? 0 : disclosure.estimatedTokens())), null, false);
         } catch (IllegalArgumentException | JsonProcessingException invalid) {
             hostFailure(call, "请提供搜索关键词 query，可用 server 指定连接 ID");
         }
@@ -525,7 +540,8 @@ public final class ConversationAgent implements AutoCloseable {
                 .filter(route -> route.definition().name().equals(call.name())).findFirst();
         if (tool.isEmpty() || tool.get().policy() == RunCapabilities.ExecutionPolicy.DENY
                 || !remote.valid(tool.get(), arguments)) {
-            skip(call, "此远端工具或参数未获准，调用未开始");
+            skip(call, tool.isPresent() && tool.get().policy() != RunCapabilities.ExecutionPolicy.DENY,
+                    "此远端工具或参数未获准，调用未开始");
             return true;
         }
         var route = tool.get();
@@ -839,13 +855,15 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     private void skip(Workbench.Call call, String detail) {
-        store.result(
-                call,
-                serialize(
-                        java.util.Map.of(
-                                "invocation", call.id(), "notStarted", true, "detail", detail)),
-                null,
-                false);
+        skip(call, false, detail);
+    }
+
+    private void skip(Workbench.Call call, boolean invalid, String detail) {
+        var receipt = json.createObjectNode().put("invocation", call.id()).put("notStarted", true).put("detail", detail);
+        if (invalid) {
+            receipt.put("mcpInvalid", true);
+        }
+        store.result(call, serialize(receipt), null, false);
     }
 
     private String serialize(Object value) {

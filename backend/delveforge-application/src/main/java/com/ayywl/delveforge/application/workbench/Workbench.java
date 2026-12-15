@@ -191,6 +191,11 @@ public interface Workbench {
 
     SearchHits searchHits(String run);
 
+    /** 当前任务宿主已披露的标识，以及检查点前实际使用顺序。 */
+    record DisclosureHistory(List<String> ids, List<String> covered, List<String> recent) {}
+
+    DisclosureHistory disclosures(String run, long through);
+
     List<Call> pending(String run);
 
     boolean currentDecision(String run);
@@ -274,6 +279,8 @@ public interface Workbench {
     void state(String run, RunState state, String detail);
 
     void usage(String run, long tokens);
+
+    void cacheUsage(String run, AgentProtocol.Usage usage);
 
     void modelAttempts(String run, boolean compaction, List<Map<String, Object>> attempts, String failureDetail);
 

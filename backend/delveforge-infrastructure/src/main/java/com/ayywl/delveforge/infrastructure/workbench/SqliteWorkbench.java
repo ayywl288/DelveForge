@@ -905,6 +905,32 @@ public final class SqliteWorkbench implements Workbench {
     }
 
     @Override
+    public DisclosureHistory disclosures(String run, long through) {
+        // 只接受当前 Run 已完成的宿主搜索，不从摘要、模型文本或远端返回值恢复资格。
+        var covered = new ArrayList<String>();
+        List<String> ids = jdbc.query("""
+                SELECT json_extract(hit.value,'$.id') AS tool, MIN(i.assistant_seq) AS first_seen
+                FROM invocation i, json_each(i.result,'$.value') hit
+                WHERE i.run_id=? AND i.name='search_mcp_tools' AND i.executor='HOST' AND i.state='FINISHED'
+                  AND json_extract(i.result,'$.operationStatus')='SUCCEEDED'
+                  AND json_type(hit.value,'$.schema')='object'
+                GROUP BY tool ORDER BY first_seen DESC,tool
+                """, (rs, n) -> {
+                    String tool = rs.getString("tool");
+                    if (rs.getLong("first_seen") <= through) {
+                        covered.add(tool);
+                    }
+                    return tool;
+                }, run);
+        List<String> recent = through == 0 ? List.of() : jdbc.queryForList("""
+                SELECT name FROM invocation WHERE run_id=? AND executor='MCP' AND state='FINISHED'
+                AND assistant_seq<=? AND json_extract(result,'$.operationStatus')='SUCCEEDED'
+                GROUP BY name ORDER BY MAX(assistant_seq * 100000 + position) DESC
+                """, String.class, run, through);
+        return new DisclosureHistory(ids, covered, recent);
+    }
+
+    @Override
     public RunCapabilities decisionCapabilities(String run, String invocation) {
         var frozen = capabilities(run);
         if (frozen.mcpCatalogues().isEmpty()) {
@@ -949,13 +975,28 @@ public final class SqliteWorkbench implements Workbench {
                         jdbc.update("UPDATE record SET model_message=? WHERE seq=?", stored, seq);
                     }
                     // 与提议同一事务记录实际请求视图。批次中的搜索不能补充本批次的路由。
-                    if (!reply.calls().isEmpty() && !capabilities(id).mcpCatalogues().isEmpty()) {
-                        jdbc.update("UPDATE record SET mcp_routes=? WHERE seq=?", encode(routes), seq);
-                    }
+                    var frozen = capabilities(id);
+                    var invoked = new java.util.HashSet<String>();
                     var remoteNames = routes.stream()
                             .map(tool -> tool.definition().name()).collect(java.util.stream.Collectors.toSet());
                     int ordinal = 0;
-                    for (var call : reply.calls()) {
+                    var visible = new ArrayList<AgentProtocol.ToolCall>();
+                    for (var proposed : reply.calls()) {
+                        // 原始模型消息完整保留。只有本批已披露的固定入口调用才可还原为原生路由。
+                        var call = proposed;
+                        boolean mcp = remoteNames.contains(call.name()) && !frozen.fixedMcp();
+                        if (frozen.fixedMcp() && McpToolSelection.CALL_NAME.equals(call.name())) {
+                            var envelope = McpToolSelection.envelope(call.arguments());
+                            if (envelope != null && remoteNames.contains(envelope.get("id").textValue())) {
+                                call = new AgentProtocol.ToolCall(call.id(), envelope.get("id").textValue(),
+                                        encode(envelope.get("arguments")));
+                                mcp = true;
+                            }
+                        }
+                        if (mcp) {
+                            invoked.add(call.name());
+                        }
+                        visible.add(call);
                         jdbc.update(
                                 "INSERT INTO"
                                     + " invocation(id,run_id,assistant_seq,position,provider_id,name,arguments,state,executor)"
@@ -967,9 +1008,20 @@ public final class SqliteWorkbench implements Workbench {
                                 call.id(),
                                 call.name(),
                                 call.arguments(),
-                                remoteNames.contains(call.name()) ? "MCP" :
-                                        Set.of("Lookup", "Preview", McpToolSelection.NAME, SkillSearch.NAME).contains(call.name())
+                                mcp ? "MCP" :
+                                        Set.of("Lookup", "Preview", McpToolSelection.NAME, McpToolSelection.CALL_NAME, SkillSearch.NAME).contains(call.name())
                                                 ? "HOST" : "CONTAINER");
+                    }
+                    if (!reply.calls().isEmpty() && !frozen.mcpCatalogues().isEmpty()) {
+                        // 会话审批需要同连接已披露的 ASK 范围；本地工具无需复制整个目录。
+                        var servers = routes.stream().filter(t -> invoked.contains(t.definition().name()))
+                                .map(RemoteTool::server).collect(java.util.stream.Collectors.toSet());
+                        var pinned = frozen.fixedMcp() ? routes.stream().filter(t -> servers.contains(t.server())).toList()
+                                : routes;
+                        jdbc.update("UPDATE record SET mcp_routes=? WHERE seq=?", encode(pinned), seq);
+                    }
+                    if (!visible.equals(reply.calls())) {
+                        jdbc.update("UPDATE record SET display_calls=? WHERE seq=?", encode(visible), seq);
                     }
                     if (reply.calls().isEmpty()) {
                         jdbc.update(
@@ -1582,7 +1634,9 @@ public final class SqliteWorkbench implements Workbench {
                         """, hostSuccess ? State.SUCCEEDED.name() : State.UNKNOWN.name(), call.id());
             }
             Run run = run(call.runId());
-            record(run, "tool", text, "[]", call.providerId(), call.name(), null);
+            String protocolName = call.executor().equals("MCP") && capabilities(call.runId()).fixedMcp()
+                    ? McpToolSelection.CALL_NAME : call.name();
+            record(run, "tool", text, "[]", call.providerId(), protocolName, null);
             changes.mark(Part.TOOLS, run.conversationId(), call.id());
             if ("Preview".equals(call.name())) {
                 changes.mark(Part.PREVIEWS, run.projectId());
@@ -1637,6 +1691,14 @@ public final class SqliteWorkbench implements Workbench {
             }
             return null;
         });
+    }
+
+    @Override
+    public void cacheUsage(String run, AgentProtocol.Usage usage) {
+        tx(() -> jdbc.update("""
+                INSERT INTO prompt_usage(run_id,request_no,prompt_tokens,cache_hit,cache_miss)
+                SELECT id,requests,?,?,? FROM run WHERE id=?
+                """, usage.promptTokens(), usage.cacheHitTokens(), usage.cacheMissTokens(), run));
     }
 
     @Override

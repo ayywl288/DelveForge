@@ -51,8 +51,15 @@ final class ModelTransport {
     private String routerDetails;
     private final java.util.function.BooleanSupplier admission;
     ReasoningState responseReasoning;
+    Long cacheHit;
+    Long cacheMiss;
+
     boolean sent;
     int status;
+
+    private static Long cacheCount(JsonNode value) {
+        return value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0 ? value.longValue() : null;
+    }
 
     ModelTransport(Choice choice, List<AgentProtocol.Message> history, OkHttpClient client,
             int requestLimit, int responseLimit, java.util.function.BooleanSupplier admission) {
@@ -227,7 +234,10 @@ final class ModelTransport {
                     throw new AgentException("MODEL_RESPONSE_LIMIT", "模型响应超出容量");
                 }
                 // 在有界原文被 SDK 转换前区分字段状态，诊断不持有原文。
-                responseReasoning = classifyReasoning(JSON.readTree(bytes).at("/choices/0/message/reasoning_content"));
+                var payload = JSON.readTree(bytes);
+                cacheHit = cacheCount(payload.at("/usage/prompt_cache_hit_tokens"));
+                cacheMiss = cacheCount(payload.at("/usage/prompt_cache_miss_tokens"));
+                responseReasoning = classifyReasoning(payload.at("/choices/0/message/reasoning_content"));
                 if (responseReasoning == ReasoningState.INVALID) {
                     throw AgentModelFailure.missingResponseReasoning(responseReasoning);
                 }
