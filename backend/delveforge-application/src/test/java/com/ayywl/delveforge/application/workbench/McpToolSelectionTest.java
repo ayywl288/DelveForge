@@ -11,7 +11,6 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -29,20 +28,17 @@ class McpToolSelectionTest {
     void oneBudgetCoversSearchHitsAndInitialToolsWithoutDroppingLocalTools() {
         var tools = IntStream.range(0, 17).mapToObj(index -> tool("first", index)).toList();
         var all = new RunCapabilities("", List.of(), tools);
-        assertSame(all, budget(17).initial(all));
+        var small = budget(17).initial(new RunCapabilities("", List.of(), tools.subList(0, 2)));
+        assertEquals(tools.subList(0, 2), small.remoteTools());
         var selection = budget(3);
         var initial = selection.initial(all);
-        assertEquals(tools.subList(0, 2), initial.remoteTools());
+        assertTrue(initial.remoteTools().isEmpty());
         assertTrue(initial.searchable());
-        var next = selection.select(initial, tools, List.of("mcp_first_item_16", "mcp_first_item_15",
-                "mcp_first_item_14", "mcp_first_item_16"));
-        assertEquals(List.of(tools.get(16), tools.get(15)), next.remoteTools());
-        assertEquals(ConversationContext.TOOLS.size() + 3, next.tools().size());
-        assertTrue(next.tools().containsAll(ConversationContext.TOOLS));
-        assertTrue(next.searchable());
-        var tight = budget(1).initial(all);
-        assertTrue(tight.searchable());
-        assertTrue(budget(1).select(tight, tools, List.of("mcp_first_item_16")).remoteTools().isEmpty());
+        assertTrue(initial.fixedMcp());
+        assertEquals(initial.tools(), small.tools());
+        assertEquals(initial.tools(), initial.withRoutes(tools).tools());
+        assertEquals(ConversationContext.TOOLS.size() + 2, initial.tools().size());
+        assertFalse(budget(1).initial(all).searchable());
         var none = budget(0).initial(all);
         assertFalse(none.searchable());
         assertEquals(ConversationContext.TOOLS, none.tools());
@@ -63,5 +59,26 @@ class McpToolSelectionTest {
         assertTrue(McpToolSelection.search(query, tools).isEmpty());
         query.put("query", "   ");
         assertThrows(IllegalArgumentException.class, () -> McpToolSelection.search(query, tools));
+    }
+
+    @Test
+    void rejectsAmbiguousWrappersAndNeverTruncatesSchemas() {
+        for (var raw : List.of("{}", "{\"id\":\"x\",\"arguments\":[]}",
+                "{\"id\":\"x\",\"id\":\"y\",\"arguments\":{}}",
+                "{\"id\":\"x\",\"arguments\":{},\"server\":\"bad\"}",
+                "{\"id\":\"x\",\"arguments\":{}} {}")) {
+            assertEquals(null, McpToolSelection.envelope(raw));
+        }
+        var selection = new McpToolSelection((messages, specs) ->
+                messages.stream().mapToLong(message -> message.text().length()).sum(), 60_000);
+        var large = new RemoteTool("first", "big", new ToolSpec("mcp_first_big", "x".repeat(6050), "{}"));
+        var page = selection.disclose(List.of(large, tool("first", 1)), false);
+        assertEquals(1, page.omitted());
+        assertEquals("item_1", page.tools().getFirst().name());
+        assertTrue(page.estimatedTokens() > 0);
+        var ordered = IntStream.range(0, 16).mapToObj(n -> tool("first", n)).toList().reversed();
+        var restored = selection.disclose(ordered, true);
+        assertEquals(8, restored.tools().size());
+        assertEquals("item_15", restored.tools().getFirst().name());
     }
 }

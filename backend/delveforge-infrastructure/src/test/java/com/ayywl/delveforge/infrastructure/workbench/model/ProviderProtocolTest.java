@@ -217,7 +217,7 @@ class ProviderProtocolTest {
         return """
                 {"id":"chat-1","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,
                  "finish_reason":"%s","message":{"role":"assistant","content":"%s","reasoning_content":"private-thought"%s%s}}],
-                 "usage":{"prompt_tokens":11,"completion_tokens":6,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":3}}}
+                 "usage":{"prompt_tokens":11,"completion_tokens":6,"total_tokens":17,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}
                 """.formatted(tool ? "tool_calls" : "stop", tool ? "" : "OK", call, details);
     }
 
@@ -474,7 +474,8 @@ class ProviderProtocolTest {
                 assertTrue(back.contains("\"functionResponse\"") && back.contains("\"id\":\"call_1\""));
             }
             case DEEPSEEK -> {
-                assertEquals(3L, first.usage().cacheHitTokens());
+                assertEquals(4L, first.usage().cacheHitTokens());
+                assertEquals(7L, first.usage().cacheMissTokens());
                 assertEquals("max", request.path("reasoning_effort").asText());
                 assertEquals("private-thought", requests.get(1).at("/messages/1/reasoning_content").asText());
             }

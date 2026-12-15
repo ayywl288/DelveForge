@@ -509,12 +509,12 @@ class SkillsWorkbenchTest {
         store.next(run);
         store.requestModel(run);
         store.assistant(run, new AgentProtocol.Reply("", List.of(
-                new AgentProtocol.ToolCall("r", spec.definition().name(), "{}")), 1L));
+                mcpCall("r", spec.definition().name(), "{}")), 1L));
         var original = store.pending(run).getFirst();
         assertTrue(store.admitHost(original));
         var restartedHost = mock(RemoteTools.class);
         store = open(restartedHost);
-        assertEquals(spec.definition(), store.capabilities(run).tools().getLast());
+        assertTrue(store.capabilities(run).fixedMcp());
         var guest = new WorkbenchIntegrationTest.Guest();
         try (var recovered = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")), guest,
                 models, json, 8, restartedHost)) {
@@ -543,7 +543,8 @@ class SkillsWorkbenchTest {
         store = open(remote);
         model = (history, tools) -> {
             assertFalse(tools.contains(spec.definition()));
-            assertTrue(history.getFirst().text().contains("工具目录读取超时"));
+            assertTrue(history.getLast().text().contains("TIMEOUT"));
+            assertTrue(history.stream().noneMatch(m -> m.text().contains(spec.definition().name())));
             return new AgentProtocol.Reply("目录暂时不可用", List.of(), 1L);
         };
         var guest = new WorkbenchIntegrationTest.Guest();
@@ -576,7 +577,7 @@ class SkillsWorkbenchTest {
             throw new IllegalStateException("transport outcome unknown");
         });
         store = open(remote);
-        model = (history, tools) -> new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("call", spec.definition().name(), "{}")), 1L);
+        model = (history, tools) -> new AgentProtocol.Reply("", List.of(mcpCall("call", spec.definition().name(), "{}")), 1L);
         var guest = new WorkbenchIntegrationTest.Guest();
         try (var agent = new ConversationAgent(store, new ProjectWorkcopies(root.resolve("projects")), guest, models, json, 8, remote)) {
             String run = agent.receive(chat, "q", "read").runId();
@@ -625,10 +626,11 @@ class SkillsWorkbenchTest {
         store = open(remote);
         var requests = new AtomicInteger();
         model = (messages, tools) -> {
-            assertEquals(tool.definition(), tools.getLast());
+            assertEquals("call_mcp_tool", tools.getLast().name());
+            assertTrue(messages.stream().anyMatch(m -> m.text().contains("mcp_fixture_read")));
             if (requests.incrementAndGet() == 1) {
-                return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("one", "mcp_fixture_read", "{}"),
-                        new AgentProtocol.ToolCall("two", "mcp_fixture_read", "{}")), 1L);
+                return new AgentProtocol.Reply("", List.of(mcpCall("one", "mcp_fixture_read", "{}"),
+                        mcpCall("two", "mcp_fixture_read", "{}")), 1L);
             }
             return new AgentProtocol.Reply("done", List.of(), 1L);
         };
@@ -653,5 +655,10 @@ class SkillsWorkbenchTest {
         } finally {
             release.countDown();
         }
+    }
+
+    private static AgentProtocol.ToolCall mcpCall(String call, String id, String args) {
+        return new AgentProtocol.ToolCall(call, "call_mcp_tool",
+                "{\"id\":\"" + id + "\",\"arguments\":" + args + "}");
     }
 }

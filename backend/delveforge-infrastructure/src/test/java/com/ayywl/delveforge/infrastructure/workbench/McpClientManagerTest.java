@@ -146,7 +146,9 @@ class McpClientManagerTest {
         var original = client.discover();
         var selection = new McpToolSelection((messages, tools) -> tools.size() * 100L, 12000);
         var frozen = selection.initial(new RunCapabilities("", List.of(), original));
-        assertFalse(frozen.searchable());
+        assertTrue(frozen.fixedMcp());
+        assertEquals(original, frozen.remoteTools());
+        assertTrue(frozen.searchable());
         modes.put("right", "timeout");
         var timedOut = McpToolSelection.inspect(frozen, client, true);
         assertEquals(Map.of("server_a", RemoteTools.CatalogueIssue.TIMEOUT), timedOut.issues());

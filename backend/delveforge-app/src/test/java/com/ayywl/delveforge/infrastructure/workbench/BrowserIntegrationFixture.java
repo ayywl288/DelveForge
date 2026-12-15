@@ -56,16 +56,30 @@ public class BrowserIntegrationFixture {
                 new AgentContextBudget(32000, 2048, .9), "fixture");
         var identity = new AgentModelPort.Identity("fixture", "loopback", "local", "off");
         var view = new WorkbenchModels.View(identity, 32000, 2048);
-        AgentModelPort model = (history, tools) -> {
+        AgentModelPort model = (history, fixedTools) -> {
+            var available = new ArrayList<AgentProtocol.ToolSpec>();
+            for (var message : history) {
+                if (message.text().startsWith("本任务 MCP 服务")) {
+                    try {
+                        for (var item : json.readTree(message.text().split("当前定义：", 2)[1])) {
+                            available.add(new AgentProtocol.ToolSpec(item.path("id").asText(),
+                                    item.path("description").asText(), item.path("schema").toString()));
+                        }
+                    } catch (java.io.IOException invalid) {
+                        throw new AssertionError(invalid);
+                    }
+                }
+            }
+            var tools = available;
             var last = history.getLast();
             if ("user".equals(last.role())) {
                 if (last.text().contains("fixture-multi!")) {
                     String search = tools.stream().map(AgentProtocol.ToolSpec::name)
                             .filter(name -> name.startsWith("mcp_fixture_second_search_docs_")).findFirst().orElseThrow();
                     return new AgentProtocol.Reply("", List.of(
-                            new AgentProtocol.ToolCall("issues", "mcp_github_issues_issue_read",
+                            mcpCall("issues", "mcp_github_issues_issue_read",
                                     "{\"method\":\"get\",\"owner\":\"fixture\",\"repo\":\"test\",\"issue_number\":6}"),
-                            new AgentProtocol.ToolCall("docs", search, "{\"query\":\"fixture docs\"}"),
+                            mcpCall("docs", search, "{\"query\":\"fixture docs\"}"),
                             new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")
                     ), 1L);
                 }
@@ -80,7 +94,7 @@ public class BrowserIntegrationFixture {
                             ? json.createObjectNode().put("target", "sandbox").put("value", "reversible").toString()
                             : "{}";
                     return new AgentProtocol.Reply("", List.of(
-                            new AgentProtocol.ToolCall("session-tool", route, arguments),
+                            mcpCall("session-tool", route, arguments),
                             new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}")), 1L);
                 }
                 if (last.text().contains("fixture-oauth!")) {
@@ -88,14 +102,14 @@ public class BrowserIntegrationFixture {
                     tools.stream().map(AgentProtocol.ToolSpec::name)
                             .filter(name -> name.startsWith("mcp_oauth_dcr_read_fixture_")
                                     || name.startsWith("mcp_oauth_public_read_fixture_"))
-                            .forEach(name -> calls.add(new AgentProtocol.ToolCall("oauth-" + calls.size(), name, "{}")));
+                            .forEach(name -> calls.add(mcpCall("oauth-" + calls.size(), name, "{}")));
                     calls.add(new AgentProtocol.ToolCall("local", "Lookup", "{\"kind\":\"history\",\"limit\":2}"));
                     return new AgentProtocol.Reply("", calls, 1L);
                 }
                 if (last.text().contains("fixture-approval!")) {
                     String publish = tools.stream().map(AgentProtocol.ToolSpec::name)
                             .filter(name -> name.startsWith("mcp_fixture_second_publish_artifact_")).findFirst().orElseThrow();
-                    return new AgentProtocol.Reply("", List.of(new AgentProtocol.ToolCall("publish", publish,
+                    return new AgentProtocol.Reply("", List.of(mcpCall("publish", publish,
                             "{\"target\":\"isolated-fixture\",\"label\":\"reviewable value\"}")), 1L);
                 }
                 if (last.text().contains("fixture-native-lookup!")) {
@@ -106,7 +120,7 @@ public class BrowserIntegrationFixture {
                     if (last.text().contains("fixture-issue-" + issue + "!")) {
                         var arguments = json.createObjectNode().put("method", "get").put("owner", "fixture")
                                 .put("repo", "test").put("issue_number", issue);
-                        var call = new AgentProtocol.ToolCall("same-provider-id", "mcp_github_issues_issue_read", arguments.toString());
+                        var call = mcpCall("same-provider-id", "mcp_github_issues_issue_read", arguments.toString());
                         return new AgentProtocol.Reply("", List.of(call), 1L);
                     }
                 }
@@ -121,5 +135,10 @@ public class BrowserIntegrationFixture {
         when(models.catalog()).thenReturn(new WorkbenchModels.Catalog(List.of(), List.of()));
         when(models.bind(frozen)).thenReturn(new WorkbenchModels.Binding(model, (messages, tools) -> 100));
         return models;
+    }
+
+    private static AgentProtocol.ToolCall mcpCall(String call, String id, String args) {
+        return new AgentProtocol.ToolCall(call, "call_mcp_tool",
+                "{\"id\":\"" + id + "\",\"arguments\":" + args + "}");
     }
 }
