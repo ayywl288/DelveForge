@@ -2,8 +2,10 @@
 
 param(
     [string] $DataDirectory = (Join-Path $PSScriptRoot 'data/workbench'),
-    [ValidateRange(1,65535)][int] $BackendPort = 8080,
-    [ValidateSet('Ensure','Restart','Rebuild')][string] $EnvironmentAction = 'Ensure'
+    [ValidateRange(1,65535)][int] $BackendPort,
+    [ValidateSet('Ensure','Restart','Rebuild')][string] $EnvironmentAction = 'Ensure',
+    [ValidateRange(1,65535)][int] $FrontendPort,
+    [switch] $NoBrowser
 )
 
 function Stop-DfSetup {
@@ -90,17 +92,92 @@ function Get-DfDependencies {
     return @{ Java = $java; JavaHome = $javaHome; Pnpm = $pnpm }
 }
 
-function Assert-DfPortsFree {
-    param([int] $BackendPort, [int] $FrontendPort = 5173)
+function Get-DfPorts {
+    param([int] $BackendPort, [int] $FrontendPort)
 
-    if ($BackendPort -eq $FrontendPort) {
-        Stop-DfSetup 'Backend and frontend ports must be different; Vite uses 5173.'
+    # 先保留显式指定的端口；同时持有两个套接字，避免系统分配到同一端口。
+    if ($BackendPort -and $BackendPort -eq $FrontendPort) {
+        Stop-DfSetup '前后端不能指定相同端口。'
     }
-    $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-    foreach ($port in @($BackendPort, $FrontendPort)) {
-        if (@($listeners | Where-Object { $_.Port -eq $port }).Count -gt 0) {
-            Stop-DfSetup "Port $port is occupied. Free this port before retrying; backend ports can also be customized. No process was stopped."
+    $requested = @{ Backend = $BackendPort; Frontend = $FrontendPort }
+    $defaults = @{ Backend = 8080; Frontend = 5173 }
+    $ports = @{}
+    $sockets = @()
+    try {
+        $roles = if ($FrontendPort) { @('Frontend','Backend') } else { @('Backend','Frontend') }
+        foreach ($role in $roles) {
+            $port = $requested[$role]
+            if (-not $port) { $port = $defaults[$role] }
+            if ($ports.Values -contains $port) { $port = 0 }
+            $socket = [Net.Sockets.Socket]::new('InterNetwork','Stream','Tcp')
+            $sockets += $socket
+            $socket.ExclusiveAddressUse = $true
+            try {
+                $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,$port))
+                $socket.Listen(1)
+            } catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [Net.Sockets.SocketException] -or
+                        $cause.SocketErrorCode -notin @('AccessDenied','AddressAlreadyInUse')) { throw }
+                if ($requested[$role]) { Stop-DfSetup "指定的 $role 端口 $port 不可用，请更换端口或省略该参数。" }
+                $socket.Dispose()
+                $socket = [Net.Sockets.Socket]::new('InterNetwork','Stream','Tcp')
+                $sockets += $socket
+                $socket.ExclusiveAddressUse = $true
+                $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+                $socket.Listen(1)
+            }
+            $ports[$role] = $socket.LocalEndPoint.Port
         }
+        return $ports
+    } finally {
+        foreach ($socket in $sockets) { $socket.Dispose() }
+    }
+}
+
+function Get-DfInstance {
+    param([string] $File, [int] $BackendPort, [int] $FrontendPort)
+
+    if (-not [IO.File]::Exists($File)) { return }
+    $record = [IO.File]::ReadAllText($File) | ConvertFrom-Json
+    $active = @{}
+    foreach ($role in @('Backend','Frontend')) {
+        $entry = $record.$role
+        if (-not $entry) { continue }
+        $process = Get-Process -Id ([int]$entry.Id) -ErrorAction SilentlyContinue
+        if ($process -and $process.StartTime.ToUniversalTime().Ticks.ToString() -eq $entry.Started) {
+            $owners = @(Get-DfListenerOwners ([int]$entry.Port))
+            if ($owners.Count -eq 1 -and $owners[0] -eq $process.Id) { $active[$role] = $process }
+            elseif ($role -eq 'Backend') { Stop-DfSetup '原工作台后端仍在运行，尚未确认端口归属。' }
+        }
+    }
+    if (-not $active.Count) { return }
+    if ($active.Count -ne 2) { Stop-DfSetup '此数据目录的工作台只运行了一部分，请先关闭原工作台的剩余进程。' }
+    if (($BackendPort -and $BackendPort -ne $record.Backend.Port) -or
+            ($FrontendPort -and $FrontendPort -ne $record.Frontend.Port)) {
+        Stop-DfSetup '此数据目录的工作台已在其他端口运行，请先关闭原实例或省略端口参数。'
+    }
+    foreach ($role in @('Backend','Frontend')) {
+        Wait-DfConnectivity $record.$role.Port $active[$role] 5 | Out-Null
+    }
+    return [int]$record.Frontend.Port
+}
+
+function Save-DfInstance {
+    param([string] $File, [hashtable] $Record)
+    $temp = "$File.$([guid]::NewGuid()).tmp"
+    [IO.File]::WriteAllText($temp, ($Record | ConvertTo-Json))
+    if ([IO.File]::Exists($File)) { [IO.File]::Replace($temp,$File,"$temp.bak"); [IO.File]::Delete("$temp.bak") }
+    else { [IO.File]::Move($temp,$File) }
+}
+
+function Show-DfWorkbench {
+    param([int] $Port, [switch] $NoBrowser)
+    $url = "http://127.0.0.1:$Port"
+    Write-Host "DelveForge: $url"
+    if (-not $NoBrowser) {
+        try { Start-Process -FilePath $url -ErrorAction Stop }
+        catch { Write-Warning "请在浏览器打开 $url" }
     }
 }
 
@@ -211,12 +288,13 @@ function Wait-DfConnectivity {
                 Stop-DfSetup "Port $Port belongs to another process. It was not contacted or stopped."
             }
         }
-        if ($owners.Count -gt 0) {
+        if ($owners.Count -eq 1) {
             try {
                 $response = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/workbench/health" `
-                    -TimeoutSec 3 -ErrorAction Stop
+                    -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
                 if ($response.service -eq 'delveforge' -and $response.status -eq 'UP') {
-                    return
+                    $listener = Get-Process -Id $owners[0] -ErrorAction Stop
+                    return @{ Port = $Port; Id = $listener.Id; Started = $listener.StartTime.ToUniversalTime().Ticks.ToString() }
                 }
             } catch {
                 # 启动期间只重查只读 Connectivity，不重放业务请求。
@@ -228,7 +306,8 @@ function Wait-DfConnectivity {
 }
 
 function Invoke-DfSetup {
-    param([string] $Root, [string] $DataDirectory, [int] $BackendPort, [string] $EnvironmentAction)
+    param([string] $Root, [string] $DataDirectory, [int] $BackendPort, [string] $EnvironmentAction,
+        [int] $FrontendPort, [switch] $NoBrowser)
     $ErrorActionPreference = 'Stop'
     $dataPath = [IO.Path]::GetFullPath($DataDirectory)
     $backendEnvironment = @{}
@@ -243,37 +322,55 @@ function Invoke-DfSetup {
         }
     }
     $previousJava = [Environment]::GetEnvironmentVariable('JAVA_HOME','Process')
+    [IO.Directory]::CreateDirectory($dataPath) | Out-Null
+    $instanceFile = Join-Path $dataPath 'launcher.json'
+    $guard = $null
     Push-Location -LiteralPath $Root
     try {
+        try { $guard = [IO.File]::Open((Join-Path $dataPath 'launcher.lock'),'OpenOrCreate','ReadWrite','None') }
+        catch [IO.IOException] { Stop-DfSetup '无法独占启动目录，请检查是否已有工作台正在启动。' }
         foreach ($name in $backendEnvironment.Keys) { Set-DfEnvironment $name $null }
+        $existing = Get-DfInstance $instanceFile $BackendPort $FrontendPort
+        if ($existing) {
+            Write-Host '此数据目录的工作台已启动，沿用当前实例。'
+            Show-DfWorkbench $existing -NoBrowser:$NoBrowser
+            return
+        }
         $dependencies = Get-DfDependencies $Root
-        Assert-DfPortsFree $BackendPort
+        Get-DfPorts $BackendPort $FrontendPort | Out-Null
         Set-DfEnvironment 'JAVA_HOME' $dependencies.JavaHome
         $initializer = Join-Path $Root 'runtime/workbench/Initialize-Environment.ps1'
         & $initializer -DataDirectory $dataPath -Action $EnvironmentAction
         Invoke-DfBuild $Root $dependencies.Pnpm
-        Assert-DfPortsFree $BackendPort
+        $ports = Get-DfPorts $BackendPort $FrontendPort
+        $BackendPort = $ports.Backend
+        $FrontendPort = $ports.Frontend
         $pom = [xml](Get-Content -Raw -LiteralPath (Join-Path $Root 'pom.xml'))
         $jar = Join-Path $Root "backend/delveforge-app/target/delveforge-app-$($pom.project.version).jar"
         $configuration = @{ SERVER_PORT = $BackendPort.ToString(); DELVEFORGE_WORKBENCH_DIRECTORY = $dataPath }
         foreach ($name in $backendEnvironment.Keys) {
             if ($backendEnvironment[$name]) { $configuration[$name] = $backendEnvironment[$name] }
         }
-        $backend = Start-DfProcess $Root $dependencies.Java @('-jar', ('"' + $jar + '"')) $configuration
-        Wait-DfConnectivity $BackendPort $backend
-        $frontendCommand = "Set-Location -LiteralPath {0}; & {1} dev --host 127.0.0.1 --port 5173 --strictPort" -f (
+        $backend = Start-DfProcess $Root $dependencies.Java @('-jar', ('"' + $jar + '"'), "--delveforge.workbench.ui-port=$FrontendPort") $configuration
+        $instance = @{ Backend = @{ Id = $backend.Id; Started = $backend.StartTime.ToUniversalTime().Ticks.ToString(); Port = $BackendPort } }
+        Save-DfInstance $instanceFile $instance
+        $instance.Backend = Wait-DfConnectivity $BackendPort $backend
+        $frontendCommand = "Set-Location -LiteralPath {0}; & {1} dev --host 127.0.0.1 --port $FrontendPort --strictPort" -f (
             ConvertTo-DfLiteral (Join-Path $Root 'frontend')), (ConvertTo-DfLiteral $dependencies.Pnpm)
         $frontend = Start-DfTerminal $Root $frontendCommand @{ BACKEND_DEV_URL = "http://127.0.0.1:$BackendPort" }
-        Wait-DfConnectivity 5173 $frontend
-        Write-Host 'DelveForge: http://127.0.0.1:5173'
+        $instance.Frontend = Wait-DfConnectivity $FrontendPort $frontend
+        Save-DfInstance $instanceFile $instance
+        Show-DfWorkbench $FrontendPort -NoBrowser:$NoBrowser
         Write-Host '在侧栏「设置 → 工作副本」中查看每个项目的实际目录。'
     } finally {
         foreach ($name in $backendEnvironment.Keys) { Set-DfEnvironment $name $backendEnvironment[$name] }
         Set-DfEnvironment 'JAVA_HOME' $previousJava
+        if ($guard) { $guard.Dispose() }
         Pop-Location
     }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-DfSetup -Root $PSScriptRoot -DataDirectory $DataDirectory -BackendPort $BackendPort -EnvironmentAction $EnvironmentAction
+    Invoke-DfSetup -Root $PSScriptRoot -DataDirectory $DataDirectory -BackendPort $BackendPort -EnvironmentAction $EnvironmentAction `
+        -FrontendPort $FrontendPort -NoBrowser:$NoBrowser
 }

@@ -188,7 +188,11 @@ async def expect_ready(connection):
 async def capture(page, evidence, name, surface):
     for width, height in ((1280, 850), (390, 844)):
         await page.set_viewport_size({"width": width, "height": height})
-        assert await surface.evaluate("(surface) => surface.scrollWidth <= surface.clientWidth + 1")
+        # 审批结果写入数据库后，页面可能仍在更新布局。等待实际尺寸达标，持续溢出仍须失败。
+        await page.wait_for_function(
+            "(surface) => surface.isConnected && surface.clientWidth > 0 && surface.scrollWidth <= surface.clientWidth + 1",
+            arg=await surface.element_handle(), timeout=3000,
+        )
         await page.screenshot(path=evidence / f"{name}-{width}.png")
     await page.set_viewport_size({"width": 1280, "height": 850})
 

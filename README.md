@@ -28,7 +28,7 @@ Unblock-File -LiteralPath .\runtime\workbench\Initialize-Environment.ps1
 .\setup-delveforge.ps1
 ```
 
-首次启动会构建本地镜像、后端和前端。打开 [本机工作台](http://127.0.0.1:5173)，在对话输入框下方的模型菜单中配置提供方和 API Key，再运行 Agent。安装细节见 [Windows 安装与配置](docs/LOCAL_SETUP.md)。
+首次启动会构建本地镜像、后端和前端。启动器会打开本机工作台（默认端口 5173，以终端显示的地址为准）。在对话输入框下方的模型菜单中配置提供方和 API Key，再运行 Agent。安装细节见 [Windows 安装与配置](docs/LOCAL_SETUP.md)。
 
 每个项目有一份长期工作副本；多段对话分别保存历史，共享这份副本的文件。导入方式和使用流程：
 
