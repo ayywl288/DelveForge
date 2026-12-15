@@ -2,6 +2,7 @@
 param(
     [string]$DataDirectory = (Join-Path $PSScriptRoot '..\..\data\workbench'),
     [ValidateSet('Ensure','Restart','Rebuild','Rollback','Recover')][string]$Action = 'Ensure',
+    [switch]$AllowPreviewRebind,
     [string]$MaintenanceTicket,
     [string]$ProjectId,
     [string]$Workcopy,
@@ -299,13 +300,30 @@ if ($Action -eq 'Rollback') {
 if ($Action -eq 'Rollback' -or -not $generation.previewGeneration) {
     $generation | Add-Member -Force -NotePropertyName previewGeneration -NotePropertyValue ([guid]::NewGuid().ToString())
 }
-if (-not $generation.previewPort) {
+function New-PreviewPort {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     try {
+        $listener.ExclusiveAddressUse = $true
         $listener.Start()
-        $selectedPort = $listener.LocalEndpoint.Port
+        return $listener.LocalEndpoint.Port
     } finally { $listener.Stop() }
-    $generation | Add-Member -Force -NotePropertyName previewPort -NotePropertyValue $selectedPort
+}
+function Test-PreviewConflict([int]$port) {
+    $socket = [Net.Sockets.Socket]::new('InterNetwork','Stream','Tcp')
+    try {
+        $socket.ExclusiveAddressUse = $true
+        $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,$port))
+        return $false
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -in @('AccessDenied','AddressAlreadyInUse')) {
+            return $true
+        }
+        throw
+    } finally { $socket.Dispose() }
+}
+if (-not $generation.previewPort) {
+    $generation | Add-Member -Force -NotePropertyName previewPort -NotePropertyValue (New-PreviewPort)
 }
 Assert-Generation $generation
 if (-not $previous -or $generation.owner -ne $previous.owner) {
@@ -451,10 +469,58 @@ if ($existing.ContainsKey($gate)) {
         throw '网关绑定的开发地址与当前代次不符，请显式重建该项目环境。'
     }
 }
+# 仅在普通任务准备时修复失效端口。不能把运行中网关自己的监听判作冲突。
+function Repair-PreviewBinding {
+    $id = $existing[$gate]
+    $port = [int]$generation.previewPort
+    $running = $false
+    $resuming = $false
+    if ($id) {
+        $bindingInfo = Invoke-Engine @('inspect','--format','{{json .HostConfig.PortBindings}}',$id) | ConvertFrom-Json
+        $published = @($bindingInfo.'8080/tcp')
+        if (@($bindingInfo.PSObject.Properties.Name).Count -ne 1 -or $published.Count -ne 1 -or
+                $published[0].HostIp -cne '127.0.0.1') { throw '网关回环绑定不符' }
+        $port = [int]$published[0].HostPort
+        if ($port -ne $generation.previewPort) {
+            # 仅接管本代次中断前留下的候选，禁止接管任意不同端口。
+            $labels = Invoke-Engine @('inspect','--format','{{json .Config.Labels}}',$id) | ConvertFrom-Json
+            if ($labels.'dev.delveforge.replaces' -cne $generation.previewGeneration -or $port -lt 1 -or $port -gt 65535) {
+                throw '候选网关与原预览代次不符'
+            }
+            $resuming = $true
+        }
+        $running = (Invoke-Engine @('inspect','--format','{{.State.Running}}',$id)).Trim() -eq 'true'
+    }
+    if (-not $running -and (Test-PreviewConflict $port)) {
+        $replacement = New-PreviewPort
+        if ($replacement -eq $port -or $replacement -eq $generation.previewPort) { throw '未获得新的回环端口' }
+        $port = $replacement
+        if ($id) {
+            # 外层已按 ID 核对归属、镜像和开发地址。不强制删除，若并发启动则失败。
+            Invoke-Engine @('rm',$id) | Out-Null
+            $existing.Remove($gate)
+        }
+    } elseif (-not $resuming) { return }
+    if ($previous) {
+        $generation.previewGeneration = [guid]::NewGuid().ToString()
+        Save-Registration $routeFile @{}
+    }
+    $generation.previewPort = $port
+    if (-not $previous) { Save-Registration $pendingFile $generation }
+    Write-Host "正在为预览网关尝试新回环端口 $port。"
+}
+$gatewayArgs = @()
+if ($AllowPreviewRebind -and $Action -eq 'Ensure') {
+    $originalGeneration = $generation.previewGeneration
+    Repair-PreviewBinding
+    if ($generation.previewGeneration -ne $originalGeneration) {
+        $gatewayArgs = @('--label',"dev.delveforge.replaces=$originalGeneration")
+    }
+}
 try {
-    $gatewayId = Start-Owned $gate $images.gateway @('--network',$inside,'--env',"DF_PREVIEW_DEV_IP=$devAddress",'--read-only','--cap-drop','ALL','--sysctl','net.ipv4.ip_forward=0',
+    $gatewayId = Start-Owned $gate $images.gateway ($gatewayArgs + @('--network',$inside,'--env',"DF_PREVIEW_DEV_IP=$devAddress",'--read-only','--cap-drop','ALL','--sysctl','net.ipv4.ip_forward=0',
         '--tmpfs','/run/preview:rw,noexec,nosuid,nodev,mode=0700,uid=65534,gid=65534',
-        '--mount',"type=bind,src=$routeDir,target=/routes,readonly",'-p',("127.0.0.1:" + $generation.previewPort + ":8080")) $true
+        '--mount',"type=bind,src=$routeDir,target=/routes,readonly",'-p',("127.0.0.1:" + $generation.previewPort + ":8080"))) $true
 } catch {
     throw "预览网关启动失败；原 URL 所需的 Windows 回环端口 $($generation.previewPort) 未恢复。请检查 provision.log 中的 Docker 错误，释放被占用的端口后重试，或显式重建环境以重新登记。$($_.Exception.Message)"
 }

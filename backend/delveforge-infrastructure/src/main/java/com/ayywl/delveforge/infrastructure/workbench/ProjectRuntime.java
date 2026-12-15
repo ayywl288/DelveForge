@@ -113,13 +113,17 @@ final class ProjectRuntime {
         }
     }
 
-    void provision(String project, String action) {
+    void provision(String project, String action, boolean preparingTool) {
         Path control = directory(project);
         List<String> command = new ArrayList<>(List.of("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
                 "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-DataDirectory", root.toString(),
                 "-ProjectId", project, "-Workcopy", workcopy(project).toString(),
                 "-Action", action, "-CpuLimit", Integer.toString(cpu),
                 "-MemoryMiB", Integer.toString(memory), "-PidLimit", Integer.toString(pids)));
+        // 仅普通工具准备可更换失效入口。核对已登记的 Preview 和维护时仍须原地址。
+        if (preparingTool && "Ensure".equals(action)) {
+            command.add("-AllowPreviewRebind");
+        }
         Path ticket = null;
         Process child = null;
         try {

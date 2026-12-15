@@ -92,12 +92,14 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
         registered(project);
     }
 
-    private Settings ensure(String project) {
+    private Settings ensure(String project, boolean preparingTool) {
         synchronized (projectLock(project)) {
             Settings settings = registered(project);
-            if (settings == null || client().listContainersCmd()
-                    .withLabelFilter(Map.of("dev.delveforge.workbench", settings.owner())).exec().size() != 3) {
-                provision(project, "Ensure", settings);
+            var running = settings == null ? List.<String>of() : client().listContainersCmd()
+                    .withLabelFilter(Map.of("dev.delveforge.workbench", settings.owner())).exec().stream()
+                    .map(container -> container.getId()).toList();
+            if (settings == null || running.size() != 3 || !running.contains(settings.gatewayId())) {
+                provision(project, "Ensure", settings, preparingTool);
                 settings = registered(project);
                 restoreRoutes(settings);
             }
@@ -105,9 +107,9 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
         }
     }
 
-    private void provision(String project, String action, Settings previous) {
+    private void provision(String project, String action, Settings previous, boolean preparingTool) {
         try {
-            runtime.provision(project, action);
+            runtime.provision(project, action, preparingTool);
         } catch (IllegalStateException unavailable) {
             if (previous != null && ("Ensure".equals(action) || "Restart".equals(action))) {
                 throw new WorkbenchRejection(WorkbenchRejection.Kind.BUSY,
@@ -127,7 +129,8 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
         if (Files.notExists(directory.resolve("environment.json")) || Files.exists(directory.resolve("provisioning.json"))
                 || Files.exists(directory.resolve("handover.json"))) {
             try {
-                runtime.provision(project, Files.exists(directory.resolve("environment.json")) ? "Recover" : "Ensure");
+                String action = Files.exists(directory.resolve("environment.json")) ? "Recover" : "Ensure";
+                runtime.provision(project, action, false);
             } catch (RuntimeException unresolved) {
                 return false;
             } finally {
@@ -159,7 +162,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
     @Override
     public void maintain(String project, String action) {
         synchronized (projectLock(project)) {
-            provision(project, action, registered(project));
+            provision(project, action, registered(project), false);
             development(registered(project), action.equals("Rebuild"));
             restoreRoutes(registered(project));
         }
@@ -273,7 +276,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
 
     @Override
     public Prepared prepare(Workbench.Run run, Workbench.Call call) {
-        Settings s = ensure(run.projectId());
+        Settings s = ensure(run.projectId(), true);
         var dev = development(s, true);
         String home = "/state/projects/" + run.projectId() + "/home";
         String exec =
@@ -354,8 +357,17 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
 
     @Override
     public PreviewTarget previewTarget(String project) {
+        return previewTarget(project, false);
+    }
+
+    @Override
+    public PreviewTarget newPreviewTarget(String project) {
+        return previewTarget(project, true);
+    }
+
+    private PreviewTarget previewTarget(String project, boolean preparingTool) {
         synchronized (projectLock(project)) {
-            Settings settings = ensure(project);
+            Settings settings = ensure(project, preparingTool);
             PreviewTarget current = target(settings);
             gateway(settings).verify();
             return current;
@@ -447,7 +459,7 @@ public final class DockerDevelopmentEnvironment implements ExecutionEnvironment,
                         }
                     } catch (NotFoundException missingGateway) {
                         // 开发容器仍属当前代次。沿普通 Ensure 路径重新申领原端口并发布 SQLite 快照。
-                        ensure(id);
+                        ensure(id, false);
                     }
                 } catch (RuntimeException unavailable) {
                     System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,

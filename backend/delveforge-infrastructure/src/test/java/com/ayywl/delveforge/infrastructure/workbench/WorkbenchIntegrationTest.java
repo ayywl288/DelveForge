@@ -339,7 +339,14 @@ class WorkbenchIntegrationTest {
 
     @Test
     void lostPreviewAcknowledgementReappliesSameSnapshotOnceAndPairsOneReceipt() throws Exception {
-        var guest = new PreviewGuest();
+        var registrations = new AtomicInteger();
+        var guest = new PreviewGuest() {
+            @Override
+            public PreviewTarget newPreviewTarget(String project) {
+                registrations.incrementAndGet();
+                return super.newPreviewTarget(project);
+            }
+        };
         guest.loseAcknowledgement = true;
         var call = new AgentProtocol.ToolCall("register", "Preview", "{\"port\":65535}");
         agent((messages, tools) -> new AgentProtocol.Reply("", List.of(call), 1L, null, ""), guest, 3);
@@ -367,6 +374,7 @@ class WorkbenchIntegrationTest {
         assertEquals(original.routeId(), result.at("/value/routeId").asText());
         assertEquals("http://" + original.hostname() + ":22197", result.at("/value/url").asText());
         assertEquals(1, guest.probes.get());
+        assertEquals(1, registrations.get(), "核对未完成的调用不能再次申请换端口");
         assertEquals(2, guest.submissions.get());
         assertEquals(guest.routes, store.previewRoutes(project, "active"));
         assertTrue(store.previewRoutes(project, "replacement").isEmpty());

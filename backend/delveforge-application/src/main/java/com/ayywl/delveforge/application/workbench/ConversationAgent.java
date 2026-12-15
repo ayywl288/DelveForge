@@ -687,7 +687,7 @@ public final class ConversationAgent implements AutoCloseable {
         String project = store.run(call.runId()).projectId();
         ExecutionEnvironment.PreviewTarget target;
         try {
-            target = environment.previewTarget(project);
+            target = port == null ? environment.previewTarget(project) : environment.newPreviewTarget(project);
             if (port != null) {
                 environment.probePreview(project, target, port.intValue());
             }

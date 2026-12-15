@@ -16,13 +16,13 @@ function Invoke-TestEngine([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "Test Docker operation failed ($($Arguments[0]))" }
     return $result
 }
-function Invoke-Maintenance([string]$action) {
+function Invoke-Maintenance([string]$action,[switch]$AllowPreviewRebind) {
     $options = @{DataDirectory=$root; ProjectId=$project; Action=$action}
     if ($action -ne 'Ensure') {
         $options.MaintenanceTicket = [guid]::NewGuid().ToString()
         [IO.File]::WriteAllText((Join-Path $control ('maintenance-' + $options.MaintenanceTicket)),$action,$encoding)
     }
-    & $runtime @options | Out-Host
+    & $runtime @options -AllowPreviewRebind:$AllowPreviewRebind | Out-Host
     return (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json)
 }
 function Publish-TestRoute($envInfo) {
@@ -109,6 +109,24 @@ try {
     if ($rolledBack.containerId -ne $original.containerId -or $rolledBack.previewGeneration -in @($original.previewGeneration,$rebuilt.previewGeneration)) { throw 'Rollback failed to allocate a fresh preview generation' }
     Test-Route $rolledBack $false
     Write-Host 'PASS rebuild and rollback invalidate historical routes'
+
+    Start-FixtureService $rolledBack
+    Publish-TestRoute $rolledBack
+    Test-Route $rolledBack $true
+    Invoke-TestEngine @('stop',$rolledBack.gatewayId) | Out-Null
+    $reservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,[int]$rolledBack.previewPort)
+    $reservation.Start()
+    try {
+        $replacement = Invoke-Maintenance 'Ensure' -AllowPreviewRebind
+        if ($replacement.previewPort -eq $rolledBack.previewPort -or $replacement.previewGeneration -eq $rolledBack.previewGeneration -or
+                $replacement.containerId -ne $rolledBack.containerId -or $replacement.stateVolume -ne $rolledBack.stateVolume -or
+                $replacement.gatewayId -eq $rolledBack.gatewayId) { throw 'Invalid gateway repair' }
+        Test-Route $replacement $false
+        Publish-TestRoute $replacement
+        Test-Route $replacement $true
+        $rolledBack = $replacement
+    } finally { $reservation.Stop() }
+    Write-Host 'PASS occupied port repair keeps live service and rejects stale route'
 
     $committed = [IO.File]::ReadAllText($manifest)
     Invoke-TestEngine @('rm','-f',$rolledBack.containerId) | Out-Null
