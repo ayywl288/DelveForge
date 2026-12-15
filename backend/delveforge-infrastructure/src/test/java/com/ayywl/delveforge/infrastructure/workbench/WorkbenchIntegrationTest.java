@@ -290,6 +290,11 @@ class WorkbenchIntegrationTest {
         var turns = new AtomicInteger();
         agent((history, tools) -> {
             String instructions = history.getFirst().text();
+            int communication = instructions.indexOf("沟通与回复");
+            assertTrue(communication > instructions.indexOf("逐一请求用户指定的页面路径"));
+            assertTrue(instructions.substring(communication).contains("用户能感受到的变化"));
+            assertTrue(instructions.substring(communication).contains("可点击的 Markdown 链接"));
+            assertTrue(instructions.substring(communication).contains("审查时优先"));
             assertTrue(instructions.contains("逐一请求用户指定的页面路径"));
             assertTrue(instructions.contains("可选视觉检查不阻塞交付"));
             assertTrue(instructions.contains("明确要求截图或交互验证"));
