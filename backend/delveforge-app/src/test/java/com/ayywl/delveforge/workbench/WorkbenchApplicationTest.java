@@ -5,6 +5,7 @@ import com.ayywl.delveforge.application.workbench.Workbench;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -13,7 +14,9 @@ import org.springframework.boot.web.server.servlet.context.ServletWebServerAppli
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -22,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -160,6 +164,106 @@ class WorkbenchApplicationTest {
         }
     }
 
+    @Test
+    @Timeout(45)
+    void quickConnectFailuresRemainDiagnosableAfterClosingTheResultPage() throws Exception {
+        Path log = directory.resolve("delveforge.log");
+        var remote = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String origin = "http://127.0.0.1:" + remote.getAddress().getPort();
+        var reasons = List.of("CLIENT_ID", "AUTH_METHOD_MISSING", "AUTH_METHOD_MISMATCH",
+                "REDIRECT_URIS_MISSING", "REDIRECT_URIS_EMPTY", "REDIRECT_URIS_MALFORMED", "REDIRECT_URIS_NO_MATCH",
+                "GRANT_TYPES", "RESPONSE_TYPES", "INVALID_JSON", "TIMEOUT");
+        var registrations = new java.util.concurrent.atomic.AtomicInteger();
+        remote.createContext("/", exchange -> {
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                int status = 200;
+                Object body;
+                if (path.equals("/mcp")) {
+                    status = 401;
+                    exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer resource_metadata=\"" + origin + "/resource\"");
+                    body = Map.of();
+                } else if (path.equals("/resource")) {
+                    body = Map.of("resource", origin + "/mcp", "authorization_servers", List.of(origin));
+                } else if (path.equals("/.well-known/oauth-authorization-server")) {
+                    body = Map.of("issuer", origin, "authorization_endpoint", origin + "/authorize",
+                            "token_endpoint", origin + "/token", "registration_endpoint", origin + "/register",
+                            "response_types_supported", List.of("code"), "code_challenge_methods_supported", List.of("S256"),
+                            "token_endpoint_auth_methods_supported", List.of("none"));
+                } else if (path.equals("/register")) {
+                    status = 201;
+                    var input = JSON.readTree(exchange.getRequestBody());
+                    var client = JSON.createObjectNode().put("client_id", "private-client")
+                            .put("client_secret", "private-secret").put("token_endpoint_auth_method", "none");
+                    client.set("redirect_uris", input.path("redirect_uris"));
+                    body = client;
+                    switch (reasons.get(registrations.getAndIncrement())) {
+                        case "CLIENT_ID" -> client.remove("client_id");
+                        case "AUTH_METHOD_MISSING" -> client.remove("token_endpoint_auth_method");
+                        case "AUTH_METHOD_MISMATCH" -> client.put("token_endpoint_auth_method", "client_secret_basic");
+                        case "REDIRECT_URIS_MISSING" -> client.remove("redirect_uris");
+                        case "REDIRECT_URIS_EMPTY" -> client.putArray("redirect_uris");
+                        case "REDIRECT_URIS_MALFORMED" -> client.put("redirect_uris", "private-invalid");
+                        case "REDIRECT_URIS_NO_MATCH" -> client.putArray("redirect_uris").add(origin + "/other?code=private-code");
+                        case "GRANT_TYPES" -> client.putArray("grant_types").add("private-grant");
+                        case "RESPONSE_TYPES" -> client.putArray("response_types").add("private-response");
+                        case "INVALID_JSON" -> body = "private-body";
+                        case "TIMEOUT" -> {
+                            try {
+                                Thread.sleep(6500);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                byte[] data = JSON.writeValueAsBytes(body);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(status, data.length);
+                exchange.getResponseBody().write(data);
+            }
+        });
+        remote.start();
+        var ids = new HashSet<String>();
+        try (var app = (ServletWebServerApplicationContext) SpringApplication.run(WorkbenchApplication.class,
+                "--server.port=0", "--delveforge.workbench.directory=" + directory.resolve("workbench"),
+                "--logging.file.name=" + log); var client = HttpClient.newHttpClient()) {
+            URI base = base(app);
+            String revision = JSON.readTree(get(client, base, "/api/workbench/mcp").body()).get("configRevision").asText();
+            String form = "allowLoopbackHttp=true&configRevision=" + URLEncoder.encode(revision, StandardCharsets.UTF_8)
+                    + "&url=" + URLEncoder.encode(origin + "/mcp", StandardCharsets.UTF_8)
+                    + "&issuer=" + URLEncoder.encode(origin, StandardCharsets.UTF_8);
+            var request = HttpRequest.newBuilder(base.resolve("/api/workbench/mcp/connections/connect"))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString(form)).build();
+            for (String reason : reasons) {
+                var result = client.send(request, HttpResponse.BodyHandlers.ofString());
+                assertEquals(400, result.statusCode());
+                var id = java.util.regex.Pattern.compile("诊断 ID ([0-9a-f-]{36})").matcher(result.body());
+                assertTrue(id.find(), reason);
+                assertTrue(ids.add(id.group(1)));
+            }
+        } finally {
+            remote.stop(0);
+        }
+        assertEquals(reasons.size(), registrations.get());
+        String contents = Files.readString(log);
+        assertFalse(contents.contains("private-"));
+        var events = contents.lines().filter(line -> line.contains("mcp_oauth_failure ")).toList();
+        assertEquals(reasons.size(), events.size());
+        for (int i = 0; i < reasons.size(); i++) {
+            String event = events.get(i).substring(events.get(i).indexOf("mcp_oauth_failure "));
+            String status = reasons.get(i).equals("TIMEOUT") ? "NONE" : "201";
+            assertTrue(event.matches("mcp_oauth_failure id=[0-9a-f-]{36} stage=REGISTER reason=" + reasons.get(i)
+                    + " http=" + status + " elapsed_ms=[0-9]+"));
+            assertTrue(ids.remove(event.split(" ")[1].substring(3)));
+        }
+    }
+
     private static BufferedReader openStream(HttpClient client, URI events) throws Exception {
         var request = HttpRequest.newBuilder(events).header("Accept", "text/event-stream")
                 .timeout(Duration.ofSeconds(5)).GET().build();
@@ -179,7 +283,8 @@ class WorkbenchApplicationTest {
 
     private ServletWebServerApplicationContext start(Path retired) {
         return (ServletWebServerApplicationContext) SpringApplication.run(WorkbenchApplication.class,
-                "--server.port=0", "--delveforge.workbench.directory=" + directory.resolve("workbench"),
+                "--server.port=0", "--delveforge.workbench.workspace=" + directory.resolve("workspace"),
+                "--delveforge.workbench.directory=" + directory.resolve("workbench"),
                 "--delveforge.persistence.database-file=" + retired, "--delveforge.ai.deepseek.api-key=synthetic-test-secret",
                 "--logging.file.name=");
     }

@@ -48,13 +48,29 @@ final class SpringMessages {
             if (!choice.provider().equals("deepseek") && !message.calls().isEmpty()) {
                 return false;
             }
-            return !requiresThinking || message.reasoningContent() != null && !message.reasoningContent().isBlank();
+            return !requiresThinking || message.reasoningContent() != null;
         }
         if (!sameProducer(choice, stored)) {
             return message.calls().isEmpty() && !requiresThinking;
         }
         return !requiresThinking || parts(stored).stream().anyMatch(part -> part instanceof ReasoningPart reasoning
-                && reasoning.text() != null && !reasoning.text().isBlank());
+                && reasoning.text() != null
+                && (choice.provider().equals("deepseek") ? reasoning.payload() == null : !reasoning.text().isBlank()));
+    }
+
+    // 只恢复原生历史中明确存在的空字符串。RC2 已能发送包含空白的非空字符串。
+    static boolean explicitEmptyReasoning(Choice choice, AgentProtocol.Message message) {
+        var stored = message.stored();
+        if (stored == null) {
+            return !"off".equals(choice.effort()) && "".equals(message.reasoningContent());
+        }
+        if (!sameProducer(choice, stored)) {
+            return false;
+        }
+        var reasoning = parts(stored).stream().filter(ReasoningPart.class::isInstance)
+                .map(ReasoningPart.class::cast).toList();
+        return !reasoning.isEmpty() && reasoning.stream().allMatch(part ->
+                part.payload() == null && "".equals(part.text()));
     }
 
     static boolean sameProducer(Choice choice, AgentProtocol.StoredMessage stored) {

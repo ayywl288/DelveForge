@@ -1,15 +1,16 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.ProjectFiles;
+import com.ayywl.delveforge.application.workbench.Workbench;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
 
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -22,7 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** 先在挂载目录外构造独立副本，核实源内容与固定的 Git 基线后原子发布。 */
+/** 先在挂载目录外构造独立副本，核实源内容与固定的 Git 基线后在同卷发布，不替换已有目录。 */
 public final class ProjectWorkcopies implements ProjectFiles {
     private static final Set<String> GENERATED =
             Set.of(
@@ -36,8 +37,16 @@ public final class ProjectWorkcopies implements ProjectFiles {
                     ".gradle");
     private final Path parent;
     private final Path staging;
+    private final Path workspace;
+    private final Workbench store;
 
     public ProjectWorkcopies(Path parent) throws IOException {
+        this(parent, null, null);
+    }
+
+    public ProjectWorkcopies(Path parent, Path workspace, Workbench store) throws IOException {
+        this.workspace = workspace;
+        this.store = store;
         this.parent = Files.createDirectories(parent).toRealPath();
         this.staging =
                 Files.createDirectories(
@@ -46,41 +55,93 @@ public final class ProjectWorkcopies implements ProjectFiles {
     }
 
     @Override
+    public String defaultWorkspace() {
+        return (workspace == null ? parent : workspace).toString();
+    }
+
+    @Override
     public String prepare(String id, String source) {
+        return prepare(id, id, source, null);
+    }
+
+    @Override
+    public String prepare(String id, String name, String source, String custom) {
         UUID.fromString(id);
-        Path destination = parent.resolve(id);
-        Path temp = staging.resolve(UUID.randomUUID().toString());
         try {
-            Files.createDirectory(temp);
-            if (source != null && !source.isBlank()) {
-                Path requested = Path.of(source).toAbsolutePath().normalize();
-                rejectLink(requested);
-                Path src = requested.toRealPath();
-                if (!Files.isDirectory(src)
-                        || src.getParent() == null
-                        || related(src, parent)
-                        || related(src, staging)) {
-                    throw new IOException("源目录与工作副本或控制目录重叠");
+            Path src = source == null || source.isBlank() ? null : WorkcopyPaths.checked(Path.of(source));
+            if (src != null && related(src, parent.getParent())) {
+                throw new IOException("源目录与控制目录重叠");
+            }
+            if (workspace == null) {
+                return publish(src, staging, parent, id, List.of());
+            }
+            boolean standard = custom == null || custom.isBlank();
+            Path location = standard ? workspace : Path.of(custom);
+            if (!location.isAbsolute() || !location.normalize().equals(location)
+                    || location.getParent() == null || location.startsWith(parent.getParent())
+                    || src != null && location.startsWith(src)) {
+                throw new IOException("请选择源项目和控制目录以外的本机工作区");
+            }
+            List<Path> reserved = store.projects().stream().map(row -> row.get("workcopy"))
+                    .filter(String.class::isInstance).map(value -> Path.of((String) value)).toList();
+            if (reserved.stream().anyMatch(location::startsWith)) {
+                throw new IOException("工作区不能位于已有工作副本内");
+            }
+            if (standard && Files.notExists(location, LinkOption.NOFOLLOW_LINKS)) {
+                WorkcopyPaths.checked(location.getParent());
+                try {
+                    Files.createDirectory(location);
+                } catch (FileAlreadyExistsException concurrent) {
+                    // 另一项目可能已创建默认工作区，仍须核对目录。
                 }
-                if (Files.isSameFile(src, parent.getParent())
-                        || src.startsWith(parent.getParent())
-                                && Files.exists(parent.getParent().resolve("control.db"))) {
-                    throw new IOException("请选择控制目录以外的源项目");
-                }
+            }
+            Path target = WorkcopyPaths.checked(location);
+            return publish(src, target, target, folderName(name), reserved);
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID,
+                    "建立工作副本失败，请检查路径、权限和磁盘空间。" + invalid.getMessage());
+        }
+    }
+
+    private static String folderName(String name) {
+        String safe = name.strip().replaceAll("[\\\\/:*?\"<>|,\\p{Cntrl}]", "-");
+        safe = safe.substring(0, safe.offsetByCodePoints(0, Math.min(64, safe.codePointCount(0, safe.length()))))
+                .replaceFirst("[. ]+$", "");
+        if (safe.isBlank()) {
+            return "Project";
+        }
+        return safe.matches("(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\..*)?") ? "_" + safe : safe;
+    }
+
+    /** 在目标卷上独立构造，发布时禁止替换；并发同名项目按序号重试。 */
+    private String publish(Path src, Path scratch, Path base, String name, List<Path> reserved) throws IOException {
+        Path temp = Files.createTempDirectory(scratch, ".delveforge-import-");
+        try {
+            if (src != null) {
                 copyCoherent(src, temp);
             }
             if (!Files.exists(temp.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
-                // 阻止 Git 从空项目或普通目录向上发现宿主程序自己的仓库。
                 git(temp, true, "init", "--initial-branch", "main");
             }
-            Files.move(temp, destination, StandardCopyOption.ATOMIC_MOVE);
-            return destination.toString();
-        } catch (IOException e) {
-            throw new WorkbenchRejection(
-                    WorkbenchRejection.Kind.INVALID, "建立工作副本失败：" + e.getMessage());
+            for (int index = 1; index <= 10000; index++) {
+                Path destination = base.resolve(index == 1 ? name : name + " (" + index + ")");
+                // 离线项目仍拥有登记位置。不能让旧项目重新上线时接管另一个项目的文件。
+                if (reserved.stream().anyMatch(path -> path.startsWith(destination))) {
+                    continue;
+                }
+                try {
+                    Files.move(temp, destination);
+                    return destination.toString();
+                } catch (FileAlreadyExistsException collision) {
+                    if (workspace == null) {
+                        throw collision;
+                    }
+                }
+            }
+            throw new IOException("同名目录过多，请更换项目名");
         } finally {
-            if (Files.exists(temp)) {
-                removeStage(temp);
+            if (Files.exists(temp, LinkOption.NOFOLLOW_LINKS)) {
+                removeStage(temp, scratch);
             }
         }
     }
@@ -95,14 +156,9 @@ public final class ProjectWorkcopies implements ProjectFiles {
     }
 
     @Override
-    public void open(String id) {
+    public void open(String id, String registered) {
         try {
-            UUID.fromString(id);
-            Path directory = parent.resolve(id);
-            rejectLink(directory);
-            if (!directory.toRealPath().getParent().equals(parent)) {
-                throw new IOException("目录已移动");
-            }
+            Path directory = WorkcopyPaths.registered(parent.getParent(), id, registered);
             var explorer = new ProcessBuilder("explorer.exe", directory.toString());
             McpConfiguration.removeCredentialsFrom(explorer.environment());
             explorer.start();
@@ -330,8 +386,8 @@ public final class ProjectWorkcopies implements ProjectFiles {
         }
     }
 
-    private void removeStage(Path tmp) {
-        if (!tmp.toAbsolutePath().normalize().getParent().equals(staging)) {
+    private void removeStage(Path tmp, Path scratch) {
+        if (!tmp.toAbsolutePath().normalize().getParent().equals(scratch)) {
             throw new IllegalArgumentException("临时目录超出范围");
         }
         try {

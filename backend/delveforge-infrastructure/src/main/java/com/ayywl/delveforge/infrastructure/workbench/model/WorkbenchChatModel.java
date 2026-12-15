@@ -10,6 +10,7 @@ import com.ayywl.delveforge.application.workbench.WorkbenchModels.Frozen;
 
 import okhttp3.OkHttpClient;
 import org.springframework.ai.chat.messages.part.MessagePart;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
@@ -136,6 +137,9 @@ final class WorkbenchChatModel implements AgentModelPort {
         facts.put("category", wire.status == 0 ? "TRANSPORT" : wire.status < 300 ? "SUCCESS" : "HTTP_ERROR");
         facts.put("httpStatus", wire.status == 0 ? null : wire.status);
         facts.put("durationMs", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        if (wire.responseReasoning != null) {
+            facts.put("responseReasoning", wire.responseReasoning.name());
+        }
         attempts.get().add(facts);
     }
 
@@ -163,6 +167,9 @@ final class WorkbenchChatModel implements AgentModelPort {
         }
         var calls = SpringMessages.calls(output, gemini);
         var parts = new ArrayList<MessagePart>(output.getParts());
+        if (wire.responseReasoning == AgentModelFailure.ReasoningState.EMPTY && output.getReasoning().isEmpty()) {
+            parts.addFirst(ReasoningPart.of(""));
+        }
         if (wire.routerPart() != null) {
             parts.add(wire.routerPart());
         }
@@ -173,7 +180,7 @@ final class WorkbenchChatModel implements AgentModelPort {
         var reply = new AgentProtocol.Reply(text, calls, total, reported, null, stored);
         // 最终答复可以没有新的推理文本。后续请求可将它投影为公开历史资料。
         if (tools && !calls.isEmpty() && !SpringMessages.replayable(config.choice(), reply.assistantMessage(text))) {
-            throw new AgentModelFailure(AgentModelFailure.Reason.REASONING_MISSING);
+            throw AgentModelFailure.missingResponseReasoning(wire.responseReasoning);
         }
         return reply;
     }

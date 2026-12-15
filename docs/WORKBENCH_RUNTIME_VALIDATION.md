@@ -85,10 +85,11 @@ python -B runtime/workbench/validation/test_prepare_maven.py -v
 python -B runtime/workbench/validation/test_maven_resolution.py -v
 .\runtime\workbench\validation\test-restart-recovery.ps1
 .\runtime\workbench\validation\test-image-upgrade.ps1
+.\runtime\workbench\validation\test-preview-port.ps1
 .\runtime\workbench\validation\test-preview-lifecycle.ps1 -EvidenceDirectory $testRoot
 ```
 
-`test-restart-recovery.ps1` 注入三个容器的停启与规则加载故障，检查原运行状态、维护日志和出口规则恢复。`test-image-upgrade.ps1` 检查安装准备、旧格式登记拒绝和数据保留。`test-preview-lifecycle.ps1` 在独立项目中验证端口占用、网关删除后原 URL 恢复、开发容器重启、切换失败时原服务继续响应，成功重建与回退后的旧域名失效，以及开发容器丢失后必须显式重建。测试清理自己创建的容器、网络和卷，保留宿主登记证据。
+`test-restart-recovery.ps1` 注入三个容器的停启与规则加载故障，检查原运行状态、维护日志和出口规则恢复。`test-image-upgrade.ps1` 检查安装准备、旧格式登记拒绝和数据保留。`test-preview-lifecycle.ps1` 在独立项目中验证端口占用、普通任务换端口后保留服务并隔离旧路由、网关删除后原 URL 恢复、开发容器重启、切换失败时原服务继续响应，成功重建与回退后的旧域名失效，以及开发容器丢失后必须显式重建。测试清理自己创建的容器、网络和卷，保留宿主登记证据。
 
 早期选型对照保留了两种网关的同一套应用夹具。依次执行 `node runtime/workbench/validation/preview/compare.mjs --config`、`--direct` 和 `--docker` 三种模式，分别核对配置、直连应用和实际 Windows Docker Desktop 转发。最后一项覆盖的跨项目路由和连接生命周期需要真实网关。
 

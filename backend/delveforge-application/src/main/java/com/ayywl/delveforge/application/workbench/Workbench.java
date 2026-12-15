@@ -43,7 +43,7 @@ public interface Workbench {
         public Call(String id, String runId, String providerId, String name, String arguments, String state,
                 String container, String generation, String execId, String projectId) {
             this(id, runId, providerId, name, arguments, state, container, generation, execId, projectId,
-                    name.equals("Lookup") || name.equals("Preview") ? "HOST" : "CONTAINER");
+                    name.equals("Lookup") || name.equals("Preview") || name.equals(SkillSearch.NAME) ? "HOST" : "CONTAINER");
         }
     }
 
@@ -86,6 +86,8 @@ public interface Workbench {
 
     List<Map<String, Object>> projects();
 
+    String workcopy(String project);
+
     String conversation(String project, String name);
 
     List<Map<String, Object>> conversations(String project);
@@ -102,6 +104,11 @@ public interface Workbench {
             List<String> selectedSkillIds);
 
     RunCapabilities capabilities(String run);
+
+    /** 仅恢复同一任务内已被压缩覆盖的显式选择，最近的消息优先。 */
+    default List<String> coveredSkills(String run, long through) {
+        return List.of();
+    }
 
     List<RunCapabilities.Skill> skillCatalog(String conversation);
 
@@ -165,6 +172,8 @@ public interface Workbench {
 
     /** 正数为本次决策采用的搜索批次。首个获准的传输尝试在扣减额度时一并消费。 */
     boolean requestModel(String run, long searchBatch);
+
+    default void modelReturned(String run) {}
 
     default boolean assistant(String run, AgentProtocol.Reply reply) {
         return assistant(run, reply, capabilities(run).remoteTools());

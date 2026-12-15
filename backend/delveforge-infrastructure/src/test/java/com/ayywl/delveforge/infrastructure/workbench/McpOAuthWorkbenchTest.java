@@ -76,6 +76,7 @@ class McpOAuthWorkbenchTest {
     private MutableClock clock;
     private SQLiteDataSource database;
     private McpClientManager manager;
+    private String clientMetadata;
 
     @BeforeEach
     void start() throws IOException {
@@ -249,12 +250,255 @@ class McpOAuthWorkbenchTest {
     }
 
     @Test
+    void previouslySavedAutomaticConnectionAlsoOffersIssuerChoice() throws Exception {
+        Path file = root.resolve("mcp.json");
+        var document = (ObjectNode) fixture.json.readTree(file.toFile());
+        var entry = (ObjectNode) document.at("/mcpServers/alpha");
+        entry.put("automaticAuthentication", true);
+        ((ObjectNode) entry.path("oauth")).remove(List.of("issuer", "scopes"));
+        fixture.json.writeValue(file.toFile(), document);
+        String revision = server("alpha").revision();
+        alpha.advertisedIssuers = List.of(beta.issuer().toString(), alpha.issuer().toString());
+        var choice = manager.authorize("alpha", revision, CALLBACK_PORT, null);
+        assertEquals(alpha.advertisedIssuers, choice.issuers());
+        assertEquals(0, alpha.registrations.get());
+        var result = manager.authorize("alpha", revision, CALLBACK_PORT, alpha.issuer());
+        assertTrue(alpha.consent(result.redirect()).finish(manager, "alpha"));
+        assertEquals(revision, server("alpha").revision());
+        assertThrows(WorkbenchRejection.class, () -> manager.authorize("beta", server("beta").revision(),
+                CALLBACK_PORT, alpha.issuer()));
+    }
+
+    @Test
+    void quickConnectWaitsForExplicitChoiceAndRechecksItBeforeRegistration() throws Exception {
+        String revision = manager.status().configRevision();
+        String original = Files.readString(root.resolve("mcp.json"));
+        var other = fixture.tenant("other", true);
+        alpha.advertisedIssuers = List.of(other.issuer().toString(), alpha.issuer().toString());
+        var offer = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT, null);
+        assertEquals(alpha.advertisedIssuers, offer.issuers());
+        assertEquals(null, offer.redirect());
+        assertEquals(0, alpha.registrations.get() + other.registrations.get());
+        assertEquals(original, Files.readString(root.resolve("mcp.json")));
+
+        alpha.advertisedIssuers = List.of(other.issuer().toString());
+        assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), revision, true, CALLBACK_PORT, alpha.issuer()));
+        assertEquals(0, alpha.registrations.get() + other.registrations.get());
+        alpha.advertisedIssuers = offer.issuers();
+        var login = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT, alpha.issuer());
+        var callback = alpha.consent(login.redirect());
+        String id = callback.redirect().getPath().split("/")[6];
+        assertEquals(original, Files.readString(root.resolve("mcp.json")));
+        assertTrue(callback.finish(manager, id));
+        assertEquals(alpha.issuer(), server(id).connection().oauth().issuer());
+        assertEquals(0, other.registrations.get());
+        assertEquals(McpConnectionState.READY, server(id).state());
+    }
+
+    @Test
+    void retryReusesOnlyTheRegisteredClientAndRotatesAuthorizationParameters() {
+        String revision = manager.status().configRevision();
+        URI first = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        var denied = alpha.consent(first);
+        String id = denied.redirect().getPath().split("/")[6];
+        assertEquals(McpAuthorizationResult.DENIED, manager.finishAuthorization(id, denied.redirect(),
+                denied.state(), denied.issuer(), null, true));
+        assertEquals(revision, manager.status().configRevision());
+        URI again = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        var retry = alpha.consent(again);
+        assertEquals(1, alpha.registrations.get());
+        assertFalse(denied.state().equals(retry.state()));
+        assertFalse(McpOAuthFixture.fields(first.getRawQuery()).get("code_challenge")
+                .equals(McpOAuthFixture.fields(again.getRawQuery()).get("code_challenge")));
+        assertFalse(denied.finish(manager, id));
+        assertTrue(retry.finish(manager, id));
+        assertEquals(1, alpha.exchanges.get());
+        assertNotNull(manager.authorize(id, server(id).revision(), CALLBACK_PORT));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @Test
+    void draftRegistrationIsBoundToPortLifetimeAndConfiguration() throws Exception {
+        String revision = manager.status().configRevision();
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT + 1);
+        assertEquals(2, alpha.registrations.get());
+        clock.advance(301);
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT + 1);
+        assertEquals(3, alpha.registrations.get());
+        Files.writeString(root.resolve("mcp.json"), Files.readString(root.resolve("mcp.json")) + " ");
+        manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT + 1);
+        assertEquals(4, alpha.registrations.get());
+    }
+
+    @Test
+    void automaticIdentityUsesTrustedDocumentOnlyForAdvertisedSupportAndExactCallback() throws Exception {
+        String revision = manager.status().configRevision();
+        var first = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        String id = first.redirect().getPath().split("/")[6];
+        manager.close();
+        String url = "https://client.example/delveforge.json";
+        clientMetadata = fixture.json.writeValueAsString(Map.of("client_id", url, "client_name", "DelveForge",
+                "redirect_uris", List.of(first.redirect().toString()), "token_endpoint_auth_method", "none"));
+        manager = manager(Duration.ofSeconds(3));
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT);
+        assertEquals(2, alpha.registrations.get());
+        alpha.supportsDocument = true;
+        manager.connect(alpha.resource(), revision, true, CALLBACK_PORT + 1);
+        assertEquals(3, alpha.registrations.get());
+        alpha.expectedClientId = url;
+        var callback = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        assertTrue(callback.finish(manager, id));
+        assertEquals(3, alpha.registrations.get());
+        assertEquals(McpConnectionSettings.Registration.AUTO, server(id).connection().oauth().registration());
+    }
+
+    @Test
+    void invalidDocumentFailsClosedAndExplicitClientChoicesStillWork() {
+        manager.close();
+        clientMetadata = "{\"client_id\":\"http://private.invalid/doc\"}";
+        manager = manager(Duration.ofSeconds(3));
+        alpha.supportsDocument = beta.supportsDocument = true;
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT));
+        assertFalse(failure.getMessage().contains("private.invalid"));
+        assertEquals(0, alpha.registrations.get());
+        assertTrue(begin(beta).finish(manager, "beta"));
+        assertTrue(begin(alpha).finish(manager, "alpha"));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @Test
+    void quickConnectOffersCrossOriginWithoutFollowingItAndDiscardsUnfinishedDrafts() throws Exception {
+        String revision = manager.status().configRevision();
+        String original = Files.readString(root.resolve("mcp.json"));
+        alpha.advertisedIssuers = List.of("https://issuer.example/tenant");
+        var offer = manager.connect(alpha.resource(), revision, true, CALLBACK_PORT, null);
+        assertEquals(alpha.advertisedIssuers, offer.issuers());
+        assertEquals(null, offer.redirect());
+        alpha.advertisedIssuers = null;
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(beta.resource(), revision, true, CALLBACK_PORT));
+        assertTrue(failure.getMessage().contains("预注册"));
+        assertEquals(0, beta.registrations.get());
+        var denied = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        String id = denied.redirect().getPath().split("/")[6];
+        assertEquals(McpAuthorizationResult.DENIED, manager.finishAuthorization(id, denied.redirect(),
+                denied.state(), denied.issuer(), null, true));
+        assertFalse(denied.finish(manager, id));
+        var expired = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        clock.advance(301);
+        assertEquals(McpAuthorizationResult.EXPIRED, expired.result(manager, id));
+        assertEquals(0, alpha.exchanges.get());
+        assertEquals(original, Files.readString(root.resolve("mcp.json")));
+        var pending = alpha.consent(manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        Files.writeString(root.resolve("mcp.json"), original + " ");
+        assertEquals(McpAuthorizationResult.CHANGED, pending.result(manager, id));
+        assertEquals(0, alpha.exchanges.get());
+        assertEquals(original + " ", Files.readString(root.resolve("mcp.json")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void registrationUsesOnlyExactLocalCallback(boolean first) {
+        var requested = new AtomicReference<String>();
+        alpha.registrationResponse = response -> {
+            String local = response.path("redirect_uris").get(0).asText();
+            requested.set(local);
+            String other = "https://other.invalid/callback";
+            response.putArray("redirect_uris").add(first ? local : other).add(first ? other : local);
+            return response;
+        };
+        var callback = alpha.consent(manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT));
+        assertEquals(requested.get(), callback.redirect().toString());
+        assertTrue(callback.finish(manager, callback.redirect().getPath().split("/")[6]));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "empty", "scheme", "host", "port", "path", "query", "malformed"})
+    void rejectsRegistrationWithoutExactCallback(String variant) {
+        alpha.registrationResponse = response -> {
+            String local = response.path("redirect_uris").get(0).asText();
+            var values = response.putArray("redirect_uris");
+            switch (variant) {
+                case "missing" -> response.remove("redirect_uris");
+                case "empty" -> { }
+                case "scheme" -> values.add(local.replace("http:", "https:"));
+                case "host" -> values.add(local.replace("127.0.0.1", "localhost"));
+                case "port" -> values.add(local.replace(":" + CALLBACK_PORT, ":12345"));
+                case "path" -> values.add(local + "/");
+                case "query" -> values.add(local + "?extra=1");
+                case "malformed" -> values.add(local).addNull();
+            }
+            return response;
+        };
+        var revision = manager.status().configRevision();
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        assertTrue(failure.getMessage().contains("redirect_uris"));
+        assertEquals(1, alpha.registrations.get());
+        assertEquals(revision, manager.status().configRevision());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void acceptsPublicRegistrationWithOrWithoutExplicitCodeDefaults(boolean explicit) {
+        alpha.registrationResponse = response -> {
+            if (explicit) {
+                response.putArray("response_types").add("code");
+            } else {
+                response.remove("grant_types");
+            }
+            return response;
+        };
+        URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
+        assertNotNull(login);
+        assertTrue(login.getQuery().contains("code_challenge_method=S256"));
+        assertEquals(1, alpha.registrations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"client_id", "token_endpoint_auth_method", "redirect_uris", "grant_types",
+            "response_types", "missingAuth", "badJson"})
+    void rejectsInvalidRegistrationWithoutEchoingProviderData(String field) {
+        alpha.registrationResponse = response -> {
+            switch (field) {
+                case "badJson" -> { return null; }
+                case "missingAuth" -> response.remove("token_endpoint_auth_method");
+                case "client_id" -> response.put(field, "private value");
+                case "token_endpoint_auth_method" -> response.put(field, "client_secret_basic");
+                case "redirect_uris" -> response.putArray(field).add("https://private.invalid/callback");
+                case "grant_types" -> response.putArray(field).add("private-grant");
+                default -> response.put(field, "private-response");
+            }
+            return response;
+        };
+        var revision = manager.status().configRevision();
+        var failure = assertThrows(WorkbenchRejection.class,
+                () -> manager.connect(alpha.resource(), revision, true, CALLBACK_PORT));
+        String expected = switch (field) {
+            case "badJson" -> "响应解析失败";
+            case "missingAuth" -> "缺少 token_endpoint_auth_method";
+            default -> field;
+        };
+        assertTrue(failure.getMessage().contains(expected));
+        assertFalse(failure.getMessage().contains("private"));
+        assertFalse(failure.getMessage().contains("client_secret_basic"));
+        assertFalse(failure.getMessage().contains("discarded-management-secret"));
+        assertEquals(1, alpha.registrations.get());
+        assertEquals(revision, manager.status().configRevision());
+    }
+
+    @Test
     void connectsFromUrlWithDcrAndAutomaticAskToolsWithoutChangingLegacyPolicy() throws Exception {
         alpha.challengeScope = "read";
         URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
-        String id = manager.status().servers().stream().map(McpClientManager.ServerStatus::id)
-                .filter(candidate -> candidate.startsWith("127_")).findFirst().orElseThrow();
-        assertTrue(alpha.consent(login).finish(manager, id));
+        var callback = alpha.consent(login);
+        String id = callback.redirect().getPath().split("/")[6];
+        assertTrue(manager.status().servers().stream().noneMatch(item -> item.id().equals(id)));
+        assertTrue(callback.finish(manager, id));
         assertEquals(McpConnectionState.READY, server(id).state());
         assertEquals(RunCapabilities.ExecutionPolicy.ASK, tool(id, UNKNOWN).policy());
         assertEquals(RunCapabilities.ExecutionPolicy.ASK, tool(id, READ).policy());
@@ -271,9 +515,10 @@ class McpOAuthWorkbenchTest {
     void sessionSignatureSurvivesSameGrantRefreshAndRejectsRevocationBeforeDispatch() throws Exception {
         alpha.challengeScope = "read";
         URI login = manager.connect(alpha.resource(), manager.status().configRevision(), true, CALLBACK_PORT);
-        String id = manager.status().servers().stream().map(McpClientManager.ServerStatus::id)
-                .filter(candidate -> candidate.startsWith("127_")).findFirst().orElseThrow();
-        assertTrue(alpha.consent(login).finish(manager, id));
+        var callback = alpha.consent(login);
+        String id = callback.redirect().getPath().split("/")[6];
+        assertTrue(manager.status().servers().stream().noneMatch(item -> item.id().equals(id)));
+        assertTrue(callback.finish(manager, id));
         var frozen = new RunCapabilities("", List.of(), manager.discover());
         var write = tool(id, WRITE);
         var before = manager.sessionScope(write, frozen);
@@ -460,7 +705,12 @@ class McpOAuthWorkbenchTest {
         manager.close();
         manager = manager(Duration.ofMillis(700));
         alpha.metadataMode = "slow";
-        assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        var resource = assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        assertTrue(resource.getMessage().startsWith("资源元数据阶段"));
+        assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
+        alpha.metadataMode = "slowIssuer";
+        var issuer = assertThrows(WorkbenchRejection.class, () -> begin(alpha));
+        assertTrue(issuer.getMessage().startsWith("授权服务器元数据阶段"));
         assertEquals(McpConnectionState.NETWORK_FAILURE, server("alpha").state());
     }
 
@@ -975,8 +1225,11 @@ class McpOAuthWorkbenchTest {
 
     private McpClientManager manager(Duration timeout, DataSource source, McpConfiguration.FileReplacement replacement) {
         return new McpClientManager(root, false, McpConfiguration.GITHUB_ISSUES,
-                name -> "DELVEFORGE_CREDENTIAL_MASTER_KEY".equals(name) ? MASTER : null,
-                fixture.json, timeout, source, clock, replacement);
+                name -> switch (name) {
+                    case "DELVEFORGE_CREDENTIAL_MASTER_KEY" -> MASTER;
+                    case "DELVEFORGE_MCP_CLIENT_METADATA" -> clientMetadata;
+                    default -> null;
+                }, fixture.json, timeout, source, clock, replacement);
     }
 
     private Callback begin(McpOAuthFixture.Tenant tenant) {

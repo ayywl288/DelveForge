@@ -18,7 +18,7 @@ public record McpConnectionSettings(String id, boolean enabled, URI url, boolean
     }
 
     public enum Registration {
-        DYNAMIC, PRE_REGISTERED
+        DYNAMIC, PRE_REGISTERED, AUTO
     }
 
     public record OAuth(Registration registration, String clientId, URI issuer, List<String> scopes,
@@ -39,8 +39,8 @@ public record McpConnectionSettings(String id, boolean enabled, URI url, boolean
                     throw invalid("Client ID 必须为 1 到 512 个可见 ASCII 字符");
                 }
             }
-            if (registration == Registration.DYNAMIC && clientId != null) {
-                throw invalid("动态注册连接由服务端分配 Client ID");
+            if (registration != Registration.PRE_REGISTERED && clientId != null) {
+                throw invalid("仅预注册连接可手动指定 Client ID");
             }
             if (issuer != null) {
                 McpOAuthProtocol.validateIssuer(issuer, resource, allowLoopbackHttp);

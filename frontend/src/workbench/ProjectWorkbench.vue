@@ -8,6 +8,7 @@ import ExternalApproval from './ExternalApproval.vue'
 import ProjectForm from './ProjectForm.vue'
 import ModelPicker from './ModelPicker.vue'
 import InstructionSettings from './InstructionSettings.vue'
+import SkillSettings from './SkillSettings.vue'
 import McpSettings from './McpSettings.vue'
 import { rememberModel } from './modelPreferences'
 import ProviderSettings from './ProviderSettings.vue'
@@ -21,7 +22,7 @@ import { useWorkbench } from './useWorkbench'
 import { publicRead } from './publicRead'
 import './workbench-settings.css'
 
-const { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
+const { rememberMcpSelection, projects, conversations, projectId, conversationId, project, conversation, feed, run, settings, active, elsewhere,
     loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit, reconnecting,
     catalogRevision, environmentRevision, selectProject, selectConversation,
     createProject, createConversation, send, control, action } = useWorkbench()
@@ -48,6 +49,16 @@ async function chooseModel(choice: ModelChoice) {
 }
 const previews = computed(() => previewPresentation(feed.value.messages, feed.value.activePreviewRouteIds))
 const entries = computed(() => timeline(feed.value, previews.value))
+const progress = computed(() => {
+    const current = run.value
+    if (!current || reconnecting.value || loading.value) return ''
+    if (current.state === 'RECONCILING') return '正在核对上次执行'
+    if (current.state !== 'RUNNING') return ''
+    const tool = feed.value.activeTools?.find(row => row.run_id === current.id)
+    if (tool) return (tool.frames.length ? '正在执行 ' : '已准入 ') + tool.name
+    if (current.waitingForModel) return '等待模型回复'
+    return '任务进行中'
+})
 const changes = computed(() => recordedChanges(entries.value))
 const links = computed(() => previews.value.links)
 const queued = computed(() => run.value?.state === 'QUEUED')
@@ -59,15 +70,33 @@ const narrow = ref(media.matches), expanded = ref(true), mobileNav = ref(false)
 const setWidth = () => { narrow.value = media.matches; mobileNav.value = false }
 onMounted(() => media.addEventListener('change', setWidth))
 onUnmounted(() => media.removeEventListener('change', setWidth))
+const inspector = ref(false)
+const inspectButton = ref<HTMLButtonElement>()
+const dockMedia = window.matchMedia('(min-width: 1160px)')
+const docked = ref(dockMedia.matches)
+function resizeInspector() {
+    docked.value = dockMedia.matches
+    inspector.value = false
+}
+onMounted(() => dockMedia.addEventListener('change', resizeInspector))
+onUnmounted(() => dockMedia.removeEventListener('change', resizeInspector))
+function closeInspector() {
+    inspector.value = false
+    nextTick(() => inspectButton.value?.focus())
+}
+watch(projectId, () => { inspector.value = false })
+function openFolder() {
+    action(() => request<void>('/projects/' + projectId.value + '/open', {}))
+}
 const categories = {
-    preferences: '用户偏好', model: '模型与用量', mcp: 'MCP 服务', workspace: '工作副本',
+    preferences: '用户偏好', model: '模型与用量', skills: 'Skills', mcp: 'MCP 服务', workspace: '工作副本',
 } as const
 type Category = keyof typeof categories
 const parameters = new URLSearchParams(window.location.search)
 const requestedCategory = parameters.get('settings') ?? (parameters.get('panel') === 'mcp' ? 'mcp' : '')
 const initialCategory = Object.hasOwn(categories, requestedCategory) ? requestedCategory as Category : null
 const settingsCategory = ref<Category | null>(initialCategory)
-const settingsLauncher = ref<HTMLButtonElement>()
+const rail = ref<HTMLElement>()
 const panel = ref<'' | 'project' | 'conversation'>('')
 onMounted(() => {
     if (initialCategory === 'model') loadCatalog()
@@ -90,7 +119,7 @@ function closeSettings() {
     url.searchParams.delete('settings')
     url.searchParams.delete('panel')
     window.history.replaceState(window.history.state, '', url)
-    void nextTick(() => settingsLauncher.value?.focus())
+    void nextTick(() => (rail.value?.querySelector<HTMLButtonElement>('.nav-bottom') ?? navToggle.value)?.focus())
 }
 const formName = ref(''), importing = ref(false)
 const navToggle = ref<HTMLButtonElement>(), scroll = ref<HTMLElement>()
@@ -136,12 +165,13 @@ function backToRun() {
 const navProps = computed(() => ({ projects: projects.value, conversations: conversations.value, projectId: projectId.value,
     conversationId: conversationId.value, foregrounds: feed.value.foregrounds ?? [] }))
 const navEvents = { project: (id: string) => navigate(id, true), conversation: (id: string) => navigate(id, false),
+    settings: () => { mobileNav.value = false; openSettings() },
     newProject: () => form('project'), newConversation: () => form('conversation'),
     collapse: () => { expanded.value = false; nextTick(() => navToggle.value?.focus()) } }
 </script>
 <template>
-    <div class="workbench" :class="{ 'with-rail': expanded && !narrow }">
-        <aside v-if="expanded && !narrow" class="rail"><WorkbenchNavigation v-bind="navProps" v-on="navEvents" /></aside>
+    <div class="workbench" :class="{ 'with-rail': expanded && !narrow, inspecting: inspector && docked && project }">
+        <aside v-if="expanded && !narrow" ref="rail" class="rail"><WorkbenchNavigation v-bind="navProps" v-on="navEvents" /></aside>
         <main class="desk">
             <header class="topbar"><div class="breadcrumbs">
                 <button v-if="narrow || !expanded" ref="navToggle" class="icon-btn nav-toggle" aria-label="展开项目与对话" title="展开项目与对话"
@@ -152,9 +182,13 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             </div>
             <div class="top-actions">
                 <span v-if="run" class="state-chip" :data-state="run.state" role="status"><i aria-hidden="true" />{{ stateText[run.state] || run.state }}</span>
-                <button ref="settingsLauncher" class="workspace-btn" title="设置" aria-label="设置"
-                    @click="openSettings()"><Icon name="sliders" /><span>设置</span></button>
                 <AppearanceSwitcher />
+                <button v-if="project" ref="inspectButton" type="button" class="workspace-btn"
+                    aria-label="工作区" title="工作副本、文件写入和本机预览" :aria-expanded="inspector"
+                    @click="inspector = !inspector">
+                    <Icon name="inspector" /><span>工作区</span>
+                    <span v-if="changes.length" class="count" :title="changes.length + ' 次文件写入'">{{ changes.length }}</span>
+                </button>
             </div></header>
             <div v-if="error && !panel && !settingsCategory" class="error-banner" role="alert">{{ error }}<button class="icon-btn" aria-label="关闭提示" @click="error = ''"><Icon name="close" /></button></div>
             <p v-if="reconnecting" class="muted" role="status">正在重新连接对话…</p>
@@ -183,10 +217,13 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                         <ExternalApproval v-if="conversationId" :key="`${conversationId}:${run?.id}:${run?.state}:${run?.detail}:${approvalRevision}`"
                             :conversation="conversationId" :run="run?.state === 'PAUSED' ? run.id : undefined"
                             @waiting="approvalPending = $event" />
+                        <div v-if="progress" class="reply-wait">
+                            <span role="status">{{ progress }}<span class="reply-dots" aria-hidden="true"><i /><i /><i /></span></span>
+                        </div>
                         <ConversationComposer ref="composer" v-model="draft" v-model:limit="limit" v-model:selected="selectedSkillIds"
                             :deliveries="deliveries" :retrying="retrying" :conversation="conversationId" @retry="retry" :run="run" :active="active"
                             :pending="pending" :loading="loading" :exhausted="exhausted" :min-limit="minLimit" :valid-limit="validLimit"
-                            :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice"
+                            :queued="queued" :away="!!elsewhere" :default-limit="settings?.defaultRequestLimit" :notice="notice" :submission-error="error"
                             :approval-pending="approvalPending"
                             @send="send" @control="control" @return-to-run="backToRun">
                             <template #models>
@@ -201,6 +238,16 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                 </div>
             </template>
         </main>
+        <component v-if="project && inspector" :is="docked ? 'aside' : WorkbenchDialog"
+            class="inspector" aria-label="工作区" title="工作区" @close="closeInspector" @keydown.esc="closeInspector">
+            <header v-if="docked"><h2>工作区</h2>
+                <button class="icon-btn" aria-label="关闭工作区" @click="closeInspector"><Icon name="close" /></button>
+            </header>
+            <div class="inspection-content" tabindex="0" :key="conversationId">
+                <WorkbenchDetails mode="workspace" compact :project="project" :changes="changes"
+                    :previews="links" :pending="pending" @open="openFolder" />
+            </div>
+        </component>
         <WorkbenchDialog v-if="narrow && mobileNav" title="项目与对话" drawer class="navigation-dialog" @close="closeNavigation">
             <WorkbenchNavigation v-bind="navProps" mobile v-on="navEvents" />
         </WorkbenchDialog>
@@ -216,8 +263,9 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                     <h3 v-if="settingsCategory !== 'mcp'" id="settings-category-title">{{ categories[settingsCategory] }}</h3>
                     <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
                     <InstructionSettings v-if="settingsCategory === 'preferences'" />
+                    <SkillSettings v-else-if="settingsCategory === 'skills'" :key="projectId" :project="project" />
                     <McpSettings v-else-if="settingsCategory === 'mcp'" :show-on-return="initialCategory === 'mcp'"
-                        @updated="approvalRevision++" />
+                        @authorizing="rememberMcpSelection" @updated="approvalRevision++" />
                     <ProviderSettings v-else-if="settingsCategory === 'model'" :catalog="catalog"
                         :initial="settingsProvider" :choice="feed.model" :refresh="refreshCatalog" />
                     <p v-else-if="!project" class="muted">选择项目后可查看工作副本。</p>
@@ -225,7 +273,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
                     <WorkbenchDetails v-if="settingsCategory === 'model' || settingsCategory === 'workspace'"
                         :mode="settingsCategory" :project="project" :environment-revision="environmentRevision"
                         :changes="changes" :previews="links" :settings="conversationSettings" :run="run"
-                        :pending="pending" @open="action(() => request<void>('/projects/' + projectId + '/open', {}))" />
+                        :pending="pending" @open="openFolder" />
                 </div>
             </div>
         </WorkbenchDialog>
@@ -233,7 +281,7 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             @close="panel = ''">
             <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
             <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"
-                @submit="(name, path) => finishForm(createProject(name, path))" />
+                @submit="(name, path, workspace) => finishForm(createProject(name, path, workspace))" />
             <form v-else-if="panel === 'conversation'" class="editor-form" @submit.prevent="formName.trim() && finishForm(createConversation(formName))">
                 <label>对话名称<input v-model="formName" required maxlength="160" autofocus></label>
                 <div class="form-actions"><button type="button" @click="panel = ''">取消</button>

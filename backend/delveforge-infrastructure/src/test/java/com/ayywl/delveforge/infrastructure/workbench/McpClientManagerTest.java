@@ -1,6 +1,7 @@
 package com.ayywl.delveforge.infrastructure.workbench;
 
 import com.ayywl.delveforge.application.workbench.McpToolSelection;
+import com.ayywl.delveforge.application.workbench.RemoteTools;
 import com.ayywl.delveforge.application.workbench.RunCapabilities;
 import com.ayywl.delveforge.application.workbench.RunCapabilities.RemoteTool;
 import com.ayywl.delveforge.application.workbench.WorkbenchRejection;
@@ -138,6 +139,24 @@ class McpClientManagerTest {
         modes.remove("right");
         json.writeValue(root.resolve("mcp.json").toFile(), document);
         assertEquals(5, client.discover().size());
+    }
+
+    @Test
+    void timedOutCatalogueDoesNotLeakOldDefinitionsOrHideHealthyPeers() {
+        var original = client.discover();
+        var selection = new McpToolSelection((messages, tools) -> tools.size() * 100L, 12000);
+        var frozen = selection.initial(new RunCapabilities("", List.of(), original));
+        assertFalse(frozen.searchable());
+        modes.put("right", "timeout");
+        var timedOut = McpToolSelection.inspect(frozen, client, true);
+        assertEquals(Map.of("server_a", RemoteTools.CatalogueIssue.TIMEOUT), timedOut.issues());
+        assertEquals(original.stream().filter(tool -> tool.server().equals("server-a")).toList(), timedOut.tools());
+        modes.remove("right");
+        assertEquals(original, McpToolSelection.current(frozen, client, false));
+        credentials.put(TOKEN_REF, "another-fixture-credential");
+        var changed = McpToolSelection.inspect(frozen, client, false);
+        assertEquals(Map.of("server-a", RemoteTools.CatalogueIssue.CHANGED), changed.issues());
+        assertEquals(List.of(search(original, "server_a")), changed.tools());
     }
 
     @Test

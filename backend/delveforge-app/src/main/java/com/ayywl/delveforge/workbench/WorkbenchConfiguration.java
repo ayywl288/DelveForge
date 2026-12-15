@@ -101,8 +101,12 @@ public class WorkbenchConfiguration {
     }
 
     @Bean
-    ProjectFiles workcopies(Path root) throws IOException {
-        return new ProjectWorkcopies(root.resolve("projects"));
+    ProjectFiles workcopies(Path root, Workbench store,
+            @Value("${delveforge.workbench.workspace:}") String workspace) throws IOException {
+        Path location = workspace.isBlank()
+                ? Path.of("").toRealPath().resolveSibling("DelveForge-workspaces")
+                : Path.of(workspace);
+        return new ProjectWorkcopies(root.resolve("projects"), location, store);
     }
 
     @Bean

@@ -9,7 +9,6 @@ export interface ToolActivity {
     values: Record<string, unknown>
     result?: Receipt
     previewState?: PreviewState
-    previewLinks?: string[]
     live?: ActiveTool
     runId?: string | null
 }
@@ -17,8 +16,8 @@ export interface MessageEntry {
     kind: 'message'
     key: string
     message: Message
+    previewOrigins?: ReadonlySet<string>
     accompaniesTools: boolean
-    previewLinks?: string[]
 }
 export type Entry = ToolActivity | MessageEntry
 
@@ -54,7 +53,7 @@ export function timeline(feed: Feed, presentation = previewPresentation(feed.mes
         }
         const calls = proposedTools(m)
         if (m.text) {
-            entries.push({ kind: 'message', key: messageKey(m), message: m,
+            entries.push({ kind: 'message', key: messageKey(m), message: m, previewOrigins: presentation.origins,
                 accompaniesTools: m.role === 'assistant' && calls.length > 0 })
         }
         for (const call of calls) {
@@ -76,10 +75,7 @@ export function timeline(feed: Feed, presentation = previewPresentation(feed.mes
     for (const entry of entries) {
         if (entry.kind === 'tool') {
             const urls = toolPreviews(entry.name, entry.result)
-            entry.previewLinks = urls.filter(url => !presentation.hidden.has(url))
             if (entry.name === 'Preview' && urls[0]) entry.previewState = presentation.hidden.get(urls[0])
-        } else if (entry.message.role === 'assistant') {
-            entry.previewLinks = previews(entry.message.text).filter(url => !presentation.hidden.has(url))
         }
     }
     return entries
@@ -110,6 +106,9 @@ export function projectRelativePath(path: string, projectId: string) {
 }
 
 export function toolTarget(row: ToolActivity, projectId: string) {
+    if (row.name === 'SearchSkills') {
+        return String(row.values.query || '浏览目录') + (row.values.offset ? ' · ' + row.values.offset : '')
+    }
     if (row.name === 'Lookup') {
         return [row.values.kind, row.values.ref].filter(value => typeof value === 'string').join(' · ')
     }
@@ -184,5 +183,6 @@ export function previewPresentation(messages: Message[], activePreviewRouteIds?:
         }
         return links
     })
-    return { hidden, links: [...new Set(mentioned.reverse())].filter(url => !hidden.has(url)) }
+    const origins = new Set([...registered.values()].filter(url => !hidden.has(url)))
+    return { hidden, origins, links: [...new Set(mentioned.reverse())].filter(url => !hidden.has(url)) }
 }

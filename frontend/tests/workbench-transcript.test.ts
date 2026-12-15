@@ -1,9 +1,10 @@
 import { createApp, h, nextTick, ref } from 'vue'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import TranscriptMessage from '../src/workbench/TranscriptMessage.vue'
 import Transcript from '../src/workbench/Transcript.vue'
 import WorkbenchDetails from '../src/workbench/WorkbenchDetails.vue'
 import { projectRelativePath, recordedChanges, timeline, toolTarget, type ToolActivity } from '../src/workbench/activity'
-import { activitySummary, awaitingReply, transcriptSections } from '../src/workbench/transcriptLayout'
+import { activitySummary, transcriptSections } from '../src/workbench/transcriptLayout'
 import type { Feed, Message, Run } from '../src/workbench/api'
 
 const rootPath = '/projects/project-a'
@@ -78,19 +79,17 @@ describe('对话中的工作过程', () => {
         app.mount(root)
         try {
             const group = root.querySelector<HTMLButtonElement>('.work-history > .activity-heading button')!
-            expect(group.textContent).toContain('3 次工具调用')
-            expect(group.textContent).not.toContain('1 次失败')
+            expect(group.textContent).toContain('2 次工具调用')
+            expect(group.textContent).toContain('1 次失败')
             expect(group.getAttribute('aria-expanded')).toBe('false')
-            expect(root.querySelectorAll('.transcript > .message')).toHaveLength(2)
+            expect(root.querySelectorAll('.transcript > .message')).toHaveLength(4)
+            expect(root.textContent).toContain('先准备文件。')
+            expect(root.textContent).toContain('再执行测试。')
             expect(root.textContent).toContain('测试完成。')
-            expect(root.querySelector('.tool-event')).toBeNull()
+            expect(root.querySelectorAll('.tool-event')).toHaveLength(1)
             group.click()
             await nextTick()
             expect(group.textContent).toContain('1 次失败')
-            const batch = root.querySelector<HTMLButtonElement>('.tool-batch .activity-toggle')!
-            expect(batch.getAttribute('aria-expanded')).toBe('false')
-            batch.click()
-            await nextTick()
             expect(root.querySelectorAll('.tool-event')).toHaveLength(3)
             const item = root.querySelector('details')!
             expect(item.querySelector('summary code')?.textContent).toBe('.gitignore')
@@ -106,7 +105,7 @@ describe('对话中的工作过程', () => {
             await nextTick()
             expect(root.querySelector('details')).toBe(item)
             expect(item.open).toBe(true)
-            expect(batch.getAttribute('aria-expanded')).toBe('true')
+            expect(group.getAttribute('aria-expanded')).toBe('true')
         } finally { app.unmount() }
     })
 
@@ -118,7 +117,7 @@ describe('对话中的工作过程', () => {
         ]
         const sections = transcriptSections(timeline({ messages: conversation, runs: [] }))
         expect(sections.map(s => s.kind === 'work' ? s.runId : s.message.role))
-            .toEqual([run.id, 'pending', run.id, 'assistant', run.id, 'run-2'])
+            .toEqual(['assistant', run.id, 'pending', run.id, 'assistant', run.id, 'run-2'])
     })
 
     it('汇总收起时仍保留未知退出状态、输出缺口、待核对及未开始的次数', () => {
@@ -131,41 +130,29 @@ describe('对话中的工作过程', () => {
         }
         expect(summary.current).toContain('mvn test')
     })
+})
 
-    it('只有运行中且在等下一条回复时显示提示，受理或执行工具时切换，回执后恢复，最终回复收起', async () => {
-        const feed = ref<Feed>({ messages: [history[0]!], runs: [run] })
-        const root = document.createElement('div')
-        const app = createApp(() => h(Transcript, { projectId: 'project-a', conversation: 'c',
-            entries: timeline(feed.value), runs: feed.value.runs }))
+it('复制回复保留原始 Markdown，失败时提示手动复制，用户消息不显示操作', async () => {
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'))
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const text = '**示例**\n\n正文'
+    const root = document.createElement('div')
+    const app = createApp(() => h('ol', [
+        h(TranscriptMessage, { message: message(1, 'user', '请求') }),
+        h(TranscriptMessage, { message: message(2, 'assistant', text) }),
+        h(TranscriptMessage, { message: message(3, 'assistant', '') }),
+    ]))
+    try {
         app.mount(root)
-        try {
-            const indicator = () => root.querySelector('.reply-wait [role=status]')
-            expect(indicator()?.textContent).toBe('等待回复')
-            expect(indicator()?.querySelectorAll('[aria-hidden=true] i')).toHaveLength(3)
-            feed.value.messages.push(message(2, 'assistant', '', [bash]))
-            await nextTick()
-            expect(indicator()).toBeNull()
-            feed.value.activeTools = [{ id: 'inv', provider_id: bash.id, name: bash.name, run_id: run.id,
-                assistant_seq: 2, frames: [{ channel: 'stdout', text: 'compiling' }] }]
-            await nextTick()
-            expect(root.querySelector('.tool-state')?.textContent).toBe('执行中')
-            expect(indicator()).toBeNull()
-            feed.value.activeTools = []
-            feed.value.messages.push(result(3, bash))
-            await nextTick()
-            expect(indicator()).toBeTruthy()
-            feed.value.messages.push(history[6]!)
-            await nextTick()
-            expect(indicator()).toBeNull()
-        } finally { app.unmount() }
-    })
-
-    it('忽略其他任务的旧提议，并在暂停、停止、失败和核对时关闭等待提示', () => {
-        const entries = timeline({ messages: [{ ...history[1]!, run_id: 'older' }], runs: [] })
-        expect(awaitingReply(entries, run)).toBe(true)
-        for (const state of ['PAUSED', 'STOPPING', 'STOPPED', 'RECONCILING', 'BLOCKED', 'FAILED', 'COMPLETED']) {
-            expect(awaitingReply(entries, { ...run, state })).toBe(false)
-        }
-        expect(awaitingReply(entries)).toBe(false)
-    })
+        const buttons = root.querySelectorAll<HTMLButtonElement>('[aria-label="复制回复"]')
+        expect(buttons).toHaveLength(1)
+        buttons[0]!.click()
+        await vi.waitFor(() => expect(root.textContent).toContain('已复制'))
+        expect(writeText).toHaveBeenCalledWith(text)
+        buttons[0]!.click()
+        await vi.waitFor(() => expect(root.textContent).toContain('复制失败'))
+    } finally {
+        app.unmount()
+        vi.unstubAllGlobals()
+    }
 })

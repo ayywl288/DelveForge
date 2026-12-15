@@ -45,9 +45,20 @@ public interface RemoteTools {
         return new Discovery(discover(), List.of());
     }
 
+    enum CatalogueIssue {
+        TIMEOUT, UNAVAILABLE, CHANGED
+    }
+
+    record Catalogue(List<RemoteTool> tools, Map<String, CatalogueIssue> issues) {
+        public Catalogue {
+            tools = List.copyOf(tools);
+            issues = Map.copyOf(issues);
+        }
+    }
+
     /** 只读取此 Run 在入队时获准的连接。重启或失效后按原发现边界重新核对。 */
-    default List<RemoteTool> catalogue(Set<String> servers, boolean refresh) {
-        return discover().stream().filter(tool -> servers.contains(tool.server())).toList();
+    default Catalogue catalogue(Set<String> servers, boolean refresh) {
+        return new Catalogue(discover().stream().filter(tool -> servers.contains(tool.server())).toList(), Map.of());
     }
 
     boolean valid(RemoteTool tool, JsonNode arguments);

@@ -44,14 +44,15 @@ function Get-DfDependencies {
     Assert-FixtureStage 'probe'
     return @{ Java = 'fixture-java.exe'; JavaHome = $root; Pnpm = 'fixture-pnpm.cmd' }
 }
-function Assert-DfPortsFree { Assert-FixtureStage 'ports' }
+function Get-DfPorts { Assert-FixtureStage 'ports'; return @{ Backend=9191; Frontend=5191 } }
+function Save-DfInstance {}
 function Invoke-DfBuild { Assert-FixtureStage 'build' }
 function Wait-DfConnectivity { Assert-FixtureStage 'health' }
 function Start-Process {
     param($FilePath, $WorkingDirectory, $ArgumentList, $WindowStyle, [switch] $PassThru)
     if ($FilePath -eq 'fixture-java.exe') {
         $stage = 'backend'
-        if ($ArgumentList.Count -ne 2 -or $ArgumentList[0] -ne '-jar' -or
+        if ($env:SERVER_PORT -ne 9191 -or $ArgumentList[2] -ne '--delveforge.workbench.ui-port=5191' -or $ArgumentList.Count -ne 3 -or $ArgumentList[0] -ne '-jar' -or
                 $ArgumentList[1] -ne ('"' + (Join-Path $root 'backend/delveforge-app/target/delveforge-app-1.jar') + '"')) {
             throw 'Unexpected backend invocation'
         }
@@ -60,7 +61,7 @@ function Start-Process {
         $stage = 'frontend'
         if ($ArgumentList[-2] -ne '-EncodedCommand') { throw 'Unexpected frontend invocation' }
         $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1]))
-        if (-not $command.Contains('fixture-pnpm.cmd')) { throw 'Expected Vite launcher' }
+        if ($env:BACKEND_DEV_URL -ne 'http://127.0.0.1:9191' -or -not $command.Contains('--port 5191 --strictPort') -or -not $command.Contains('fixture-pnpm.cmd')) { throw 'Expected Vite launcher' }
     }
     foreach ($token in $tokens.Values) {
         if ($command.Contains($token) -or ($ArgumentList -join ' ').Contains($token)) { throw 'Credential in arguments' }
@@ -77,7 +78,7 @@ try {
     foreach ($breakAt in @('', 'probe', 'initializer', 'build', 'backend', 'frontend')) {
         $stages = New-Object 'Collections.Generic.List[string]'
         try {
-            $output = Invoke-DfSetup $root $root 9191 Ensure 6>&1 | Out-String
+            $output = Invoke-DfSetup $root $root 9191 Ensure -NoBrowser 6>&1 | Out-String
             if ($breakAt) { throw 'Expected fixture interruption' }
             if (($stages -join ',') -ne 'probe,ports,initializer,build,ports,backend,health,frontend,health') {
                 throw 'Unexpected launcher stages'

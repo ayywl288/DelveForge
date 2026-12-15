@@ -9,9 +9,9 @@ const target = computed(() => toolTarget(props.row, props.projectId))
 const separator = computed(() => props.row.name === 'Bash' ? -1 : target.value.lastIndexOf('/'))
 const status = computed(() => toolStatus(props.row, props.runState))
 const labels: Record<string, string> = {
-    Read: '读取', Edit: '编辑', Write: '写入', Bash: '运行命令', Lookup: '查询记录', Preview: '项目预览',
+    Read: '读取', Edit: '编辑', Write: '写入', Bash: '运行命令', Lookup: '查询记录', SearchSkills: '搜索 Skills', Preview: '项目预览',
 }
-const icons = { Read: 'file', Edit: 'edit', Write: 'file', Bash: 'terminal', Lookup: 'layers', Preview: 'external' } as const
+const icons = { Read: 'file', Edit: 'edit', Write: 'file', Bash: 'terminal', Lookup: 'layers', SearchSkills: 'layers', Preview: 'external' } as const
 const previewStates = {
     revoked: '此预览已撤销。',
     inactive: '此预览已不在当前环境的登记中。',
@@ -91,6 +91,5 @@ async function more() {
         </div></details>
         <small v-if="processReceipt?.outputGap || gap" class="capture-gap">部分输出未捕获</small>
         <small v-if="row.previewState">{{ previewStates[row.previewState] }}</small>
-        <a v-for="url in row.previewLinks" :key="url" class="preview-link" :href="url" target="_blank" rel="noopener noreferrer"><Icon name="external" />打开本机预览</a>
     </li>
 </template>

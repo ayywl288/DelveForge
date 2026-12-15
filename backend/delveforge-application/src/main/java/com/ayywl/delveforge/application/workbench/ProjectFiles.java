@@ -15,5 +15,9 @@ public interface ProjectFiles {
 
     String prepare(String id, String source);
 
-    void open(String id);
+    String prepare(String id, String name, String source, String workspace);
+
+    String defaultWorkspace();
+
+    void open(String id, String registered);
 }

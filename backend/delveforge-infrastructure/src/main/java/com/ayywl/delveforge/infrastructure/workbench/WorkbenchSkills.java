@@ -30,7 +30,8 @@ import java.util.regex.Pattern;
 public final class WorkbenchSkills {
     private static final int INSTRUCTION_BYTES = 32 * 1024;
     private static final int METADATA_BYTES = 16 * 1024;
-    private static final int DIRECTORY_ENTRIES = 256;
+    private static final int BATCH = 256;
+    private static final int DIRECTORY_ENTRIES = 16 * BATCH;
     private static final int DIAGNOSTICS_LIMIT = 12;
     private static final Pattern NAME = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
     private static final Pattern HEADER = Pattern.compile("\\A---\\r?\\n(.*?)\\r?\\n---(?:\\r?\\n|\\z)", Pattern.DOTALL);
@@ -53,19 +54,49 @@ public final class WorkbenchSkills {
     }
 
     private Path project(String id, String registered) {
-        if (!SkillInputFiles.validName(id)) {
-            throw invalid("项目标识无效");
-        }
-        Path expected = root.resolve("projects").resolve(id);
-        if (registered == null || !expected.equals(Path.of(registered).toAbsolutePath().normalize())) {
-            throw invalid("项目工作副本位置与登记不符");
-        }
-        return expected;
+        return WorkcopyPaths.registered(root, id, registered);
     }
 
-    private byte[] read(Path file, int max, boolean optional, String label) {
+    private SkillInputFiles inputs(Path base) {
+        return base.startsWith(root) ? files : SkillInputFiles.forRoot(base);
+    }
+
+    public String directory(String id, String registered, boolean open) {
+        Path base = id == null ? user() : project(id, registered);
+        Path folder = id == null ? base.resolve("skills") : base.resolve(".agents/skills");
+        if (open) {
+            try {
+                if (id == null) {
+                    ensureChild(base);
+                }
+                ProjectWorkcopies.rejectLink(base);
+                if (id != null) {
+                    ensureChild(folder.getParent());
+                }
+                ensureChild(folder);
+                var explorer = new ProcessBuilder("explorer.exe", folder.toString());
+                McpConfiguration.removeCredentialsFrom(explorer.environment());
+                explorer.start();
+            } catch (IOException failure) {
+                throw invalid("无法打开 Skills 目录，请检查路径是否含链接、目录写入权限，或复制路径手动打开");
+            }
+        }
+        return folder.toString();
+    }
+
+    private static void ensureChild(Path path) throws IOException {
+        if (Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectory(path);
+        }
+        ProjectWorkcopies.rejectLink(path);
+        if (!Files.isDirectory(path)) {
+            throw new IOException("目录不可用");
+        }
+    }
+
+    private byte[] read(SkillInputFiles reader, Path file, int max, boolean optional, String label) {
         try {
-            return files.read(file, max);
+            return reader.read(file, max);
         } catch (NoSuchFileException absent) {
             if (optional) {
                 return new byte[0];
@@ -85,7 +116,7 @@ public final class WorkbenchSkills {
     }
 
     private byte[] instructions(Path path, String label) {
-        byte[] value = read(path.resolve("AGENTS.md"), INSTRUCTION_BYTES, true, label);
+        byte[] value = read(inputs(path), path.resolve("AGENTS.md"), INSTRUCTION_BYTES, true, label);
         if (value.length > INSTRUCTION_BYTES) {
             throw invalid(label + " 超过 32 KiB，请缩短文件");
         }
@@ -139,46 +170,76 @@ public final class WorkbenchSkills {
         var catalog = new TreeMap<String, Skill>();
         var diagnostics = new ArrayList<Diagnostic>();
         long started = System.nanoTime();
-        discover(user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, diagnostics, started);
-        discover(project(project, registered).resolve(".agents/skills"), "project", "project:" + project + ":",
-                "/projects/" + project + "/.agents/skills", catalog, diagnostics, started);
+        if (project == null) {
+            discover(files, user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, diagnostics, started);
+            return new SkillCatalog(List.copyOf(catalog.values()), diagnostics);
+        }
+        Path local = project(project, registered);
+        if (discover(inputs(local), local.resolve(".agents/skills"), "project", "project:" + project + ":",
+                "/projects/" + project + "/.agents/skills", catalog, diagnostics, started)) {
+            // 项目索引不完整时，无法证明用户同名项未被覆盖。
+            discover(files, user().resolve("skills"), "user", "user:", USER_MOUNT, catalog, diagnostics, started);
+        }
         return new SkillCatalog(List.copyOf(catalog.values()), diagnostics);
     }
 
-    private void discover(Path base, String scope, String prefix, String mount, Map<String, Skill> catalog,
+    private boolean discover(SkillInputFiles files, Path base, String scope, String prefix, String mount, Map<String, Skill> catalog,
             List<Diagnostic> diagnostics, long started) {
         List<String> names = new ArrayList<>();
         try {
             files.names(base, name -> {
-                checkDiscovery(scope, names.size() + 1, started);
+                if (names.size() >= DIRECTORY_ENTRIES || expired(started)) {
+                    throw new ScanLimit();
+                }
                 names.add(name);
             });
         } catch (NoSuchFileException optional) {
-            return;
+            return true;
+        } catch (ScanLimit limit) {
+            diagnostics.add(new Diagnostic("scan:" + scope, "Skills 扫描达到上限，目录不完整。请减少目录项后重新检查"));
+            return false;
         } catch (IOException failure) {
-            diagnose(diagnostics, prefix + "skills", "无法安全读取目录，请检查路径、链接和权限");
-            return;
+            diagnostics.add(new Diagnostic("scan:" + scope, "无法安全读取 Skills 目录，目录不完整。请检查路径、链接和权限"));
+            return false;
         }
-        for (String name : names) {
-            checkDiscovery(scope, names.size(), started);
-            Path path = base.resolve(name);
-            String safeName = name.substring(0, Math.min(64, name.length())).replaceAll("[^\\p{L}\\p{N}._-]", "?");
-            String id = prefix + safeName;
-            String label = scope + "/" + safeName + "/SKILL.md";
-            try {
-                if (!files.directory(path)) {
-                    continue;
+        names.sort(String::compareTo);
+        for (int start = 0; start < names.size(); start += BATCH) {
+            for (String name : names.subList(start, Math.min(names.size(), start + BATCH))) {
+                if (expired(started)) {
+                    diagnostics.add(new Diagnostic("scan:" + scope, "Skills 扫描超时，目录不完整。请重新检查"));
+                    return false;
                 }
-                byte[] bytes = files.read(path.resolve("SKILL.md"), METADATA_BYTES);
-                String description = description(name, bytes, label);
-                catalog.put(name, new Skill(prefix + name, name, scope, description, mount + "/" + name + "/SKILL.md"));
-            } catch (NoSuchFileException optional) {
-                // 没有 SKILL.md 的目录不属于目录项。
-            } catch (IOException failure) {
-                diagnose(diagnostics, id, "无法安全读取 " + label + "，请检查文件、链接和权限");
-            } catch (WorkbenchRejection malformed) {
-                diagnose(diagnostics, id, malformed.getMessage());
+                inspect(files, base, prefix, mount, scope, name, catalog, diagnostics);
             }
+        }
+        return true;
+    }
+
+    private static final class ScanLimit extends RuntimeException {}
+
+    private static boolean expired(long started) {
+        return System.nanoTime() - started > TimeUnit.SECONDS.toNanos(5);
+    }
+
+    private void inspect(SkillInputFiles files, Path base, String prefix, String mount, String scope, String name,
+            Map<String, Skill> catalog, List<Diagnostic> diagnostics) {
+        Path path = base.resolve(name);
+        String safeName = name.substring(0, Math.min(64, name.length())).replaceAll("[^\\p{L}\\p{N}._-]", "?");
+        String id = prefix + safeName;
+        String label = scope + "/" + safeName + "/SKILL.md";
+        try {
+            if (!files.directory(path)) {
+                return;
+            }
+            byte[] bytes = files.read(path.resolve("SKILL.md"), METADATA_BYTES);
+            String description = description(name, bytes, label);
+            catalog.putIfAbsent(name, new Skill(prefix + name, name, scope, description, mount + "/" + name + "/SKILL.md"));
+        } catch (NoSuchFileException optional) {
+            // 没有 SKILL.md 的目录不属于目录项。
+        } catch (IOException failure) {
+            diagnose(diagnostics, id, "无法安全读取 " + label + "，请检查文件、链接和权限");
+        } catch (WorkbenchRejection malformed) {
+            diagnose(diagnostics, id, malformed.getMessage());
         }
     }
 
@@ -219,12 +280,6 @@ public final class WorkbenchSkills {
         return description;
     }
 
-    private static void checkDiscovery(String scope, int count, long started) {
-        if (count > DIRECTORY_ENTRIES || System.nanoTime() - started > TimeUnit.SECONDS.toNanos(5)) {
-            throw invalid(scope + " Skills 发现超过目录或时间上限，请减少启用的目录");
-        }
-    }
-
     public Selection select(String project, String registered, List<String> ids, List<Skill> catalog,
             AgentTokenCounter counter, long inputBudget) {
         if (ids.isEmpty()) {
@@ -233,33 +288,38 @@ public final class WorkbenchSkills {
         long threshold = Math.min(inputBudget / 10, 16_000);
         var selected = new ArrayList<RunCapabilities.Selected>();
         var references = new StringBuilder("用户在此消息中选择了以下 Skills，请逐一通过 Read 读取：\n");
-        var bodies = new StringBuilder("以下是此消息选定的 Skill 资料（独立于用户原文）：\n");
-        boolean byReference = false;
+        var bodies = new StringBuilder();
+        boolean hasReferences = false;
         // 限制为了决定是否自动注入而读取的字节；更大的文件仍可在容器中分页读取。
         int bytesLeft = (int) Math.min(2_048_000L, threshold * 128);
         for (String id : ids) {
             Skill skill = catalog.stream().filter(item -> item.id().equals(id)).findFirst()
-                    .orElseThrow(() -> invalid("当前任务目录中没有选定的 Skill：" + id));
+                    .orElseThrow(() -> invalid("选中的 Skill 当前不可用，请移除或重新检查：" + id));
             if (!NAME.matcher(skill.name()).matches() || skill.name().length() > 64
                     || !(skill.scope().equals("user") || skill.scope().equals("project"))) {
                 throw invalid("已保存的 Skill 目录项无效");
             }
             selected.add(skill.selected());
-            references.append(id).append(" ").append(skill.path()).append('\n');
-            Path base = skill.scope().equals("user") ? user().resolve("skills")
-                    : project(project, registered).resolve(".agents/skills");
+
+            boolean global = skill.scope().equals("user");
+            Path anchor = global ? user() : project(project, registered);
+            Path base = anchor.resolve(global ? "skills" : ".agents/skills");
             Path file = base.resolve(skill.name()).resolve("SKILL.md");
-            byte[] bytes = read(file, byReference ? METADATA_BYTES : Math.max(bytesLeft, METADATA_BYTES), false, id);
+            int max = Math.max(METADATA_BYTES, Math.min(bytesLeft, 128 * 1024));
+            byte[] bytes = read(inputs(anchor), file, max, false, id);
             description(skill.name(), bytes, id);
-            if (!byReference && bytes.length <= bytesLeft) {
+            if (bytes.length <= max && bytes.length <= bytesLeft) {
                 bytesLeft -= bytes.length;
-                bodies.append("\n[").append(id).append(" ").append(skill.path()).append("]\n").append(utf8(bytes, id));
-            } else {
-                byReference = true;
+                String body = "\n[已提供完整 Skill 正文，无需重复 Read " + id + " " + skill.path() + "]\n" + utf8(bytes, id);
+                if (RunCapabilities.materialTokens(counter, bodies.toString() + body) <= threshold) {
+                    bodies.append(body);
+                    continue;
+                }
             }
+            references.append(id).append(" ").append(skill.path()).append('\n');
+            hasReferences = true;
         }
-        String material = !byReference && RunCapabilities.materialTokens(counter, bodies.toString()) <= threshold
-                ? bodies.toString() : references.toString();
+        String material = bodies.toString() + (hasReferences ? "\n" + references : "");
         return new Selection(List.copyOf(selected), material);
     }
 }

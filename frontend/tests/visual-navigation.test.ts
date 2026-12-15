@@ -4,7 +4,7 @@ import Transcript from '../src/workbench/Transcript.vue'
 import { previews, type Message } from '../src/workbench/api'
 import { previewPresentation, timeline } from '../src/workbench/activity'
 
-it('宿主回执显示操作状态和有界返回值，只有成功的 Preview 提供预览链接', async () => {
+it('宿主回执显示操作状态和有界返回值，工具记录不生成按钮，回复保留精确链接', async () => {
     const url = 'http://p-00112233445566778899aabb.localhost:43456'
     const other = 'http://p-aaaaaaaaaaaaaaaaaaaaaaaa.localhost:43456'
     function operation(seq: number, tool: string, status: string, value?: Record<string, unknown>): Message {
@@ -20,13 +20,16 @@ it('宿主回执显示操作状态和有界返回值，只有成功的 Preview �
         operation(5, 'Preview', 'SUCCEEDED', { url: 'https://example.org/?next=' + other }),
     ]
     expect(previewPresentation(messages, ['allowed']).links).toEqual([url])
+    const page = url + '/guide/index.html?mode=demo#examples'
+    messages.push({ seq: 6, role: 'assistant', recorded_at: '', calls: '[]', tool_name: null,
+        provider_id: null, text: '[查看示例](' + page + ')' })
     const root = document.createElement('div')
     const app = createApp(Transcript, { projectId: 'p', conversation: 'c', entries: timeline({ messages, runs: [], activePreviewRouteIds: ['allowed'] }),
         runs: [] })
     app.mount(root)
     try {
-        expect(root.querySelector<HTMLAnchorElement>('.activity-heading a')?.href).toBe(url + '/')
-        root.querySelector<HTMLButtonElement>('.tool-batch button')!.click()
+        expect(Array.from(root.querySelectorAll('a'), link => link.href)).toEqual([page])
+        root.querySelector<HTMLButtonElement>('.work-history button')!.click()
         await nextTick()
         const rows = Array.from(root.querySelectorAll('.tool-event'))
         expect(rows.map(row => row.getAttribute('data-tone'))).toEqual(['good', 'bad', 'bad', 'good', 'good'])
@@ -35,7 +38,8 @@ it('宿主回执显示操作状态和有界返回值，只有成功的 Preview �
         expect(rows[1]!.textContent).toContain('记录不存在')
         expect(root.querySelector('.activity-warning')?.textContent).toBe('2 次失败')
         expect(root.textContent).not.toMatch(/stdout|stderr|退出状态未知|查看已捕获输出/)
-        expect(rows.flatMap(row => Array.from(row.querySelectorAll('a'), link => link.href))).toEqual([url + '/'])
+        expect(rows[3]!.textContent).toContain(url)
+        expect(Array.from(root.querySelectorAll('a'), link => link.href)).toEqual([page])
     } finally { app.unmount() }
 })
 
@@ -121,7 +125,8 @@ it('只将网关生成的本机域名显示为预览，并分别标记显示截�
     const app = createApp(Transcript, { projectId: 'p', conversation: 'conv', entries: timeline({ messages: [message], runs: [] }), runs: [] })
     app.mount(root)
     try {
-        expect(root.querySelector('a')?.href).toBe(url + '/')
+        expect(root.querySelector('a')).toBeNull()
+        expect(previewPresentation([message]).links).toEqual([url])
         expect(root.textContent).toContain('退出状态未知')
         expect(root.textContent).toContain('部分输出未捕获')
         expect(root.textContent).toContain('部分已捕获输出')

@@ -4,6 +4,7 @@ import { isTransportError, request, type Ack, type Conversation, type Feed, type
 import { useSubmission } from './submission'
 
 const selectionKey = 'delveforge.workbench.selection'
+const mcpReturnKey = selectionKey + '.mcpReturn'
 const key = (kind: string, id: string) => 'delveforge.workbench.' + kind + '.' + id
 const blankFeed = (foregrounds: Foreground[] = []): Feed => ({ messages: [], runs: [], foregrounds })
 
@@ -28,7 +29,7 @@ export function useWorkbench() {
     } })
     const submission = useSubmission(conversationId, accepted)
     const { draft, selectedSkillIds, limit, deliveries, observeAccepted } = submission
-    const exhausted = computed(() => run.value?.state === 'PAUSED' && run.value.requests >= run.value.allowance)
+    const exhausted = computed(() => run.value?.state === 'PAUSED' && run.value.detail === '已达到本任务的模型请求总上限')
     const minLimit = computed(() => run.value?.state === 'PAUSED'
         ? Math.max(run.value.allowance, run.value.requests + (exhausted.value ? 1 : 0)) : 1)
     const validLimit = computed(() => limit.value === '' ? !exhausted.value
@@ -38,6 +39,11 @@ export function useWorkbench() {
     let unsubscribe: (() => void) | undefined
     function tell(e: unknown) { error.value = e instanceof Error ? e.message : String(e) }
     function remember() { localStorage.setItem(selectionKey, JSON.stringify([projectId.value, conversationId.value])) }
+
+    // 授权期间其他标签页可能改变全局选择。这里只保存当前标签页的两个 ID，草稿仍由 submission 管理。
+    function rememberMcpSelection() {
+        sessionStorage.setItem(mcpReturnKey, JSON.stringify([projectId.value, conversationId.value]))
+    }
 
     function closeStream() {
         unsubscribe?.()
@@ -100,7 +106,12 @@ export function useWorkbench() {
     }
     async function load() {
         let selected: string[] = []
-        try { selected = JSON.parse(localStorage.getItem(selectionKey) ?? '[]') || [] } catch { /* 使用默认项目。 */ }
+        try {
+            const returning = new URLSearchParams(window.location.search).get('settings') === 'mcp'
+            const saved = returning ? sessionStorage.getItem(mcpReturnKey) : null
+            sessionStorage.removeItem(mcpReturnKey)
+            selected = JSON.parse(saved ?? localStorage.getItem(selectionKey) ?? '[]') || []
+        } catch { /* 使用默认项目。 */ }
         const turn = navigation
         try {
             const list = await request<Project[]>('/projects')
@@ -122,9 +133,10 @@ export function useWorkbench() {
         catch (e) { if (scope === conversationId.value) tell(e); return false }
         finally { pending.value = false }
     }
-    function createProject(name: string, source: string) {
+    function createProject(name: string, source: string, workspace = '') {
         return action(async () => {
-            const p = await request<{id: string}>('/projects', { name: name.trim(), source: source.trim() || null })
+            const p = await request<{id: string}>('/projects', { name: name.trim(), source: source.trim() || null,
+                workspace: workspace.trim() || undefined })
             const revision = projectsRevision
             const list = await request<Project[]>('/projects')
             if (!disposed && revision === projectsRevision) projects.value = list
@@ -159,7 +171,7 @@ export function useWorkbench() {
         if (!current || current.state === 'rejected' || current.state === 'saved' && !ack) return
         current.state = 'saved'
         problem.value = ''
-        notice.value = ack && !ack.runId ? '消息已保存，等待此对话继续' : '消息已保存'
+        notice.value = ack && !ack.runId ? '等待此对话继续' : ''
     }
     async function sendDelivery(id: string, frozen: ReturnType<typeof submission.freeze>, retry = false) {
         const key = frozen.body.requestId, attempts = retry ? retrying : sending
@@ -199,14 +211,14 @@ export function useWorkbench() {
     }
     function control(op: 'continue' | 'stop' | 'reconcile' | 'cancel-queue') {
         const id = conversationId.value, current = run.value
-        if (!id || (op !== 'continue' && !current) || (op === 'continue' && !validLimit.value)) return
+        if (!id || (op !== 'continue' && !current) || (op === 'continue' && exhausted.value && !validLimit.value)) return
         return action(async () => {
             const path = op === 'continue' ? '/conversations/' + id + '/continue' : '/runs/' + current!.id + '/' + op
-            await request(path, op === 'continue' && typeof limit.value === 'number' ? { requestLimit: limit.value } : {})
+            await request(path, op === 'continue' && exhausted.value && typeof limit.value === 'number' ? { requestLimit: limit.value } : {})
             if (id === conversationId.value) limit.value = ''
         })
     }
-    return { projects, conversations, projectId, conversationId, project, conversation, feed, run, settings,
+    return { rememberMcpSelection, projects, conversations, projectId, conversationId, project, conversation, feed, run, settings,
         active, elsewhere, loading, pending, error, notice, draft, selectedSkillIds, deliveries, retrying, retry, limit, exhausted, minLimit, validLimit,
         reconnecting, catalogRevision, environmentRevision,
         selectProject, selectConversation, createProject, createConversation, send, control, action }

@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -79,9 +80,17 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public String project(String name, String source) {
+        return project(name, source, null);
+    }
+
+    public String defaultWorkspace() {
+        return files.defaultWorkspace();
+    }
+
+    public String project(String name, String source, String workspace) {
         String id = store.beginProject(required(name, 160), source);
         try {
-            store.projectResult(id, files.prepare(id, source), null);
+            store.projectResult(id, files.prepare(id, name, source, workspace), null);
         } catch (RuntimeException e) {
             store.projectResult(id, null, e.getMessage());
             throw e;
@@ -278,7 +287,7 @@ public final class ConversationAgent implements AutoCloseable {
     }
 
     public void open(String project) {
-        files.open(project);
+        files.open(project, store.workcopy(project));
     }
 
     private void schedule(String id, boolean recovering) {
@@ -411,10 +420,28 @@ public final class ConversationAgent implements AutoCloseable {
         }
         var capabilities = store.decisionCapabilities(run.id(), call.id());
         if (capabilities.tools().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
-            skip(call, "本任务未登记此工具，调用未开始");
+            boolean canSearch = capabilities.searchable() && call.name().startsWith("mcp_");
+            skip(call, canSearch
+                    ? "本轮未提供此 MCP 工具，调用未开始。请用 search_mcp_tools 按具体工具名重新搜索，"
+                            + "仅在下一轮实际提供该工具定义时调用。搜索结果不会让工具在后续各轮持续可用。"
+                    : "本任务未登记此工具，调用未开始");
             return true;
         }
         try {
+            if (call.name().equals(SkillSearch.NAME)) {
+                if (call.arguments().length() > 1024 || !store.admitHost(call)) {
+                    skip(call, "搜索参数过长或任务已改变，未执行");
+                    return true;
+                }
+                try {
+                    var page = SkillSearch.find(capabilities, mcpArguments.readTree(call.arguments()));
+                    store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED",
+                            "value", page)), null, false);
+                } catch (IllegalArgumentException | JsonProcessingException invalid) {
+                    hostFailure(call, "请使用至多 128 字的 query 和有效的 offset");
+                }
+                return true;
+            }
             if (call.name().equals(McpToolSelection.NAME)) {
                 search(call, capabilities);
                 return true;
@@ -476,10 +503,18 @@ public final class ConversationAgent implements AutoCloseable {
         }
         try {
             var args = mcpArguments.readTree(call.arguments());
-            var catalogue = McpToolSelection.current(capabilities, remote, false);
-            var candidates = McpToolSelection.search(args, catalogue);
-            store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus", "SUCCEEDED",
-                    "value", candidates)), null, false);
+            var catalogue = McpToolSelection.inspect(capabilities, remote, false);
+            var candidates = McpToolSelection.search(args, catalogue.tools());
+            var issues = new TreeMap<>(catalogue.issues());
+            if (args.has("server")) {
+                issues.keySet().retainAll(List.of(args.path("server").textValue()));
+            }
+            // 保留成功命中的批次消费规则。仅完整搜索才能报告零命中。
+            String status = issues.isEmpty() ? (candidates.isEmpty() ? "NO_MATCH" : "MATCHED")
+                    : candidates.isEmpty() ? "INCOMPLETE" : "PARTIAL";
+            store.result(call, serialize(Map.of("invocation", call.id(), "operationStatus",
+                    "INCOMPLETE".equals(status) ? "FAILED" : "SUCCEEDED", "catalogueStatus", status,
+                    "catalogueIssues", issues, "value", candidates)), null, false);
         } catch (IllegalArgumentException | JsonProcessingException invalid) {
             hostFailure(call, "请提供搜索关键词 query，可用 server 指定连接 ID");
         }
@@ -652,7 +687,7 @@ public final class ConversationAgent implements AutoCloseable {
         String project = store.run(call.runId()).projectId();
         ExecutionEnvironment.PreviewTarget target;
         try {
-            target = environment.previewTarget(project);
+            target = port == null ? environment.previewTarget(project) : environment.newPreviewTarget(project);
             if (port != null) {
                 environment.probePreview(project, target, port.intValue());
             }
@@ -795,7 +830,7 @@ public final class ConversationAgent implements AutoCloseable {
     private void interrupted(Workbench.Call call) {
         if (call.state().equals("ADMITTED") && call.executor().equals("MCP")) {
             hostFailure(call, "已准入的远端调用中断，结果未知，未重新执行");
-        } else if (call.state().equals("ADMITTED") && call.name().equals("Lookup")) {
+        } else if (call.state().equals("ADMITTED") && Set.of("Lookup", SkillSearch.NAME).contains(call.name())) {
             // 宿主退出后读取不可能仍在运行；未保存的页面不重新查询，也不推断查询结果。
             hostFailure(call, "宿主查询中断，结果未保存");
         } else {

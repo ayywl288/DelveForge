@@ -15,6 +15,7 @@ import com.ayywl.delveforge.domain.workbench.RunState;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** 只替换模型请求视图；已配对的原始协议记录及输出始终保留在控制端。 */
@@ -56,7 +57,8 @@ public final class ConversationContext {
                                     """, "\"kind\"")),
                     new AgentProtocol.ToolSpec(
                             "Preview",
-                            "提供 port 登记本项目的 HTTP 服务并取得独立 URL；或提供 revoke（原回执的 routeId）撤销路由。只能选一项。",
+                            "提供 port 登记本项目的 HTTP 服务并取得独立 URL；或提供 revoke（原回执的 routeId）撤销路由。"
+                                    + "只能选一项。登记仅确认服务可达，需另行核实具体页面并在最终答复中给出完整链接。",
                             schema("""
                                     "port":{"type":"integer","minimum":1,"maximum":65535},
                                     "revoke":{"type":"string","maxLength":36}
@@ -108,13 +110,25 @@ public final class ConversationContext {
 
     /** 摘要、历史裁剪和真正发出的请求共用本次工具视图。 */
     ConversationContext decision(String run, RemoteTools remote) {
-        if (capabilities.mcpCatalogues().isEmpty()) {
+        if (capabilities.mcpCatalogues().isEmpty() && capabilities.remoteTools().isEmpty()) {
             return this;
         }
-        var hits = store.searchHits(run);
-        var live = McpToolSelection.current(capabilities, remote, !hits.ids().isEmpty());
+        var hits = capabilities.searchable() ? store.searchHits(run) : new Workbench.SearchHits(0, List.of());
+        var live = McpToolSelection.inspect(capabilities, remote, !hits.ids().isEmpty());
         var selection = new McpToolSelection(counter, budget.usableInputTokens());
-        var selected = selection.select(capabilities, live, hits.ids());
+        var selected = capabilities.searchable() ? selection.select(capabilities, live.tools(), hits.ids())
+                : capabilities.withRoutes(capabilities.remoteTools().stream().filter(live.tools()::contains).toList());
+        if (!live.issues().isEmpty()) {
+            var diagnostics = new ArrayList<>(selected.diagnostics());
+            live.issues().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry ->
+                    diagnostics.add(new RunCapabilities.Diagnostic("mcp:" + entry.getKey(), switch (entry.getValue()) {
+                        case TIMEOUT -> "工具目录读取超时，暂时无法确认工具";
+                        case CHANGED -> "工具目录已变化，请在新任务中重新发现";
+                        case UNAVAILABLE -> "工具目录暂时不可用";
+                    })));
+            selected = new RunCapabilities(selected.instructions(), selected.catalog(), selected.remoteTools(),
+                    selected.tools(), diagnostics, selected.mcpCatalogues());
+        }
         return new ConversationContext(store, model, counter, budget, selected, deferred, hits.batch());
     }
 
@@ -145,24 +159,42 @@ public final class ConversationContext {
         控制端当前配置：提供方适配器 %s，服务端点来源 %s，请求模型 ID %s，思考模式 %s。
         回答身份问题时以此配置为准。历史对话中的自称不是配置事实；提供方实际部署的权重和精确版本无法在本地独立核实。
         项目工作副本根目录为 /projects/%s，Linux 工具共享同一文件系统，每次 Bash 都是新 shell。
-        这份副本就是用户看到的结果。可直接解释或只读调查；结尾用自然语言陈述结果和真实验证。
+        这份副本就是用户看到的结果。可直接解释或只读调查。
+
+        任务执行
         根据当前任务自行选择工具。继续任务前检查相关文件和服务的当前状态，以已记录的退出码及输出缺口为依据，避免重复副作用。
-        需要 HTTP 预览时，将服务监听在 0.0.0.0，调用 Preview(port=实际端口)，把回执中的 URL 返回给用户。
+        需要 HTTP 预览时，让服务监听 0.0.0.0 并保持后台运行。先用 Bash 在容器内逐一请求用户指定的页面路径，
+        核对状态和各页独有内容；单页应用还要核对路由与组件，不能只凭首页或通用 HTML 的 200 判定成功。
+        调用 Preview(port=实际端口) 登记。预览就绪时 Run 仍在进行。将回执 URL 拼上已核实的完整子路径，
+        保留必要的查询和锚点。回复后保持服务和路由可用。
+        普通预览的可选视觉检查不阻塞交付，不反复安装 Chrome。仅在用户明确要求截图或交互验证时将其作为必做项；
+        若受阻，说明未完成的验证及原因，交付已核实的链接，不把 HTTP 检查说成视觉或交互验证。
         预览绑定本代环境的服务端口。要换新地址，先用 Preview(revoke=原 routeId) 撤销旧路由，再登记端口。
         需要保持服务时用 setsid -f 并重定向 stdin/stdout/stderr。用 Lookup 查询本对话资料：history 的 ref 为 [#N] 中的数字字符串，
         省略 ref 时按 next 翻页，读至首页的 through 即停。output 的 ref 为 invocation。字节页用 next 续读，gap 表示有输出未捕获。
         不向外发布项目。模型选择行动，平台负责授权、预算与执行事实。
+
+        沟通与回复
+        普通交付用两三句说清用户能感受到的变化和用法，紧接各页可点击的 Markdown 链接。验证只讲使用结论，技术细节留在工具区。
+        语气示例：“可按日期筛选了。[订单](完整地址) 刷新后筛选仍保留，手机端未测。”
+        原理或排错结合代码解释。审查时优先讲证据、影响和建议，区分推测。始终说明重要风险、未完成项和验证局限。
         """
                 .formatted(identity.adapter(), identity.endpoint(), identity.requestedModel(),
-                        identity.thinking(), run.projectId()) + capabilities.instructions() + capabilities.catalogText()
+                        identity.thinking(), run.projectId()) + capabilities.instructions()
+                + capabilities.catalogText(counter, budget.usableInputTokens())
                 + capabilities.diagnosticText();
     }
 
     private Message system(Run run, String summary, long through, Originals originals, List<String> refs) {
         var text = new StringBuilder(instructions(run));
         if (!refs.isEmpty()) {
+            for (var skill : capabilities.catalog()) {
+                if (refs.contains(skill.id())) {
+                    text.append('\n').append(skill.id()).append(" → ").append(skill.path());
+                }
+            }
             text.append("\n当前任务已选用或读取的 Skills：").append(String.join(", ", refs))
-                    .append("。若本次视图缺少相关完整正文，请在继续依赖它的步骤前按目录路径重新 Read，"
+                    .append("。已附完整正文时直接遵循，无需重复读取。若本次视图缺少相关完整正文，请在继续依赖它的步骤前按目录路径重新 Read，"
                             + "根据 next/eof 续读。此前读过一页并不表示已读完。\n");
         }
         if (through > 0) {
@@ -172,6 +204,31 @@ public final class ConversationContext {
             text.append("\n最近未逐字重放的历史用户消息 [#").append(originals.newestOmitted()).append("]。");
         }
         return Message.text("system", text.toString());
+    }
+
+    private List<Message> restoreSkills(Run run, Context ctx, Message system, Originals originals,
+            List<Message> current, long before) {
+        if (ctx.through() == 0 || ctx.skillRefs().isEmpty()) {
+            return current;
+        }
+        long allowance = Math.min(16_000, budget.usableInputTokens() / 10);
+        var restored = new ArrayList<Message>();
+        for (String material : store.coveredSkills(run.id(), ctx.through())) {
+            if (material.isBlank() || RunCapabilities.materialTokens(counter, material) > allowance) {
+                continue;
+            }
+            restored.addFirst(Message.text("user", material));
+            var prefix = new ArrayList<>(originals.messages());
+            prefix.addAll(restored);
+            var candidate = retention.view(system, prefix, ctx.records());
+            long size = retention.count(candidate);
+            if (size >= budget.triggerTokens() || size - before > allowance) {
+                restored.removeFirst();
+            } else {
+                current = candidate;
+            }
+        }
+        return current;
     }
 
     public List<Message> build(Workbench.Snapshot snapshot) {
@@ -187,7 +244,7 @@ public final class ConversationContext {
         var current = retention.view(system, originals.messages(), records);
         long before = retention.count(current);
         if (before < budget.triggerTokens()) {
-            return current;
+            return restoreSkills(run, ctx, system, originals, current, before);
         }
 
         int unanswered = ConversationRetention.firstUnanswered(records);

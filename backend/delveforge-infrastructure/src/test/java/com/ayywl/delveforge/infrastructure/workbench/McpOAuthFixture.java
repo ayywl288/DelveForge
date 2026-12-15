@@ -4,6 +4,7 @@ import com.ayywl.delveforge.infrastructure.workbench.McpConnectionSettings.Regis
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -27,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -70,11 +72,15 @@ final class McpOAuthFixture implements AutoCloseable {
         volatile boolean lostWrite;
         volatile boolean revoked;
         volatile boolean forbidden;
+        volatile UnaryOperator<ObjectNode> registrationResponse = UnaryOperator.identity();
+        volatile boolean supportsDocument;
+        volatile String expectedClientId;
         volatile String metadataMode = "";
         volatile String refreshMode = "";
         volatile String tokenMode = "";
         volatile String toolDescription = "";
         volatile String challengeScope = "read";
+        volatile List<String> advertisedIssuers;
         volatile List<String> resourceScopes = List.of("read");
         volatile URI foreign;
         volatile CountDownLatch initializeEntered = new CountDownLatch(0);
@@ -94,7 +100,7 @@ final class McpOAuthFixture implements AutoCloseable {
         }
 
         String clientId() {
-            return "client-" + id;
+            return expectedClientId == null ? "client-" + id : expectedClientId;
         }
 
         Map<String, Object> connection() {
@@ -133,7 +139,7 @@ final class McpOAuthFixture implements AutoCloseable {
                 send(request, 200, Map.of("padding", "x".repeat(70_000)));
                 return;
             }
-            if ("slow".equals(metadataMode)) {
+            if ("slow".equals(metadataMode) || !resource && "slowIssuer".equals(metadataMode)) {
                 try {
                     Thread.sleep(1500);
                 } catch (InterruptedException interrupted) {
@@ -149,10 +155,11 @@ final class McpOAuthFixture implements AutoCloseable {
             }
             if (resource) {
                 send(request, 200, Map.of("resource", resource() + ("resource".equals(metadataMode) ? "/other" : ""),
-                        "authorization_servers", List.of(issuer().toString()), "scopes_supported", resourceScopes));
+                        "authorization_servers", advertisedIssuers == null
+                                ? List.of(issuer().toString()) : advertisedIssuers, "scopes_supported", resourceScopes));
                 return;
             }
-            send(request, 200, Map.of(
+            var metadata = new LinkedHashMap<String, Object>(Map.of(
                     "issuer", issuer() + ("issuer".equals(metadataMode) ? "/other" : ""),
                     "authorization_endpoint", issuer() + "/authorize",
                     "token_endpoint", "foreign-token".equals(metadataMode) ? foreign.toString() : issuer() + "/token",
@@ -163,6 +170,10 @@ final class McpOAuthFixture implements AutoCloseable {
                     "scopes_supported", List.of("read"),
                     "authorization_response_iss_parameter_supported", dynamic,
                     "token_endpoint_auth_methods_supported", dynamic ? List.of("none") : List.of("client_secret_basic")));
+            if (supportsDocument) {
+                metadata.put("client_id_metadata_document_supported", true);
+            }
+            send(request, 200, metadata);
         }
 
         private void register(HttpExchange request) throws IOException {
@@ -174,9 +185,12 @@ final class McpOAuthFixture implements AutoCloseable {
                 return;
             }
             registrations.incrementAndGet();
-            send(request, 201, Map.of("client_id", clientId(), "redirect_uris", input.path("redirect_uris"),
-                    "token_endpoint_auth_method", "none", "grant_types", input.path("grant_types"),
-                    "registration_access_token", "discarded-management-secret"));
+            var response = json.createObjectNode().put("client_id", clientId())
+                    .put("token_endpoint_auth_method", "none")
+                    .put("registration_access_token", "discarded-management-secret");
+            response.set("redirect_uris", input.path("redirect_uris"));
+            response.set("grant_types", input.path("grant_types"));
+            send(request, 201, registrationResponse.apply(response));
         }
 
         private void token(HttpExchange request) throws IOException {

@@ -49,6 +49,11 @@ public interface ExecutionEnvironment {
         throw new UnsupportedOperationException("此环境不支持预览");
     }
 
+    /** 新登记可在探测前更换失效入口，已提交的预览核对必须仍走原目标。 */
+    default PreviewTarget newPreviewTarget(String project) {
+        return previewTarget(project);
+    }
+
     /** 只有在原代次的网关无法继续提供路由、且旧快照无法复活时才能证明退役。 */
     default boolean previewRetired(String project, PreviewTarget previous) {
         return false;

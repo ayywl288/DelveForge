@@ -55,9 +55,12 @@ public final class McpConnectionController {
 
     @PostMapping("/connections/connect")
     public ResponseEntity<?> connect(@RequestParam URI url, @RequestParam String configRevision,
-            @RequestParam(defaultValue = "false") boolean allowLoopbackHttp, HttpServletRequest request) {
+            @RequestParam(defaultValue = "false") boolean allowLoopbackHttp,
+            @RequestParam(required = false) URI issuer, HttpServletRequest request) {
         try {
-            return redirectToAuthorization(mcp.connect(url, configRevision, allowLoopbackHttp, request.getLocalPort()));
+            var result = mcp.connect(url, configRevision, allowLoopbackHttp, request.getLocalPort(), issuer);
+            return authorizationStep(result, Map.of("url", url.toString(), "configRevision", configRevision,
+                    "allowLoopbackHttp", Boolean.toString(allowLoopbackHttp)));
         } catch (WorkbenchRejection failure) {
             return page(HttpStatus.BAD_REQUEST, false, "无法连接 MCP 服务", failure.getMessage());
         }
@@ -65,12 +68,33 @@ public final class McpConnectionController {
 
     @PostMapping("/connections/{id}/authorize")
     public ResponseEntity<?> authorize(@PathVariable String id, @RequestParam String revision,
-            HttpServletRequest request) {
+            @RequestParam(required = false) URI issuer, HttpServletRequest request) {
         try {
-            return redirectToAuthorization(mcp.authorize(id, revision, request.getLocalPort()));
+            var result = mcp.authorize(id, revision, request.getLocalPort(), issuer);
+            return authorizationStep(result, Map.of("revision", revision));
         } catch (WorkbenchRejection failure) {
             return page(HttpStatus.BAD_REQUEST, false, "无法开始授权", failure.getMessage());
         }
+    }
+
+    private ResponseEntity<?> authorizationStep(McpClientManager.QuickConnection result, Map<String, String> fields) {
+        if (result.issuers().isEmpty()) {
+            return redirectToAuthorization(result.redirect());
+        }
+        StringBuilder form = new StringBuilder("<form method=\"post\">");
+        fields.forEach((name, value) -> form.append("""
+                <input type="hidden" name="%s" value="%s">
+                """.formatted(name, HtmlUtils.htmlEscape(value))));
+        for (String candidate : result.issuers()) {
+            String escaped = HtmlUtils.htmlEscape(candidate);
+            form.append("""
+                    <label><input type="radio" name="issuer" required value="%s"> <bdi>%s</bdi></label>
+                    """.formatted(escaped, escaped));
+        }
+        form.append("<button type=submit>确认并继续授权</button></form>");
+        return page(HttpStatus.OK, false, "确认 OAuth 授权服务器",
+                "服务 " + result.resource() + " 公布了以下授权地址。请核对完整域名和路径，只选择你信任的地址。"
+                        + "如需取消，请返回 MCP 服务设置，当前设置不会改变。", form.toString());
     }
 
     @PostMapping("/connections/{id}/remove")
@@ -98,6 +122,9 @@ public final class McpConnectionController {
                     first(issuer), first(code), error != null);
         }
         LOG.info("MCP OAuth callback result={}", outcome.slug());
+        if (outcome == McpAuthorizationResult.SAVED) {
+            return redirect(URI.create(workbench() + "&oauth=saved"));
+        }
         return redirect(URI.create(RESULT + outcome.slug()));
     }
 
@@ -134,6 +161,10 @@ public final class McpConnectionController {
     }
 
     private ResponseEntity<String> page(HttpStatus status, boolean saved, String title, String detail) {
+        return page(status, saved, title, detail, "");
+    }
+
+    private ResponseEntity<String> page(HttpStatus status, boolean saved, String title, String detail, String form) {
         String safeTitle = HtmlUtils.htmlEscape(title);
         String html = """
                 <!doctype html>
@@ -149,13 +180,15 @@ public final class McpConnectionController {
                         <header>DelveForge</header>
                         <h1 id="oauth-result-title">%s</h1>
                         <p>%s</p>
+                        %s
                         <a href="%s">返回 MCP 服务设置</a>
                     </main>
                 </body>
                 </html>
-                """.formatted(safeTitle, saved ? "saved" : "failed", safeTitle, HtmlUtils.htmlEscape(detail), workbench());
+                """.formatted(safeTitle, form.isEmpty() ? (saved ? "saved" : "failed") : "confirm",
+                        safeTitle, HtmlUtils.htmlEscape(detail), form, workbench());
         return ResponseEntity.status(status).contentType(HTML).cacheControl(CacheControl.noStore())
-                .header("Referrer-Policy", "no-referrer")
+                .header("Referrer-Policy", form.isEmpty() ? "no-referrer" : "same-origin")
                 .header("Content-Security-Policy",
                         "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'")
                 .body(html);

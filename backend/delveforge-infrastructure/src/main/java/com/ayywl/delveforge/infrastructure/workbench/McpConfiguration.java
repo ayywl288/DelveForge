@@ -282,6 +282,16 @@ final class McpConfiguration {
     /** 仅编辑连接字段。手工维护的工具权限和审阅约束按原 JSON 保留。 */
     synchronized Server save(McpConnectionSettings settings, String expectedRevision, boolean create,
             boolean automaticAuthentication) {
+        return configure(settings, expectedRevision, create, automaticAuthentication, true);
+    }
+
+    /** 快连探测与正式保存共用校验，草稿不占用连接 ID，也不推进配置版本。 */
+    synchronized Server draft(McpConnectionSettings settings, String expectedRevision) {
+        return configure(settings, expectedRevision, true, true, false);
+    }
+
+    private Server configure(McpConnectionSettings settings, String expectedRevision, boolean create,
+            boolean automaticAuthentication, boolean commit) {
         if (settings == null || settings.authentication() == null || settings.url() == null) {
             throw invalid("请填写 MCP 端点和认证方式");
         }
@@ -336,6 +346,9 @@ final class McpConfiguration {
             entry = parse(next);
         } catch (IOException malformed) {
             throw invalid("连接配置无效，请检查字段类型及策略值");
+        }
+        if (!commit) {
+            return server(settings.id(), entry, snapshot.generation(settings.id()), false);
         }
         persist(snapshot, null);
         Observed current = observe();
