@@ -20,7 +20,10 @@ function mount(post?: (url: string, body: Record<string, string>) => unknown, na
     HTMLDialogElement.prototype.showModal = function () { this.open = true }
     HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new Event('close')) }
     const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
-        if (options?.method === 'POST') return new Response(JSON.stringify(await post?.(url, JSON.parse(String(options.body))) || {}))
+        if (options?.method === 'POST') {
+            const reply = await post?.(url, JSON.parse(String(options.body)))
+            return reply instanceof Response ? reply : new Response(JSON.stringify(reply || {}))
+        }
         return new Response(JSON.stringify(url.endsWith('/skills/directory') ? { path: 'D:\\data\\user\\skills' }
             : url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
     })
@@ -97,6 +100,61 @@ it('选文件夹仅填入完整路径与项目名，显式提交才创建工作�
     await settle()
     expect(operations.filter(op => op.url === '/api/workbench/projects'))
         .toEqual([{ url: '/api/workbench/projects', body: { name: '课设 项目', source } }])
+})
+
+const nestedImportError = '源目录含嵌套 Git 仓库：data/archive/.git。请选择干净的源码目录'
+function importFailure() {
+    return new Response(JSON.stringify({ message: nestedImportError }), { status: 400 })
+}
+
+it('导入失败只在表单内显示，关闭清除，重新打开后仍可导入', async () => {
+    let creates = 0
+    const { root } = mount(url => {
+        if (url.endsWith('/choose-folder')) return { path: 'D:/来源' }
+        if (url.endsWith('/projects') && ++creates === 1) return importFailure()
+        return { id: 'p' }
+    })
+    await settle()
+    const form = await openImport(root)
+    form.querySelector<HTMLButtonElement>('.folder-selection button')!.click()
+    await settle()
+    form.dispatchEvent(new Event('submit'))
+    await vi.waitFor(() => expect(form.querySelector('[role=alert]')?.textContent).toBe(nestedImportError))
+    expect(form.querySelector('.selected-source')?.textContent).toBe('D:/来源')
+    expect(form.querySelector<HTMLInputElement>('input[maxlength]')?.value).toBe('来源')
+    expect(root.textContent?.split(nestedImportError)).toHaveLength(2)
+    form.querySelector<HTMLButtonElement>('.form-actions button')!.click()
+    await settle()
+    expect(root.textContent).not.toContain(nestedImportError)
+    const retry = await openImport(root)
+    expect(retry.querySelector('[role=alert]')).toBeNull()
+    retry.querySelector<HTMLButtonElement>('.folder-selection button')!.click()
+    await settle()
+    retry.dispatchEvent(new Event('submit'))
+    await vi.waitFor(() => expect(root.querySelector('.editor-form')).toBeNull())
+    expect(creates).toBe(2)
+    expect(root.textContent).not.toContain(nestedImportError)
+})
+
+it('关闭导入表单时未返回的失败不会出现在背景或新表单', async () => {
+    let rejectCreation!: (response: Response) => void
+    const delayed = new Promise<Response>(resolve => { rejectCreation = resolve })
+    const { root, fetcher } = mount(url => url.endsWith('/choose-folder') ? { path: 'D:/来源' } : delayed)
+    await settle()
+    const form = await openImport(root)
+    form.querySelector<HTMLButtonElement>('.folder-selection button')!.click()
+    await settle()
+    form.dispatchEvent(new Event('submit'))
+    await vi.waitFor(() => expect(fetcher.mock.calls.some(([url, opt]) =>
+        url.endsWith('/projects') && opt?.method === 'POST')).toBe(true))
+    root.querySelector<HTMLButtonElement>('dialog button[aria-label="关闭"]')!.click()
+    await settle()
+    expect(root.querySelector('.editor-form')).toBeNull()
+    const reopened = await openImport(root)
+    rejectCreation(importFailure())
+    await settle()
+    expect(reopened.querySelector('[role=alert]')).toBeNull()
+    expect(root.textContent).not.toContain(nestedImportError)
 })
 
 it('取消文件夹选择保留先前的路径和自定义项目名，换选也不覆盖自定义项目名', async () => {

@@ -163,7 +163,7 @@ class ProjectWorkcopiesTest {
         String id = UUID.randomUUID().toString();
         var nested = assertThrows(WorkbenchRejection.class, () -> importer.prepare(id, source.getParent().toString()));
         assertTrue(nested.getMessage().contains("嵌套 Git 仓库："));
-        assertTrue(nested.getMessage().contains("干净源码"));
+        assertTrue(nested.getMessage().contains("干净的源码目录"));
         var overlap = assertThrows(WorkbenchRejection.class, () -> importer.prepare(id, parent.toString()));
         assertTrue(overlap.getMessage().contains("源目录与控制目录重叠"));
         assertTrue(overlap.getMessage().contains("另解压"));

@@ -133,10 +133,19 @@ export function useWorkbench() {
         catch (e) { if (scope === conversationId.value) tell(e); return false }
         finally { pending.value = false }
     }
-    function createProject(name: string, source: string, workspace = '') {
-        return action(async () => {
-            const p = await request<{id: string}>('/projects', { name: name.trim(), source: source.trim() || null,
-                workspace: workspace.trim() || undefined })
+    async function createProject(name: string, source: string, workspace: string, onFailure: (failure: unknown) => void) {
+        let created = false
+        await action(async () => {
+            let p: { id: string }
+            try {
+                p = await request('/projects', { name: name.trim(), source: source.trim() || null,
+                    workspace: workspace.trim() || undefined })
+            } catch (failure) {
+                onFailure(failure)
+                return
+            }
+            // 副本已创建，后续加载失败不能把表单留作导入重试。
+            created = true
             const revision = projectsRevision
             const list = await request<Project[]>('/projects')
             if (!disposed && revision === projectsRevision) projects.value = list
@@ -151,6 +160,7 @@ export function useWorkbench() {
             }
             await selectProject(p.id, conversation)
         })
+        return created
     }
     function createConversation(title: string) {
         const project = projectId.value

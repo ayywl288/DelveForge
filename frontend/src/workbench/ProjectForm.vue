@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from '../components/NavigationIcon.vue'
 import { request } from './api'
 
-const props = defineProps<{ fromFolder: boolean; pending: boolean }>()
+const props = defineProps<{ fromFolder: boolean; pending: boolean; submitError?: string }>()
 const emit = defineEmits<{ submit: [name: string, source: string, workspace: string]; cancel: [] }>()
 const importing = ref(props.fromFolder)
 const name = ref(''), source = ref(''), workspace = ref('')
@@ -117,13 +117,26 @@ function submit() {
             <small v-if="expectedPath" class="muted">
                 预计创建在：<code class="selected-source">{{ expectedPath }}</code>
             </small>
-            <small v-else-if="pathError" class="muted">{{ pathError }}</small>
+            <small v-else-if="pathError && !submitError" class="muted">{{ pathError }}</small>
             <small v-else class="muted">自定义时填写父目录；同名自动编号，原目录保持不变。</small>
             <p v-if="error" role="alert">{{ error }}</p>
         </div>
+        <p v-if="submitError" class="import-error" role="alert">{{ submitError }}</p>
         <div class="form-actions">
             <button type="button" @click="emit('cancel')">取消</button>
             <button class="primary" :disabled="pending || !!picking || !valid">{{ pending ? '正在创建…' : '创建工作副本' }}</button>
         </div>
     </form>
 </template>
+
+<style scoped>
+.import-error {
+    margin: 0;
+    padding: 8px 12px;
+    color: var(--bad);
+    background: var(--bad-bg);
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+}
+</style>

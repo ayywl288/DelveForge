@@ -327,8 +327,8 @@ public final class ProjectWorkcopies implements ProjectFiles {
                         String name = p.getFileName().toString();
                         if (name.equalsIgnoreCase(".git")) {
                             if (!p.getParent().equals(root)) {
-                                throw new IOException("无法独立导入嵌套 Git 仓库：" + root.relativize(p)
-                                        + "。请选择不含嵌套仓库的干净源码目录");
+                                throw new IOException("源目录含嵌套 Git 仓库：" + root.relativize(p)
+                                        + "。请选择干净的源码目录");
                             }
                             return FileVisitResult.SKIP_SUBTREE;
                         }
@@ -347,8 +347,8 @@ public final class ProjectWorkcopies implements ProjectFiles {
                             throws IOException {
                         if (p.getFileName().toString().equalsIgnoreCase(".git")) {
                             if (!p.getParent().equals(root)) {
-                                throw new IOException("无法独立导入嵌套 Git 工作树：" + root.relativize(p)
-                                        + "。请选择不含嵌套仓库的干净源码目录");
+                                throw new IOException("源目录含嵌套 Git 工作树：" + root.relativize(p)
+                                        + "。请选择干净的源码目录");
                             }
                             return FileVisitResult.CONTINUE;
                         }

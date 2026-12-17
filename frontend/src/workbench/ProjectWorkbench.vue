@@ -98,6 +98,8 @@ const initialCategory = Object.hasOwn(categories, requestedCategory) ? requested
 const settingsCategory = ref<Category | null>(initialCategory)
 const rail = ref<HTMLElement>()
 const panel = ref<'' | 'project' | 'conversation'>('')
+const projectError = ref('')
+let formRevision = 0
 onMounted(() => {
     if (initialCategory === 'model') loadCatalog()
     window.addEventListener('pagehide', endMcpApprovalSession)
@@ -152,11 +154,25 @@ function navigate(id: string, isProject: boolean) {
     if (narrow.value) nextTick(() => navToggle.value?.focus())
 }
 function form(mode: 'project' | 'conversation', fromFolder = false) {
+    formRevision++; projectError.value = ''
     formName.value = ''; error.value = ''; importing.value = fromFolder
     mobileNav.value = false; panel.value = mode
 }
+function closeForm() {
+    formRevision++; projectError.value = ''; panel.value = ''
+}
 async function finishForm(result: Promise<boolean>) {
-    if (await result) { panel.value = ''; await nextTick(); composer.value?.focus() }
+    const revision = formRevision
+    if (await result && revision === formRevision) { closeForm(); await nextTick(); composer.value?.focus() }
+}
+function submitProject(name: string, path: string, workspace: string) {
+    const revision = formRevision
+    projectError.value = ''
+    void finishForm(createProject(name, path, workspace, failure => {
+        if (revision === formRevision && panel.value === 'project') {
+            projectError.value = failure instanceof Error ? failure.message : String(failure)
+        }
+    }))
 }
 function seed(text: string) { draft.value = text; composer.value?.focus() }
 function backToRun() {
@@ -278,13 +294,13 @@ const navEvents = { project: (id: string) => navigate(id, true), conversation: (
             </div>
         </WorkbenchDialog>
         <WorkbenchDialog v-if="panel" :key="panel" :title="panel === 'project' ? '新建或导入项目' : '新建对话'"
-            @close="panel = ''">
-            <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
-            <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending" @cancel="panel = ''"
-                @submit="(name, path, workspace) => finishForm(createProject(name, path, workspace))" />
+            @close="closeForm">
+            <p v-if="panel === 'conversation' && error" class="error-banner" role="alert">{{ error }}</p>
+            <ProjectForm v-if="panel === 'project'" :from-folder="importing" :pending="pending"
+                :submit-error="projectError" @cancel="closeForm" @submit="submitProject" />
             <form v-else-if="panel === 'conversation'" class="editor-form" @submit.prevent="formName.trim() && finishForm(createConversation(formName))">
                 <label>对话名称<input v-model="formName" required maxlength="160" autofocus></label>
-                <div class="form-actions"><button type="button" @click="panel = ''">取消</button>
+                <div class="form-actions"><button type="button" @click="closeForm">取消</button>
                     <button class="primary" :disabled="pending || !formName.trim()">{{ pending ? '正在创建…' : '创建对话' }}</button></div>
             </form>
         </WorkbenchDialog>
