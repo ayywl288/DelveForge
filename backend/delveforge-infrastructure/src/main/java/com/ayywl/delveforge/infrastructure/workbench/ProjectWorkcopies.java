@@ -68,44 +68,106 @@ public final class ProjectWorkcopies implements ProjectFiles {
     public String prepare(String id, String name, String source, String custom) {
         UUID.fromString(id);
         try {
-            Path src = source == null || source.isBlank() ? null : WorkcopyPaths.checked(Path.of(source));
-            if (src != null && related(src, parent.getParent())) {
-                throw new IOException("源目录与控制目录重叠");
-            }
+            Path src = importSource(source);
             if (workspace == null) {
                 return publish(src, staging, parent, id, List.of());
             }
-            boolean standard = custom == null || custom.isBlank();
-            Path location = standard ? workspace : Path.of(custom);
-            if (!location.isAbsolute() || !location.normalize().equals(location)
-                    || location.getParent() == null || location.startsWith(parent.getParent())
-                    || src != null && location.startsWith(src)) {
-                throw new IOException("请选择源项目和控制目录以外的本机工作区");
-            }
-            List<Path> reserved = store.projects().stream().map(row -> row.get("workcopy"))
-                    .filter(String.class::isInstance).map(value -> Path.of((String) value)).toList();
-            if (reserved.stream().anyMatch(location::startsWith)) {
-                throw new IOException("工作区不能位于已有工作副本内");
-            }
-            if (standard && Files.notExists(location, LinkOption.NOFOLLOW_LINKS)) {
-                WorkcopyPaths.checked(location.getParent());
+            Target target = resolveTarget(src, name, custom);
+            if (target.createBase()) {
                 try {
-                    Files.createDirectory(location);
+                    Files.createDirectory(target.base());
                 } catch (FileAlreadyExistsException concurrent) {
-                    // 另一项目可能已创建默认工作区，仍须核对目录。
+                    // 并发创建后仍须核对实际目录。
                 }
             }
-            Path target = WorkcopyPaths.checked(location);
-            return publish(src, target, target, folderName(name), reserved);
+            Path base = target.base().getParent() == null ? target.base() : WorkcopyPaths.checked(target.base());
+            return publish(src, base, base, target.name(), target.reserved());
         } catch (IOException | IllegalArgumentException invalid) {
-            throw new WorkbenchRejection(WorkbenchRejection.Kind.INVALID,
-                    "建立工作副本失败，请检查路径、权限和磁盘空间。" + invalid.getMessage());
+            throw importError(invalid);
         }
     }
 
-    private static String folderName(String name) {
+    @Override
+    public String proposedWorkcopy(String name, String source, String custom) {
+        try {
+            Path src = importSource(source);
+            if (workspace == null) {
+                return "";
+            }
+            Target target = resolveTarget(src, name, custom);
+            for (int index = 1; index <= 10000; index++) {
+                Path candidate = candidate(target.base(), target.name(), index);
+                if (!reserved(candidate, target.reserved()) && Files.notExists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                    return candidate.toString();
+                }
+            }
+            throw new IOException("同名目录过多，请更换项目名");
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw importError(invalid);
+        }
+    }
+
+    private Path importSource(String source) throws IOException {
+        if (source == null || source.isBlank()) {
+            return null;
+        }
+        Path path = Path.of(source);
+        if (path.isAbsolute() && path.getParent() == null) {
+            throw new IOException("请选择磁盘中的项目文件夹，不能导入整个磁盘");
+        }
+        Path src = WorkcopyPaths.checked(path);
+        if (related(src, parent.getParent())) {
+            throw new IOException("源目录与控制目录重叠。请选择其他项目，或将原始压缩包另解压到独立目录后导入");
+        }
+        return src;
+    }
+
+    private record Target(Path base, String name, List<Path> reserved, boolean createBase) {}
+
+    private Target resolveTarget(Path src, String name, String custom) throws IOException {
+        boolean standard = custom == null || custom.isBlank();
+        boolean sibling = standard && src != null;
+        Path location = sibling ? src.getParent() : standard ? workspace : Path.of(custom);
+        if (!location.isAbsolute() || !location.normalize().equals(location)
+                || !sibling && location.getParent() == null || location.startsWith(parent.getParent())
+                || src != null && location.startsWith(src)) {
+            throw new IOException("请选择源项目和控制目录以外的本机工作区");
+        }
+        List<Path> reserved = store.projects().stream().map(row -> row.get("workcopy"))
+                .filter(String.class::isInstance).map(value -> Path.of((String) value)).toList();
+        if (reserved.stream().anyMatch(location::startsWith)) {
+            throw new IOException("工作区不能位于已有工作副本内");
+        }
+        String leaf = sibling ? folderName(src.getFileName().toString(), 54) + "-workspace" : folderName(name, 64);
+        boolean createBase = standard && !sibling && Files.notExists(location, LinkOption.NOFOLLOW_LINKS);
+        if (sibling && location.getParent() == null) {
+            // 源目录已检查，Windows 盘符根目录可以包含同级副本。
+            if (!Files.isDirectory(location)) {
+                throw new IOException("无法访问源项目同级目录，请手动选择工作区");
+            }
+        } else if (createBase) {
+            WorkcopyPaths.checked(location.getParent());
+        } else {
+            WorkcopyPaths.checked(location);
+        }
+        return new Target(location, leaf, reserved, createBase);
+    }
+
+    private static WorkbenchRejection importError(Exception invalid) {
+        return new WorkbenchRejection(WorkbenchRejection.Kind.INVALID, "建立工作副本失败：" + invalid.getMessage());
+    }
+
+    private static Path candidate(Path base, String name, int index) {
+        return base.resolve(index == 1 ? name : name + " (" + index + ")");
+    }
+
+    private static boolean reserved(Path destination, List<Path> paths) {
+        return paths.stream().anyMatch(path -> path.startsWith(destination));
+    }
+
+    private static String folderName(String name, int max) {
         String safe = name.strip().replaceAll("[\\\\/:*?\"<>|,\\p{Cntrl}]", "-");
-        safe = safe.substring(0, safe.offsetByCodePoints(0, Math.min(64, safe.codePointCount(0, safe.length()))))
+        safe = safe.substring(0, safe.offsetByCodePoints(0, Math.min(max, safe.codePointCount(0, safe.length()))))
                 .replaceFirst("[. ]+$", "");
         if (safe.isBlank()) {
             return "Project";
@@ -124,9 +186,9 @@ public final class ProjectWorkcopies implements ProjectFiles {
                 git(temp, true, "init", "--initial-branch", "main");
             }
             for (int index = 1; index <= 10000; index++) {
-                Path destination = base.resolve(index == 1 ? name : name + " (" + index + ")");
+                Path destination = candidate(base, name, index);
                 // 离线项目仍拥有登记位置。不能让旧项目重新上线时接管另一个项目的文件。
-                if (reserved.stream().anyMatch(path -> path.startsWith(destination))) {
+                if (reserved(destination, reserved)) {
                     continue;
                 }
                 try {
@@ -151,8 +213,8 @@ public final class ProjectWorkcopies implements ProjectFiles {
     }
 
     @Override
-    public Optional<String> chooseSourceFolder() {
-        return WindowsFolderPicker.choose();
+    public Optional<String> chooseSourceFolder(boolean destination) {
+        return WindowsFolderPicker.choose(destination);
     }
 
     @Override
@@ -265,7 +327,8 @@ public final class ProjectWorkcopies implements ProjectFiles {
                         String name = p.getFileName().toString();
                         if (name.equalsIgnoreCase(".git")) {
                             if (!p.getParent().equals(root)) {
-                                throw new IOException("无法独立导入嵌套 Git 仓库：" + root.relativize(p));
+                                throw new IOException("无法独立导入嵌套 Git 仓库：" + root.relativize(p)
+                                        + "。请选择不含嵌套仓库的干净源码目录");
                             }
                             return FileVisitResult.SKIP_SUBTREE;
                         }
@@ -284,7 +347,8 @@ public final class ProjectWorkcopies implements ProjectFiles {
                             throws IOException {
                         if (p.getFileName().toString().equalsIgnoreCase(".git")) {
                             if (!p.getParent().equals(root)) {
-                                throw new IOException("无法独立导入嵌套 Git 工作树：" + root.relativize(p));
+                                throw new IOException("无法独立导入嵌套 Git 工作树：" + root.relativize(p)
+                                        + "。请选择不含嵌套仓库的干净源码目录");
                             }
                             return FileVisitResult.CONTINUE;
                         }

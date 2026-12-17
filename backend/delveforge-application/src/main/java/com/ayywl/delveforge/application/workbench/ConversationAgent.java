@@ -87,6 +87,10 @@ public final class ConversationAgent implements AutoCloseable {
         return files.defaultWorkspace();
     }
 
+    public String proposedWorkcopy(String name, String source, String workspace) {
+        return files.proposedWorkcopy(required(name, 160), source, workspace);
+    }
+
     public String project(String name, String source, String workspace) {
         String id = store.beginProject(required(name, 160), source);
         try {
@@ -282,8 +286,8 @@ public final class ConversationAgent implements AutoCloseable {
         dispatch();
     }
 
-    public Optional<String> chooseSourceFolder() {
-        return files.chooseSourceFolder();
+    public Optional<String> chooseSourceFolder(boolean destination) {
+        return files.chooseSourceFolder(destination);
     }
 
     public void open(String project) {

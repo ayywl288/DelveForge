@@ -253,7 +253,7 @@ public final class SqliteWorkbench implements Workbench {
     @Override
     public List<Map<String, Object>> projects() {
         return jdbc.queryForList(
-                "SELECT id,name,workcopy,state,detail FROM project ORDER BY created_at");
+                "SELECT id,name,workcopy,state,detail FROM project WHERE state <> 'FAILED' ORDER BY created_at");
     }
 
     @Override

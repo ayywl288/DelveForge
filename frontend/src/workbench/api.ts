@@ -78,12 +78,13 @@ export function endMcpApprovalSession() {
     }
 }
 
-export async function request<T>(path: string, body?: unknown): Promise<T> {
+export async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const sessionRequest = /^\/conversations\/[^/]+\/(?:messages|continue|external-approval|mcp-session)(?:\/|$)/
         .test(path)
     const options: RequestInit = body === undefined ? { method: 'GET' } : {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     }
+    if (signal) options.signal = signal
     if (sessionRequest && approvalSession) {
         options.headers = { ...options.headers, [approvalSessionHeader]: approvalSession }
     }

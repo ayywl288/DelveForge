@@ -74,9 +74,7 @@ public final class WorkbenchSkills {
                     ensureChild(folder.getParent());
                 }
                 ensureChild(folder);
-                var explorer = new ProcessBuilder("explorer.exe", folder.toString());
-                McpConfiguration.removeCredentialsFrom(explorer.environment());
-                explorer.start();
+                WindowsExplorer.open(folder);
             } catch (IOException failure) {
                 throw invalid("无法打开 Skills 目录，请检查路径是否含链接、目录写入权限，或复制路径手动打开");
             }

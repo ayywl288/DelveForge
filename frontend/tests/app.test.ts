@@ -20,7 +20,7 @@ function mount(post?: (url: string, body: Record<string, string>) => unknown, na
     HTMLDialogElement.prototype.showModal = function () { this.open = true }
     HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new Event('close')) }
     const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
-        if (options?.method === 'POST') return new Response(JSON.stringify(post?.(url, JSON.parse(String(options.body))) || {}))
+        if (options?.method === 'POST') return new Response(JSON.stringify(await post?.(url, JSON.parse(String(options.body))) || {}))
         return new Response(JSON.stringify(url.endsWith('/skills/directory') ? { path: 'D:\\data\\user\\skills' }
             : url.endsWith('/models') ? { providers: [], models: [] } : url.endsWith('/settings') ? settings : url.endsWith('/projects') ? projects : url.endsWith('/conversations') ? conversations : currentFeed))
     })
@@ -119,6 +119,25 @@ it('取消文件夹选择保留先前的路径和自定义项目名，换选也�
     expect(fetcher.mock.calls.filter(([url, opt]) => opt?.method === 'POST' && !url.endsWith('/choose-folder'))).toHaveLength(0)
 })
 
+it('切换到手动输入后，迟到的选择结果不会覆盖路径或卡住表单', async () => {
+    let respond!: (value: { path: string }) => void
+    const delayed = new Promise<{ path: string }>(resolve => { respond = resolve })
+    const { root, fetcher } = mount(url => url.endsWith('/choose-folder') ? delayed : { id: 'new' })
+    await settle()
+    const form = await openImport(root)
+    form.querySelector<HTMLButtonElement>('.folder-selection button')!.click()
+    await settle()
+    form.querySelector<HTMLButtonElement>('.manual-source')!.click()
+    await settle()
+    const source = form.querySelector<HTMLInputElement>('input[aria-label="本机源目录"]')!
+    source.value = 'D:/手动源'
+    source.dispatchEvent(new Event('input'))
+    respond({ path: 'D:/上次选择' })
+    await settle()
+    expect(source.value).toBe('D:/手动源')
+    expect(fetcher.mock.calls.find(([url]) => url.endsWith('/choose-folder'))?.[1]?.signal?.aborted).toBe(true)
+})
+
 it('本机选择器不可用时可以用路径导入，空项目仍可独立创建', async () => {
     const operations: Record<string, string>[] = []
     const { root } = mount((url, body) => {
@@ -209,6 +228,7 @@ it('Skills 设置分别展示两处实际目录，打开项目目录只传项目
     expect(content.textContent).toContain('review/SKILL.md')
     content.querySelector<HTMLButtonElement>('[aria-label="打开当前项目目录"]')!.click()
     await settle()
+    expect(content.querySelector('[role=status]')?.textContent).toContain('已请求打开目录')
     expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/workbench/projects/p/skills/directory/open')
 })
 
@@ -232,7 +252,7 @@ it('非额度暂停只展示原因，保留继续入口', async () => {
 
 it('自选工作区和导入源分开提交，不覆盖项目名', async () => {
     const paths = ['D:\\来源', 'E:\\副本']
-    const { root, fetcher } = mount(url => url.endsWith('/choose-folder') ? { path: paths.shift() } : { id: 'new' })
+    const { root, fetcher } = mount(url => url.includes('/choose-folder') ? { path: paths.shift() } : { id: 'new' })
     await settle()
     const form = await openImport(root)
     for (const picker of form.querySelectorAll<HTMLButtonElement>('.folder-selection button')) {

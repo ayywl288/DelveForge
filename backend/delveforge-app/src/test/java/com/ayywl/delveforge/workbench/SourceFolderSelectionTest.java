@@ -26,17 +26,25 @@ class SourceFolderSelectionTest {
     @Test
     void returnsSelectedPathWithoutImporting() throws Exception {
         String folder = "D:\\开发\\项目 甲";
-        when(agent.chooseSourceFolder()).thenReturn(Optional.of(folder));
+        when(agent.chooseSourceFolder(false)).thenReturn(Optional.of(folder));
         mvc.perform(post("/api/workbench/projects/choose-folder"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.path").value(folder));
-        verify(agent).chooseSourceFolder();
+        verify(agent).chooseSourceFolder(false);
         verifyNoMoreInteractions(agent);
     }
 
     @Test
+    void passesDestinationModeToNativePicker() throws Exception {
+        when(agent.chooseSourceFolder(true)).thenReturn(Optional.empty());
+        mvc.perform(post("/api/workbench/projects/choose-folder").param("destination", "true"))
+                .andExpect(status().isOk());
+        verify(agent).chooseSourceFolder(true);
+    }
+
+    @Test
     void cancellationIsSuccessfulAndDesktopFailureIsRetryable() throws Exception {
-        when(agent.chooseSourceFolder()).thenReturn(Optional.empty())
+        when(agent.chooseSourceFolder(false)).thenReturn(Optional.empty())
                 .thenThrow(new FolderPickerUnavailable(new IOException()));
         mvc.perform(post("/api/workbench/projects/choose-folder"))
                 .andExpect(status().isOk())
