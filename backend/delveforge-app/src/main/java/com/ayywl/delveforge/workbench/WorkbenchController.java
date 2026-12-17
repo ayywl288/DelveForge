@@ -123,9 +123,15 @@ public final class WorkbenchController {
         return Map.of("path", agent.defaultWorkspace());
     }
 
+    @GetMapping("/projects/workspace/preview")
+    public Map<String, String> proposedWorkcopy(@RequestParam String name,
+            @RequestParam(defaultValue = "") String source, @RequestParam(defaultValue = "") String workspace) {
+        return Map.of("path", agent.proposedWorkcopy(name, source, workspace));
+    }
+
     @PostMapping("/projects/choose-folder")
-    public FolderSelection chooseFolder() {
-        return new FolderSelection(agent.chooseSourceFolder().orElse(null));
+    public FolderSelection chooseFolder(@RequestParam(defaultValue = "false") boolean destination) {
+        return new FolderSelection(agent.chooseSourceFolder(destination).orElse(null));
     }
 
     @ExceptionHandler(FolderPickerUnavailable.class)

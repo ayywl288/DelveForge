@@ -122,9 +122,15 @@ class ProjectWorkcopiesTest {
         Files.writeString(source.resolve("note"), "original");
         String id = UUID.randomUUID().toString();
         Path first = Path.of(files.prepare(id, "中文 项目", source.toString(), null));
-        assertEquals(base.resolve("中文 项目"), first);
+        assertEquals(temp.resolve("来源-workspace"), first);
+        assertEquals(temp.resolve("来源-workspace (2)").toString(),
+                files.proposedWorkcopy("不同显示名", source.toString(), null));
+        assertEquals(temp.resolve("来源-workspace (2)"),
+                Path.of(files.prepare(UUID.randomUUID().toString(), "不同显示名", source.toString(), null)));
+        assertEquals(base.resolve("中文 项目").toString(), files.proposedWorkcopy("中文 项目", null, null));
+        assertFalse(Files.exists(base), "预估位置不能创建默认工作区");
         Path second = Path.of(files.prepare(UUID.randomUUID().toString(), "中文 项目", null, null));
-        assertEquals(base.resolve("中文 项目 (2)"), second);
+        assertEquals(base.resolve("中文 项目"), second);
         assertEquals("original", Files.readString(first.resolve("note")));
         assertFalse(Files.exists(source.resolve(".git")));
         assertThrows(WorkbenchRejection.class, () -> files.prepare(id, "x", source.toString(), source.toString()));
@@ -155,10 +161,12 @@ class ProjectWorkcopiesTest {
         Path source = Files.createDirectories(temp.resolve("source/nested"));
         git(source, "init", "-b", "nested");
         String id = UUID.randomUUID().toString();
-        assertThrows(
-                WorkbenchRejection.class,
-                () -> importer.prepare(id, source.getParent().toString()));
-        assertThrows(WorkbenchRejection.class, () -> importer.prepare(id, parent.toString()));
+        var nested = assertThrows(WorkbenchRejection.class, () -> importer.prepare(id, source.getParent().toString()));
+        assertTrue(nested.getMessage().contains("嵌套 Git 仓库："));
+        assertTrue(nested.getMessage().contains("干净的源码目录"));
+        var overlap = assertThrows(WorkbenchRejection.class, () -> importer.prepare(id, parent.toString()));
+        assertTrue(overlap.getMessage().contains("源目录与控制目录重叠"));
+        assertTrue(overlap.getMessage().contains("另解压"));
         assertFalse(Files.exists(parent.resolve(id)));
     }
 }

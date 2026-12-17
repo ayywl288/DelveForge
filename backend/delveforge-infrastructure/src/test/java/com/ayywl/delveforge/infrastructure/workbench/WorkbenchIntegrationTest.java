@@ -140,6 +140,15 @@ class WorkbenchIntegrationTest {
     }
 
     @Test
+    void failedImportRemainsDiagnosableWithoutAppearingInProjects() {
+        String failed = store.beginProject("失败的导入", "fixture");
+        assertTrue(store.projects().stream().anyMatch(row -> failed.equals(row.get("id"))));
+        store.projectResult(failed, null, "嵌套仓库");
+        assertFalse(store.projects().stream().anyMatch(row -> failed.equals(row.get("id"))));
+        assertTrue(store.projects().stream().anyMatch(row -> project.equals(row.get("id"))));
+    }
+
+    @Test
     void v9UpgradePreservesLegacyBashExecutionIdentityAndConversationEvidence() {
         var source = new SQLiteDataSource();
         source.setUrl("jdbc:sqlite:" + temp.resolve("legacy-v9.db"));

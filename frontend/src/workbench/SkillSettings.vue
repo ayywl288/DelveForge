@@ -5,7 +5,7 @@ import { request, type Project, type SkillStatus } from './api'
 const props = defineProps<{ project?: Project }>()
 const globalPath = ref('')
 const busy = ref(false)
-const error = ref('')
+const error = ref(''), notice = ref('')
 const directories = computed(() => [
     { label: '全局', path: globalPath.value, prefix: '' },
     { label: '当前项目', path: props.project?.state === 'READY' && props.project.workcopy
@@ -14,10 +14,13 @@ const directories = computed(() => [
 
 async function load(prefix?: string) {
     busy.value = true
-    error.value = ''
+    error.value = ''; notice.value = ''
     try {
         if (prefix === undefined) globalPath.value = (await request<{ path: string }>('/skills/directory')).path
-        else await request(prefix + '/skills/directory/open', {})
+        else {
+            await request(prefix + '/skills/directory/open', {})
+            notice.value = '已请求打开目录。如果窗口没有切到前台，请点任务栏上的资源管理器。'
+        }
     } catch (failure) {
         error.value = failure instanceof Error ? failure.message : '目录不可用，请检查权限并重试'
     } finally {
@@ -52,6 +55,7 @@ onMounted(async () => { await load(); await check() })
         <button v-else-if="!item.prefix && !busy" type="button" @click="load()">重试</button>
     </section>
     <p v-if="error" role="alert">{{ error }}</p>
+    <p v-else-if="notice" role="status">{{ notice }}</p>
     <p class="muted">首次打开会创建目录。将以下内容保存为目录中的 review/SKILL.md（UTF-8）。</p>
     <pre>---
 name: review
